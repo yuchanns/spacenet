@@ -88,7 +88,8 @@ MANIFEST = {
 }
 
 # Deterministic per-file patches applied after skynet -> spacenet require rewriting
-# to strip references to removed deprecated/unmaintained upstream modules (mqueue, snax).
+# to strip references to removed deprecated/unmaintained upstream modules (mqueue, snax)
+# and fix upstream datasheet builder refcount leaks when consumers skip intermediate versions.
 PATCHES: dict[str, list[tuple[str, str]]] = {
     "lualib/skynet.lua": [
         ("\tPTYPE_QUEUE = 8,\t-- used in deprecated mqueue, use skynet.queue instead\n", ""),
@@ -140,6 +141,92 @@ end""",
 \t\tlocal global_name = "@" .. name
 \t\treturn waitfor(global_name, skynet.call, "SERVICE", "lua", cmd, global_name, ...)
 \tend""",
+        ),
+    ],
+    "lualib/skynet/datasheet/builder.lua": [
+        (
+            """local function releasehandle(source, handle)""",
+            """local function acquirehandle(source, handle)
+\tlocal c = customers[source]
+\tif not c[handle] then
+\t\tc[handle] = true
+\t\tlocal h = handles[handle]
+\t\th.ref = h.ref + 1
+\tend
+end
+
+local function releasehandle(source, handle)""",
+        ),
+        (
+            """\telse
+\t\t-- report update to customers
+\t\thandles[handle] = { ref = handles[t.handle].ref, name = name }
+\t\tt.handle = handle""",
+            """\telse
+\t\t-- report update to customers
+\t\thandles[handle] = { ref = 1, name = name }
+\t\tt.handle = handle""",
+        ),
+        (
+            """-- from customers
+function datasheet.query(source, name)
+\tlocal t = assert(dataset[name], "create data first")
+\tlocal handle = t.handle
+\tlocal h = handles[handle]
+\th.ref = h.ref + 1
+\tcustomers[source][handle] = true
+\tskynet.ret(skynet.pack(handle))
+end
+
+-- from customers, monitor handle change
+function datasheet.monitor(source, handle)
+\tlocal h = assert(handles[handle], "Invalid data handle")
+\tlocal t = dataset[h.name]
+\tif t.handle ~= handle then\t-- already changes
+\t\tcustomers[source][t.handle] = true
+\t\tskynet.ret(skynet.pack(t.handle))
+\telse
+\t\tassert(not t.monitor[source])
+\t\tlocal resp = skynet.response()
+\t\tt.monitor[source]= function(ok, handle)
+\t\t\tif ok then
+\t\t\t\tcustomers[source][handle] = true
+\t\t\tend
+\t\t\tresp(ok, handle)
+\t\tend
+\tend
+end""",
+            """-- from customers
+function datasheet.query(source, name)
+\tlocal t = assert(dataset[name], "create data first")
+\tlocal handle = t.handle
+\tif skynet.ret(skynet.pack(handle)) then
+\t\tacquirehandle(source, handle)
+\tend
+end
+
+-- from customers, monitor handle change
+function datasheet.monitor(source, handle)
+\tlocal h = assert(handles[handle], "Invalid data handle")
+\tlocal t = dataset[h.name]
+\tif t.handle ~= handle then\t-- already changes
+\t\tif skynet.ret(skynet.pack(t.handle)) then
+\t\t\tacquirehandle(source, t.handle)
+\t\tend
+\telse
+\t\tassert(not t.monitor[source])
+\t\tlocal resp = skynet.response()
+\t\tt.monitor[source]= function(ok, handle)
+\t\t\tif ok then
+\t\t\t\tif resp(true, handle) then
+\t\t\t\t\tacquirehandle(source, handle)
+\t\t\t\tend
+\t\t\telse
+\t\t\t\tresp(ok, handle)
+\t\t\tend
+\t\tend
+\tend
+end""",
         ),
     ],
     "lualib/skynet/cluster.lua": [
