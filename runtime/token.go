@@ -14,17 +14,15 @@ import (
 type TokenKind uint8
 
 const (
-	KindNull          TokenKind = 0x00
-	KindMsgBuf        TokenKind = 0x01
-	KindDispatchSlot  TokenKind = 0x02
-	KindSocketEvt     TokenKind = 0x03
-	KindMulticastPkg  TokenKind = 0x04
-	KindShareMatrix   TokenKind = 0x05
-	KindDatasheetDoc  TokenKind = 0x06
-	KindShareDataNode TokenKind = 0x07
-	KindSTMObject     TokenKind = 0x08
-	KindDebugChan     TokenKind = 0x09
-	KindSprotoObj     TokenKind = 0x0a
+	KindNull         TokenKind = 0x00
+	KindMsgBuf       TokenKind = 0x01
+	KindDispatchSlot TokenKind = 0x02
+	KindSocketEvt    TokenKind = 0x03
+	KindMulticastPkg TokenKind = 0x04
+	KindShareMatrix  TokenKind = 0x05
+	KindDatasheetDoc TokenKind = 0x06
+	KindDebugChan    TokenKind = 0x07
+	KindSprotoObj    TokenKind = 0x08
 )
 
 func MakeToken(kind TokenKind, gen uint32, slot uint32) uint64 {

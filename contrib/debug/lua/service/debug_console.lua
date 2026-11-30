@@ -2,7 +2,6 @@ local skynet = require "spacenet"
 local codecache = require "spacenet.codecache"
 local core = require "spacenet.core"
 local socket = require "spacenet.socket"
-local snax = require "spacenet.snax"
 local memory = require "spacenet.memory"
 local httpd = require "http.httpd"
 local sockethelper = require "http.sockethelper"
@@ -151,7 +150,6 @@ function COMMAND.help()
 		mem = "mem : show memory status",
 		gc = "gc : force every lua service do garbage collect",
 		start = "lanuch a new lua service",
-		snax = "lanuch a new snax service",
 		clearcache = "clear lua code cache",
 		service = "List unique service",
 		task = "task address : show service task detail",
@@ -202,16 +200,6 @@ function COMMAND.log(...)
 		else
 			return "Failed"
 		end
-	else
-		return "Failed"
-	end
-end
-
-function COMMAND.snax(...)
-	local ok, s = pcall(snax.newservice, ...)
-	if ok then
-		local addr = s.handle
-		return { [skynet.address(addr)] = ... }
 	else
 		return "Failed"
 	end

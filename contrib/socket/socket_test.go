@@ -649,40 +649,6 @@ end)
 	drain(gotB, "FOR_B_", 5)
 }
 
-func TestBundledLoginAndMsgServerLoad(t *testing.T) {
-	customFS := fstest.MapFS{
-		"service/load_snax_net.lua": &fstest.MapFile{Data: []byte(`
-local spacenet = require "spacenet"
-local loginserver = require "snax.loginserver"
-local msgserver = require "snax.msgserver"
-
-spacenet.start(function()
-	assert(type(loginserver) == "function")
-	assert(type(msgserver) == "table" and type(msgserver.start) == "function")
-	spacenet.error("SNAX_NET_LOAD_OK")
-	spacenet.exit()
-end)
-`)},
-	}
-
-	logs := &syncBuf{}
-	node, err := spacenet.New(
-		spacenet.WithThreads(2),
-		spacenet.WithLogOutput(logs),
-		spacenet.WithContrib(socket.New()),
-		spacenet.WithFS(customFS),
-		spacenet.WithStart("load_snax_net"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer node.Close()
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
-	waitLog(t, logs, "SNAX_NET_LOAD_OK")
-}
-
 func TestBindStdinRegularFile(t *testing.T) {
 	tmp, err := os.CreateTemp(t.TempDir(), "stdin-*.txt")
 	if err != nil {

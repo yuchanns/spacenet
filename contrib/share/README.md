@@ -1,8 +1,6 @@
 # contrib/share
 
-Cross-actor data sharing and pub/sub contrib module for `spacenet`, providing `spacenet.sharetable`, `spacenet.datasheet`, `spacenet.sharedata`, `spacenet.sharemap`, `spacenet.stm`, and `spacenet.multicast`.
-
-Declares `contrib/sproto` as a dependency for `spacenet.sharemap`.
+Cross-actor data sharing and pub/sub contrib module for `spacenet`, providing `spacenet.sharetable`, `spacenet.datasheet`, and `spacenet.multicast`.
 
 ## Usage
 

@@ -1,5 +1,5 @@
-// Package crypt provides Skynet-compatible skynet.crypt, client.crypt, md5.core,
-// and md5 Lua modules.
+// Package crypt provides Skynet-compatible spacenet.crypt, md5.core, and md5
+// Lua modules.
 package crypt
 
 import (
@@ -27,12 +27,11 @@ const (
 	dhGen   uint64 = 5
 )
 
-// New returns the crypt contrib (providing spacenet.crypt, client.crypt, md5.core, md5).
+// New returns the crypt contrib (providing spacenet.crypt, md5.core, md5).
 func New() *contrib.Contrib {
 	return contrib.New("crypt",
 		contrib.WithFS(subFS),
 		contrib.WithPreload("spacenet.crypt", preloadCrypt),
-		contrib.WithPreload("client.crypt", preloadCrypt),
 		contrib.WithPreload("md5.core", preloadMD5Core),
 	)
 }

@@ -29,7 +29,6 @@ import (
 	"github.com/yuchanns/spacenet"
 	"github.com/yuchanns/spacenet/contrib/all"
 	sphttp "github.com/yuchanns/spacenet/contrib/http"
-	"github.com/yuchanns/spacenet/contrib/share"
 	"github.com/yuchanns/spacenet/contrib/socket"
 	"github.com/yuchanns/spacenet/contrib/sproto"
 	sptls "github.com/yuchanns/spacenet/contrib/tls"
@@ -240,6 +239,19 @@ func TestZeroBloatModularity(t *testing.T) {
 	checkDeps("../crypt", []string{
 		"net",
 		"crypto/tls",
+		"github.com/yuchanns/spacenet/contrib/socket",
+	})
+
+	// contrib/socket must not pull in contrib/crypt or contrib/tls.
+	checkDeps("../socket", []string{
+		"github.com/yuchanns/spacenet/contrib/crypt",
+		"github.com/yuchanns/spacenet/contrib/tls",
+	})
+
+	// contrib/share must not pull in contrib/sproto or networking.
+	checkDeps("../share", []string{
+		"net",
+		"github.com/yuchanns/spacenet/contrib/sproto",
 		"github.com/yuchanns/spacenet/contrib/socket",
 	})
 }
@@ -495,69 +507,6 @@ end)
 		t.Fatal(err)
 	}
 	waitLog(t, cliLogs, "GAME_CLIENT_OK", 15*time.Second)
-}
-
-func TestUpstreamShareMapWithSproto(t *testing.T) {
-	spPath, err := filepath.Abs("../../third_party/skynet/test/sharemap.sp")
-	if err != nil {
-		t.Fatal(err)
-	}
-	customFS := fstest.MapFS{
-		"service/sm_verify.lua": &fstest.MapFile{Data: []byte(fmt.Sprintf(`
-local spacenet = require "spacenet"
-local sharemap = require "spacenet.sharemap"
-local mode = ...
-
-if mode == "slave" then
-	local reader
-	spacenet.start(function()
-		spacenet.dispatch("lua", function(_, _, cmd, ...)
-			if cmd == "init" then
-				reader = sharemap.reader(...)
-				spacenet.ret()
-			elseif cmd == "read" then
-				reader:update()
-				spacenet.ret(spacenet.pack(reader.x, reader.y, reader.s))
-			end
-		end)
-	end)
-else
-	spacenet.start(function()
-		sharemap.register(%q)
-		local slave = spacenet.newservice("sm_verify", "slave")
-		local writer = sharemap.writer("foobar", { x = 0, y = 0, s = "hello" })
-		spacenet.call(slave, "lua", "init", "foobar", writer:copy())
-
-		writer.x = 7
-		writer.y = 42
-		writer.s = "spacenet"
-		writer:commit()
-
-		local x, y, s = spacenet.call(slave, "lua", "read")
-		assert(x == 7 and y == 42 and s == "spacenet", string.format("got %%s %%s %%s", x, y, s))
-		spacenet.error("SHAREMAP_OK")
-		spacenet.exit()
-	end)
-end
-`, filepath.ToSlash(spPath)))},
-	}
-
-	logs := &syncBuf{}
-	node, err := spacenet.New(
-		spacenet.WithThreads(4),
-		spacenet.WithLogOutput(logs),
-		spacenet.WithContrib(share.New(), sproto.New()),
-		spacenet.WithFS(customFS),
-		spacenet.WithStart("sm_verify"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer node.Close()
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
-	waitLog(t, logs, "SHAREMAP_OK", 15*time.Second)
 }
 
 func TestScale1000ConcurrentGameAgents(t *testing.T) {
