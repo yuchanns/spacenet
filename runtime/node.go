@@ -246,7 +246,6 @@ func NewNode(cfg Config) (*Node, error) {
 		"luaservice": "./service/?.lua;./test/?.lua;./examples/?.lua",
 		"lua_path":   "./lualib/?.lua;./lualib/?/init.lua",
 		"lua_cpath":  "./luaclib/?.so",
-		"snax":       "./examples/?.lua;./test/?.lua",
 		"bootstrap":  cfg.Bootstrap,
 	}
 	for k, v := range cfg.Env {

@@ -168,8 +168,7 @@ type searchPathResult struct {
 
 // CodeCache compiles and caches immutable *moelua.Chunk bytecode prototypes
 // shared across all actors in a Node. Debug info is NEVER stripped so
-// debug.getupvalue(f, 1) == "_ENV" holds for skynet.service, snax.hotfix,
-// and sharetable.update.
+// debug.getupvalue(f, 1) == "_ENV" holds for skynet.service and sharetable.update.
 type CodeCache struct {
 	vfs *LayeredFS
 

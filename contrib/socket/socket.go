@@ -1,6 +1,6 @@
 // Package socket provides Skynet-compatible TCP/UDP networking
-// (skynet.socketdriver, skynet.netpack, skynet.socket, skynet.socketchannel,
-// skynet.dns, snax.gateserver/msgserver/loginserver, and gate.lua).
+// (spacenet.socketdriver, spacenet.netpack, spacenet.socket, spacenet.socketchannel,
+// spacenet.dns, snax.gateserver, and gate.lua).
 package socket
 
 import (
@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/yuchanns/moelua"
-	"github.com/yuchanns/spacenet/contrib/crypt"
 	"github.com/yuchanns/spacenet/runtime"
 	"github.com/yuchanns/spacenet/runtime/contrib"
 )
@@ -50,11 +49,9 @@ type SocketEvent struct {
 	UDPAddr []byte
 }
 
-// New returns the socket contrib. It declares contrib/crypt as a dependency so
-// bundled modules (snax.loginserver, snax.msgserver) work out of the box.
+// New returns the socket contrib.
 func New() *contrib.Contrib {
 	return contrib.New("socket",
-		contrib.WithDeps(crypt.New()),
 		contrib.WithInit(func(n *runtime.Node) (io.Closer, error) {
 			mgr := newManager(n)
 			n.SetExt(extKey, mgr)

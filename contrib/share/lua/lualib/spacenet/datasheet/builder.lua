@@ -77,6 +77,15 @@ setmetatable(customers, { __index = function(c, source)
 	return v
 end } )
 
+local function acquirehandle(source, handle)
+	local c = customers[source]
+	if not c[handle] then
+		c[handle] = true
+		local h = handles[handle]
+		h.ref = h.ref + 1
+	end
+end
+
 local function releasehandle(source, handle)
 	local h = handles[handle]
 	h.ref = h.ref - 1
@@ -99,7 +108,7 @@ function datasheet.update(source, name, handle)
 		handles[handle] = { ref = 1, name = name }
 	else
 		-- report update to customers
-		handles[handle] = { ref = handles[t.handle].ref, name = name }
+		handles[handle] = { ref = 1, name = name }
 		t.handle = handle
 
 		for k,v in pairs(t.monitor) do
@@ -114,10 +123,9 @@ end
 function datasheet.query(source, name)
 	local t = assert(dataset[name], "create data first")
 	local handle = t.handle
-	local h = handles[handle]
-	h.ref = h.ref + 1
-	customers[source][handle] = true
-	skynet.ret(skynet.pack(handle))
+	if skynet.ret(skynet.pack(handle)) then
+		acquirehandle(source, handle)
+	end
 end
 
 -- from customers, monitor handle change
@@ -125,16 +133,20 @@ function datasheet.monitor(source, handle)
 	local h = assert(handles[handle], "Invalid data handle")
 	local t = dataset[h.name]
 	if t.handle ~= handle then	-- already changes
-		customers[source][t.handle] = true
-		skynet.ret(skynet.pack(t.handle))
+		if skynet.ret(skynet.pack(t.handle)) then
+			acquirehandle(source, t.handle)
+		end
 	else
 		assert(not t.monitor[source])
 		local resp = skynet.response()
 		t.monitor[source]= function(ok, handle)
 			if ok then
-				customers[source][handle] = true
+				if resp(true, handle) then
+					acquirehandle(source, handle)
+				end
+			else
+				resp(ok, handle)
 			end
-			resp(ok, handle)
 		end
 	end
 end

@@ -158,7 +158,6 @@ func TestUpstreamCoreSkynetTests(t *testing.T) {
 		spacenet.WithFS(upstreamFS),
 		spacenet.WithEnv("preload", "./skynet_alias.lua"),
 		spacenet.WithEnv("luaservice", "./service/?.lua;./test/?.lua;./examples/?.lua"),
-		spacenet.WithEnv("snax", "./test/?.lua;./examples/?.lua"),
 	}
 
 	cases := []struct {
@@ -209,18 +208,6 @@ func TestUpstreamCoreSkynetTests(t *testing.T) {
 			start:     "testtobeclosed",
 			expectLog: "closemeta:skynet.exit",
 			timeout:   5 * time.Second,
-		},
-		{
-			name:      "testping_snax_hotfix",
-			start:     "testping",
-			expectLog: "KILL self",
-			timeout:   8 * time.Second,
-		},
-		{
-			name:      "testqueue_snax",
-			start:     "testqueue",
-			expectLog: "KILL self",
-			timeout:   8 * time.Second,
 		},
 		{
 			name:      "testdeadcall",
@@ -405,4 +392,80 @@ end)
 		t.Fatal(err)
 	}
 	waitForLog(t, logs, "GC_PIN_OK", 8*time.Second)
+}
+
+func TestQueueAndServiceDebugInfo(t *testing.T) {
+	customFS := fstest.MapFS{
+		"service/queue_worker.lua": &fstest.MapFile{Data: []byte(`
+local spacenet = require "spacenet"
+local queue = require "spacenet.queue"
+
+local cs = queue()
+local active = 0
+local max_active = 0
+local order = {}
+
+spacenet.info_func(function()
+	return { count = #order, max_active = max_active }
+end)
+
+spacenet.start(function()
+	spacenet.dispatch("lua", function(_, _, cmd, id)
+		if cmd == "step" then
+			cs(function()
+				active = active + 1
+				if active > max_active then
+					max_active = active
+				end
+				spacenet.sleep(2)
+				order[#order + 1] = id
+				active = active - 1
+			end)
+			spacenet.retpack(true)
+		elseif cmd == "result" then
+			spacenet.retpack(max_active, table.concat(order, ","))
+		end
+	end)
+end)
+`)},
+		"service/queue_main.lua": &fstest.MapFile{Data: []byte(`
+local spacenet = require "spacenet"
+
+spacenet.start(function()
+	local w = spacenet.uniqueservice("queue_worker")
+	assert(spacenet.queryservice("queue_worker") == w)
+
+	local done = 0
+	local main_co = coroutine.running()
+	for i = 1, 5 do
+		spacenet.fork(function()
+			assert(spacenet.call(w, "lua", "step", i))
+			done = done + 1
+			if done == 5 then
+				spacenet.wakeup(main_co)
+			end
+		end)
+	end
+	if done < 5 then
+		spacenet.wait(main_co)
+	end
+
+	local max_active, seq = spacenet.call(w, "lua", "result")
+	assert(max_active == 1, "queue failed mutual exclusion: max_active=" .. tostring(max_active))
+	assert(seq == "1,2,3,4,5", "queue broke FIFO order: " .. tostring(seq))
+
+	local info = spacenet.call(w, "debug", "INFO")
+	assert(info.count == 5 and info.max_active == 1, "unexpected debug INFO")
+
+	spacenet.error("QUEUE_INFO_OK")
+	spacenet.exit()
+end)
+`)},
+	}
+
+	node, logs := newCoreTestNode(t, "queue_main", spacenet.WithFS(customFS))
+	if err := node.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitForLog(t, logs, "QUEUE_INFO_OK", 8*time.Second)
 }

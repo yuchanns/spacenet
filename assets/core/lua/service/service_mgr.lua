@@ -1,6 +1,5 @@
 local skynet = require "spacenet"
 require "spacenet.manager"	-- import skynet.register
-local snax = require "spacenet.snax"
 
 local cmd = {}
 local service = {}
@@ -77,22 +76,11 @@ end
 
 function cmd.LAUNCH(service_name, subname, ...)
 	local realname = read_name(service_name)
-
-	if realname == "snaxd" then
-		return waitfor(service_name.."."..subname, snax.rawnewservice, subname, ...)
-	else
-		return waitfor(service_name, skynet.newservice, realname, subname, ...)
-	end
+	return waitfor(service_name, skynet.newservice, realname, subname, ...)
 end
 
-function cmd.QUERY(service_name, subname)
-	local realname = read_name(service_name)
-
-	if realname == "snaxd" then
-		return waitfor(service_name.."."..subname)
-	else
-		return waitfor(service_name)
-	end
+function cmd.QUERY(service_name)
+	return waitfor(service_name)
 end
 
 local function list_service()
@@ -172,13 +160,7 @@ end
 local function register_local()
 	local function waitfor_remote(cmd, name, ...)
 		local global_name = "@" .. name
-		local local_name
-		if name == "snaxd" then
-			local_name = global_name .. "." .. (...)
-		else
-			local_name = global_name
-		end
-		return waitfor(local_name, skynet.call, "SERVICE", "lua", cmd, global_name, ...)
+		return waitfor(global_name, skynet.call, "SERVICE", "lua", cmd, global_name, ...)
 	end
 
 	function cmd.GLAUNCH(...)

@@ -25,14 +25,10 @@ MANIFEST = {
         "lualib/skynet/manager.lua",
         "lualib/skynet/coroutine.lua",
         "lualib/skynet/queue.lua",
-        "lualib/skynet/mqueue.lua",
         "lualib/skynet/datacenter.lua",
         "lualib/skynet/service.lua",
-        "lualib/skynet/snax.lua",
         "lualib/skynet/debug.lua",
         "lualib/skynet/harbor.lua",
-        "lualib/snax/interface.lua",
-        "lualib/snax/hotfix.lua",
         "service/bootstrap.lua",
         "service/launcher.lua",
         "service/cdummy.lua",
@@ -40,7 +36,6 @@ MANIFEST = {
         "service/datacenterd.lua",
         "service/service_provider.lua",
         "service/service_cell.lua",
-        "service/snaxd.lua",
     ],
     "contrib/crypt/lua": [
         "lualib/md5.lua",
@@ -50,8 +45,6 @@ MANIFEST = {
         "lualib/skynet/socketchannel.lua",
         "lualib/skynet/dns.lua",
         "lualib/snax/gateserver.lua",
-        "lualib/snax/msgserver.lua",
-        "lualib/snax/loginserver.lua",
         "service/gate.lua",
     ],
     "contrib/http/lua": [
@@ -72,11 +65,7 @@ MANIFEST = {
         "lualib/skynet/datasheet/init.lua",
         "lualib/skynet/datasheet/builder.lua",
         "lualib/skynet/datasheet/dump.lua",
-        "lualib/skynet/sharedata.lua",
-        "lualib/skynet/sharedata/corelib.lua",
-        "lualib/skynet/sharemap.lua",
         "lualib/skynet/multicast.lua",
-        "service/sharedatad.lua",
         "service/multicastd.lua",
     ],
     "contrib/cluster/lua": [
@@ -98,6 +87,224 @@ MANIFEST = {
     ],
 }
 
+# Deterministic per-file patches applied after skynet -> spacenet require rewriting
+# to strip references to removed deprecated/unmaintained upstream modules (mqueue, snax)
+# and fix upstream datasheet builder refcount leaks when consumers skip intermediate versions.
+PATCHES: dict[str, list[tuple[str, str]]] = {
+    "lualib/skynet.lua": [
+        ("\tPTYPE_QUEUE = 8,\t-- used in deprecated mqueue, use skynet.queue instead\n", ""),
+        ("\tPTYPE_SNAX = 11,\n", ""),
+    ],
+    "service/service_mgr.lua": [
+        ('local snax = require "spacenet.snax"\n', ""),
+        (
+            """function cmd.LAUNCH(service_name, subname, ...)
+\tlocal realname = read_name(service_name)
+
+\tif realname == "snaxd" then
+\t\treturn waitfor(service_name.."."..subname, snax.rawnewservice, subname, ...)
+\telse
+\t\treturn waitfor(service_name, skynet.newservice, realname, subname, ...)
+\tend
+end
+
+function cmd.QUERY(service_name, subname)
+\tlocal realname = read_name(service_name)
+
+\tif realname == "snaxd" then
+\t\treturn waitfor(service_name.."."..subname)
+\telse
+\t\treturn waitfor(service_name)
+\tend
+end""",
+            """function cmd.LAUNCH(service_name, subname, ...)
+\tlocal realname = read_name(service_name)
+\treturn waitfor(service_name, skynet.newservice, realname, subname, ...)
+end
+
+function cmd.QUERY(service_name)
+\treturn waitfor(service_name)
+end""",
+        ),
+        (
+            """\tlocal function waitfor_remote(cmd, name, ...)
+\t\tlocal global_name = "@" .. name
+\t\tlocal local_name
+\t\tif name == "snaxd" then
+\t\t\tlocal_name = global_name .. "." .. (...)
+\t\telse
+\t\t\tlocal_name = global_name
+\t\tend
+\t\treturn waitfor(local_name, skynet.call, "SERVICE", "lua", cmd, global_name, ...)
+\tend""",
+            """\tlocal function waitfor_remote(cmd, name, ...)
+\t\tlocal global_name = "@" .. name
+\t\treturn waitfor(global_name, skynet.call, "SERVICE", "lua", cmd, global_name, ...)
+\tend""",
+        ),
+    ],
+    "lualib/skynet/datasheet/builder.lua": [
+        (
+            """local function releasehandle(source, handle)""",
+            """local function acquirehandle(source, handle)
+\tlocal c = customers[source]
+\tif not c[handle] then
+\t\tc[handle] = true
+\t\tlocal h = handles[handle]
+\t\th.ref = h.ref + 1
+\tend
+end
+
+local function releasehandle(source, handle)""",
+        ),
+        (
+            """\telse
+\t\t-- report update to customers
+\t\thandles[handle] = { ref = handles[t.handle].ref, name = name }
+\t\tt.handle = handle""",
+            """\telse
+\t\t-- report update to customers
+\t\thandles[handle] = { ref = 1, name = name }
+\t\tt.handle = handle""",
+        ),
+        (
+            """-- from customers
+function datasheet.query(source, name)
+\tlocal t = assert(dataset[name], "create data first")
+\tlocal handle = t.handle
+\tlocal h = handles[handle]
+\th.ref = h.ref + 1
+\tcustomers[source][handle] = true
+\tskynet.ret(skynet.pack(handle))
+end
+
+-- from customers, monitor handle change
+function datasheet.monitor(source, handle)
+\tlocal h = assert(handles[handle], "Invalid data handle")
+\tlocal t = dataset[h.name]
+\tif t.handle ~= handle then\t-- already changes
+\t\tcustomers[source][t.handle] = true
+\t\tskynet.ret(skynet.pack(t.handle))
+\telse
+\t\tassert(not t.monitor[source])
+\t\tlocal resp = skynet.response()
+\t\tt.monitor[source]= function(ok, handle)
+\t\t\tif ok then
+\t\t\t\tcustomers[source][handle] = true
+\t\t\tend
+\t\t\tresp(ok, handle)
+\t\tend
+\tend
+end""",
+            """-- from customers
+function datasheet.query(source, name)
+\tlocal t = assert(dataset[name], "create data first")
+\tlocal handle = t.handle
+\tif skynet.ret(skynet.pack(handle)) then
+\t\tacquirehandle(source, handle)
+\tend
+end
+
+-- from customers, monitor handle change
+function datasheet.monitor(source, handle)
+\tlocal h = assert(handles[handle], "Invalid data handle")
+\tlocal t = dataset[h.name]
+\tif t.handle ~= handle then\t-- already changes
+\t\tif skynet.ret(skynet.pack(t.handle)) then
+\t\t\tacquirehandle(source, t.handle)
+\t\tend
+\telse
+\t\tassert(not t.monitor[source])
+\t\tlocal resp = skynet.response()
+\t\tt.monitor[source]= function(ok, handle)
+\t\t\tif ok then
+\t\t\t\tif resp(true, handle) then
+\t\t\t\t\tacquirehandle(source, handle)
+\t\t\t\tend
+\t\t\telse
+\t\t\t\tresp(ok, handle)
+\t\t\tend
+\t\tend
+\tend
+end""",
+        ),
+    ],
+    "lualib/skynet/cluster.lua": [
+        (
+            """function cluster.snax(node, name, address)
+\tlocal snax = require "spacenet.snax"
+\tif not address then
+\t\taddress = cluster.call(node, ".service", "QUERY", "snaxd" , name)
+\tend
+\tlocal handle = skynet.call(clusterd, "lua", "proxy", node, address)
+\treturn snax.bind(handle, name)
+end
+
+""",
+            "",
+        ),
+    ],
+    "service/clusterproxy.lua": [
+        ("\t[skynet.PTYPE_SNAX] = skynet.PTYPE_SYSTEM,\n", ""),
+    ],
+    "service/console.lua": [
+        ('local snax   = require "spacenet.snax"\n', ""),
+        (
+            """local function split_cmdline(cmdline)
+\tlocal split = {}
+\tfor i in string.gmatch(cmdline, "%S+") do
+\t\ttable.insert(split,i)
+\tend
+\treturn split
+end
+
+local function console_main_loop()
+\tlocal stdin = socket.stdin()
+\twhile true do
+\t\tlocal cmdline = socket.readline(stdin, "\\n")
+\t\tlocal split = split_cmdline(cmdline)
+\t\tlocal command = split[1]
+\t\tif command == "snax" then
+\t\t\tpcall(snax.newservice, select(2, table.unpack(split)))
+\t\telseif cmdline ~= "" then
+\t\t\tpcall(skynet.newservice, cmdline)
+\t\tend
+\tend
+end""",
+            """local function console_main_loop()
+\tlocal stdin = socket.stdin()
+\twhile true do
+\t\tlocal cmdline = socket.readline(stdin, "\\n")
+\t\tif not cmdline then
+\t\t\tbreak
+\t\tend
+\t\tif cmdline ~= "" then
+\t\t\tpcall(skynet.newservice, cmdline)
+\t\tend
+\tend
+end""",
+        ),
+    ],
+    "service/debug_console.lua": [
+        ('local snax = require "spacenet.snax"\n', ""),
+        ('\t\tsnax = "lanuch a new snax service",\n', ""),
+        (
+            """function COMMAND.snax(...)
+\tlocal ok, s = pcall(snax.newservice, ...)
+\tif ok then
+\t\tlocal addr = s.handle
+\t\treturn { [skynet.address(addr)] = ... }
+\telse
+\t\treturn "Failed"
+\tend
+end
+
+""",
+            "",
+        ),
+    ],
+}
+
 
 def map_rel_path(rel: str) -> str:
     if rel == "lualib/skynet.lua":
@@ -107,9 +314,13 @@ def map_rel_path(rel: str) -> str:
     return rel
 
 
-def transform_lua(data: bytes) -> bytes:
+def transform_lua(rel: str, data: bytes) -> bytes:
     text = data.decode("utf-8")
     transformed = REQUIRE_RE.sub(r"\1\2spacenet\3\2", text)
+    for old, new in PATCHES.get(rel, ()):
+        if old not in transformed:
+            raise ValueError(f"patch target not found in {rel}: {old!r}")
+        transformed = transformed.replace(old, new, 1)
     return transformed.encode("utf-8")
 
 
@@ -139,6 +350,12 @@ def main() -> int:
         print(f"ERROR: upstream skynet submodule missing at {SKYNET}", file=sys.stderr)
         return 1
 
+    manifest_files = {rel for files in MANIFEST.values() for rel in files}
+    unknown_patches = sorted(set(PATCHES) - manifest_files)
+    if unknown_patches:
+        print(f"ERROR: PATCHES references file(s) not in MANIFEST: {unknown_patches}", file=sys.stderr)
+        return 1
+
     mismatches = 0
     total = 0
     for target_rel, files in MANIFEST.items():
@@ -153,7 +370,7 @@ def main() -> int:
                 print(f"MISSING UPSTREAM: {src}", file=sys.stderr)
                 mismatches += 1
                 continue
-            want_bytes = transform_lua(src.read_bytes())
+            want_bytes = transform_lua(rel, src.read_bytes())
             if args.check:
                 if not dst.exists():
                     print(f"MISSING EMBED: {dst}", file=sys.stderr)

@@ -77,7 +77,7 @@ func waitLog(t *testing.T, buf *syncBuf, substr string) {
 	t.Fatalf("timeout waiting for %q\nlogs:\n%s", substr, buf.String())
 }
 
-func TestShareTableDatasheetShareDataSTMMulticast(t *testing.T) {
+func TestShareTableDatasheetMulticast(t *testing.T) {
 	preloadFS := fstest.MapFS{
 		"skynet_alias.lua": &fstest.MapFile{Data: []byte(skynetAliasPreload)},
 	}
@@ -162,31 +162,6 @@ end)
 		waitLog(t, logs, "KILL self")
 		if strings.Contains(logs.String(), "error :") {
 			t.Fatalf("testdatasheet errored:\n%s", logs.String())
-		}
-	})
-
-	t.Run("upstream_teststm", func(t *testing.T) {
-		logs := &syncBuf{}
-		node, err := spacenet.New(
-			spacenet.WithThreads(4),
-			spacenet.WithLogOutput(logs),
-			spacenet.WithContrib(share.New()),
-			spacenet.WithFS(preloadFS),
-			spacenet.WithFS(upstreamTestFS),
-			spacenet.WithEnv("preload", "./skynet_alias.lua"),
-			spacenet.WithStart("teststm"),
-		)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer node.Close()
-		_ = node.Start()
-		// Both master (:00000008) and slave (:00000009) complete and call skynet.exit().
-		waitLog(t, logs, "sleep and read")
-		waitLog(t, logs, "[:00000008] KILL self")
-		waitLog(t, logs, "[:00000009] KILL self")
-		if strings.Contains(logs.String(), "error :") {
-			t.Fatalf("teststm errored:\n%s", logs.String())
 		}
 	})
 
@@ -346,42 +321,6 @@ end
 		if msgs := node.Runtime().Msgs().Count(); msgs != 0 {
 			t.Fatalf("expected 0 leaked multicast payload buffers after killed subscribers, got %d", msgs)
 		}
-	})
-
-	t.Run("sharedata_roundtrip", func(t *testing.T) {
-		customFS := fstest.MapFS{
-			"service/sd_test.lua": &fstest.MapFile{Data: []byte(`
-local spacenet = require "spacenet"
-local sharedata = require "spacenet.sharedata"
-
-spacenet.start(function()
-	sharedata.new("foobar", { a = 1, b = { "x", "y" }, c = 3.5 })
-	local obj = sharedata.query("foobar")
-	assert(obj.a == 1 and obj.b[2] == "y" and obj.b[1.0] == "x" and obj.b[2.0] == "y" and obj.c == 3.5)
-	local okFrac = pcall(function() return obj.b[1.5] end)
-	assert(not okFrac, "fractional float index should fail")
-	sharedata.update("foobar", { a = 42, b = { "z" } })
-	spacenet.sleep(20)
-	assert(obj.a == 42 and obj.b[1] == "z", "sharedata update failed: a=" .. tostring(obj.a))
-	spacenet.error("SHAREDATA_OK")
-	spacenet.exit()
-end)
-`)},
-		}
-		logs := &syncBuf{}
-		node, err := spacenet.New(
-			spacenet.WithThreads(4),
-			spacenet.WithLogOutput(logs),
-			spacenet.WithContrib(share.New()),
-			spacenet.WithFS(customFS),
-			spacenet.WithStart("sd_test"),
-		)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer node.Close()
-		_ = node.Start()
-		waitLog(t, logs, "SHAREDATA_OK")
 	})
 
 	t.Run("sharetable_shared_func_vfs_and_cancel", func(t *testing.T) {

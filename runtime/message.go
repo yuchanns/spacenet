@@ -10,10 +10,8 @@ const (
 	PTypeHarbor    = 5
 	PTypeSocket    = 6
 	PTypeError     = 7
-	PTypeQueue     = 8
 	PTypeDebug     = 9
 	PTypeLua       = 10
-	PTypeSnax      = 11
 	PTypeTrace     = 12
 
 	PTypeTagDontCopy     = 0x10000

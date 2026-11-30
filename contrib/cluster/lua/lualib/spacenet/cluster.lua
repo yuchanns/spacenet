@@ -93,15 +93,6 @@ function cluster.proxy(node, name)
 	return skynet.call(clusterd, "lua", "proxy", node, name)
 end
 
-function cluster.snax(node, name, address)
-	local snax = require "spacenet.snax"
-	if not address then
-		address = cluster.call(node, ".service", "QUERY", "snaxd" , name)
-	end
-	local handle = skynet.call(clusterd, "lua", "proxy", node, address)
-	return snax.bind(handle, name)
-end
-
 function cluster.register(name, addr)
 	assert(type(name) == "string")
 	assert(addr == nil or type(addr) == "number")
