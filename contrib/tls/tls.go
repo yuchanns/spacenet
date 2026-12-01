@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -247,14 +248,98 @@ func lCtxSetCert(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 	return nil, nil
 }
 
+var opensslCipherAliases = map[string]uint16{
+	"ECDHE-RSA-AES128-GCM-SHA256":   tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+	"ECDHE-ECDSA-AES128-GCM-SHA256": tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+	"ECDHE-RSA-AES256-GCM-SHA384":   tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+	"ECDHE-ECDSA-AES256-GCM-SHA384": tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+	"ECDHE-RSA-CHACHA20-POLY1305":   tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+	"ECDHE-ECDSA-CHACHA20-POLY1305": tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+	"AES128-GCM-SHA256":             tls.TLS_RSA_WITH_AES_128_GCM_SHA256,
+	"AES256-GCM-SHA384":             tls.TLS_RSA_WITH_AES_256_GCM_SHA384,
+	"ECDHE-RSA-AES128-SHA":          tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
+	"ECDHE-ECDSA-AES128-SHA":        tls.TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA,
+	"ECDHE-RSA-AES256-SHA":          tls.TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
+	"ECDHE-ECDSA-AES256-SHA":        tls.TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA,
+	"AES128-SHA":                    tls.TLS_RSA_WITH_AES_128_CBC_SHA,
+	"AES256-SHA":                    tls.TLS_RSA_WITH_AES_256_CBC_SHA,
+}
+
+func parseCipherList(spec string) ([]uint16, error) {
+	spec = strings.TrimSpace(spec)
+	if spec == "" {
+		return nil, errors.New("empty cipher list")
+	}
+	if strings.EqualFold(spec, "DEFAULT") {
+		return nil, nil
+	}
+	iana := make(map[string]uint16, 32)
+	tls13Only := make(map[string]struct{}, 4)
+	registerSuite := func(cs *tls.CipherSuite) {
+		hasPreTLS13 := false
+		for _, v := range cs.SupportedVersions {
+			if v < tls.VersionTLS13 {
+				hasPreTLS13 = true
+				break
+			}
+		}
+		if !hasPreTLS13 {
+			tls13Only[cs.Name] = struct{}{}
+			return
+		}
+		iana[cs.Name] = cs.ID
+	}
+	for _, cs := range tls.CipherSuites() {
+		registerSuite(cs)
+	}
+	for _, cs := range tls.InsecureCipherSuites() {
+		registerSuite(cs)
+	}
+	parts := strings.Split(spec, ":")
+	ids := make([]uint16, 0, len(parts))
+	seen := make(map[uint16]struct{}, len(parts))
+	for _, raw := range parts {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			return nil, fmt.Errorf("invalid cipher list %q", spec)
+		}
+		if _, isTLS13 := tls13Only[name]; isTLS13 {
+			return nil, fmt.Errorf("TLS 1.3 cipher suite %s is not configurable in Go crypto/tls", name)
+		}
+		id, ok := iana[name]
+		if !ok {
+			id, ok = opensslCipherAliases[name]
+		}
+		if !ok {
+			return nil, fmt.Errorf("unsupported cipher suite: %s", name)
+		}
+		if _, dup := seen[id]; !dup {
+			seen[id] = struct{}{}
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return nil, fmt.Errorf("no valid cipher suites in %q", spec)
+	}
+	return ids, nil
+}
+
 func lCtxSetCiphers(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
-	if _, err := checkSSLCtx(s, args, 0); err != nil {
+	ctx, err := checkSSLCtx(s, args, 0)
+	if err != nil {
 		return nil, err
 	}
 	if len(args) < 2 || !args[1].IsString() {
 		return nil, errors.New("need cipher list")
 	}
-	// Go's crypto/tls negotiates safe cipher suites automatically.
+	spec, _ := s.ToString(args[1])
+	suites, err := parseCipherList(spec)
+	if err != nil {
+		return nil, err
+	}
+	ctx.mu.Lock()
+	ctx.cfg.CipherSuites = suites
+	ctx.mu.Unlock()
 	return nil, nil
 }
 
@@ -401,9 +486,11 @@ func (m *tlsManager) lNewTLS(s *moelua.State, args []moelua.Value) ([]moelua.Val
 	case "client":
 		isServer = false
 		if len(args) >= 3 && !args[2].IsNil() {
-			if host, ok := s.ToString(args[2]); ok {
-				cfg.ServerName = host
+			host, ok := s.ToString(args[2])
+			if !ok {
+				return nil, errors.New("bad argument #3 to 'newtls' (string expected)")
 			}
+			cfg.ServerName = host
 		}
 	case "server":
 		isServer = true

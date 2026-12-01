@@ -2,9 +2,11 @@ package runtime
 
 import (
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 const (
@@ -13,25 +15,38 @@ const (
 	defaultSlotCap = 16
 )
 
+type handleSlotTable struct {
+	entries []atomic.Pointer[Actor]
+}
+
 // HandleRegistry manages 24-bit local actor handles plus local named services,
-// matching skynet-src/skynet_handle.c's power-of-two masked slot table so
-// sequential spawn/kill churn never inflates memory while handles wrap cleanly
-// from 0xffffff back to 1 (never 0).
+// matching skynet-src/skynet_handle.c's power-of-two masked slot table while
+// keeping Grab and FindName lock-free on the hot read path (atomic slot table
+// + Actor.tryGrab + copy-on-write immutable name map).
 type HandleRegistry struct {
-	mu          sync.RWMutex
+	mu          sync.Mutex
 	harbor      uint32 // shifted into top 8 bits
 	handleIndex uint32
-	slots       []*Actor
+	slots       *handleSlotTable
+	slotsPtr    atomic.Pointer[handleSlotTable]
 	names       map[string]uint32
+	handleNames map[uint32][]string
+	namesPtr    atomic.Pointer[map[string]uint32]
 }
 
 func NewHandleRegistry(harbor uint8) *HandleRegistry {
-	return &HandleRegistry{
+	st := &handleSlotTable{entries: make([]atomic.Pointer[Actor], defaultSlotCap)}
+	emptyNames := make(map[string]uint32)
+	h := &HandleRegistry{
 		harbor:      uint32(harbor) << 24,
 		handleIndex: 1,
-		slots:       make([]*Actor, defaultSlotCap),
-		names:       make(map[string]uint32),
+		slots:       st,
+		names:       emptyNames,
+		handleNames: make(map[uint32][]string),
 	}
+	h.slotsPtr.Store(st)
+	h.namesPtr.Store(&emptyNames)
+	return h
 }
 
 func (h *HandleRegistry) Harbor() uint8 {
@@ -43,55 +58,61 @@ func (h *HandleRegistry) IsRemote(handle uint32) (harbor int, remote bool) {
 	return int(hb >> 24), hb != h.harbor && hb != 0
 }
 
+func (h *HandleRegistry) publishNamesLocked() {
+	snap := maps.Clone(h.names)
+	h.namesPtr.Store(&snap)
+}
+
 // Register assigns the next available 24-bit handle to actor.
 func (h *HandleRegistry) Register(actor *Actor) uint32 {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for {
-		slotCount := len(h.slots)
-		for i := 0; i < slotCount; i++ {
-			id := (i + int(h.handleIndex)) & handleMask
-			if id == 0 {
+		entries := h.slots.entries
+		slotCount := len(entries)
+		id := h.handleIndex
+		for i := 0; i < slotCount; i, id = i+1, id+1 {
+			if id > handleMask {
 				id = 1
 			}
-			hash := id & (slotCount - 1)
-			if h.slots[hash] == nil {
-				handle := uint32(id) | h.harbor
-				h.slots[hash] = actor
-				h.handleIndex = uint32((id + 1) & handleMask)
-				if h.handleIndex == 0 {
+			hash := int(id) & (slotCount - 1)
+			if entries[hash].Load() == nil {
+				handle := id | h.harbor
+				actor.handle = handle
+				entries[hash].Store(actor)
+				h.handleIndex = id + 1
+				if h.handleIndex > handleMask {
 					h.handleIndex = 1
 				}
-				actor.handle = handle
 				return handle
 			}
 		}
 		if slotCount*2 > handleMaxSlot {
 			panic("spacenet: handle slot table exhausted")
 		}
-		newSlots := make([]*Actor, slotCount*2)
-		for _, a := range h.slots {
-			if a != nil {
-				hash := int(a.handle) & (len(newSlots) - 1)
-				newSlots[hash] = a
+		newTable := &handleSlotTable{entries: make([]atomic.Pointer[Actor], slotCount*2)}
+		newMask := len(newTable.entries) - 1
+		for i := range entries {
+			if a := entries[i].Load(); a != nil {
+				newTable.entries[int(a.handle)&newMask].Store(a)
 			}
 		}
-		h.slots = newSlots
+		h.slots = newTable
+		h.slotsPtr.Store(newTable)
 	}
 }
 
 // Grab returns the live actor for handle with an incremented reference count,
-// or nil if retired/missing. Callers must call actor.Release() when done.
+// or nil if retired/missing. Lock-free on the hot path; callers must call
+// actor.Release() when done.
 func (h *HandleRegistry) Grab(handle uint32) *Actor {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
 	if handle == 0 {
 		return nil
 	}
-	hash := int(handle) & (len(h.slots) - 1)
-	a := h.slots[hash]
-	if a != nil && a.handle == handle {
-		a.grab()
+	st := h.slotsPtr.Load()
+	entries := st.entries
+	a := entries[int(handle)&(len(entries)-1)].Load()
+	if a != nil && a.handle == handle && a.tryGrab() {
 		return a
 	}
 	return nil
@@ -100,22 +121,26 @@ func (h *HandleRegistry) Grab(handle uint32) *Actor {
 // Retire removes handle (and any names bound to it) and returns the retired actor
 // (transferring the registry's reference to the caller, who must Release it).
 func (h *HandleRegistry) Retire(handle uint32) *Actor {
-	h.mu.Lock()
-	defer h.mu.Unlock()
 	if handle == 0 {
 		return nil
 	}
-	hash := int(handle) & (len(h.slots) - 1)
-	a := h.slots[hash]
+	h.mu.Lock()
+	entries := h.slots.entries
+	hash := int(handle) & (len(entries) - 1)
+	a := entries[hash].Load()
 	if a == nil || a.handle != handle {
+		h.mu.Unlock()
 		return nil
 	}
-	h.slots[hash] = nil
-	for k, v := range h.names {
-		if v == handle {
+	entries[hash].Store(nil)
+	if bound, ok := h.handleNames[handle]; ok {
+		for _, k := range bound {
 			delete(h.names, k)
 		}
+		delete(h.handleNames, handle)
+		h.publishNamesLocked()
 	}
+	h.mu.Unlock()
 	return a
 }
 
@@ -127,19 +152,29 @@ func (h *HandleRegistry) RetireAll(includeReserved ...bool) []*Actor {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	var out []*Actor
-	for i, a := range h.slots {
+	entries := h.slots.entries
+	namesDirty := false
+	for i := range entries {
+		a := entries[i].Load()
 		if a != nil && (all || !a.reserved) {
 			out = append(out, a)
-			h.slots[i] = nil
-			for k, v := range h.names {
-				if v == a.handle {
+			entries[i].Store(nil)
+			if bound, ok := h.handleNames[a.handle]; ok {
+				for _, k := range bound {
 					delete(h.names, k)
 				}
+				delete(h.handleNames, a.handle)
+				namesDirty = true
 			}
 		}
 	}
-	if all {
+	if all && len(h.names) > 0 {
 		clear(h.names)
+		clear(h.handleNames)
+		namesDirty = true
+	}
+	if namesDirty {
+		h.publishNamesLocked()
 	}
 	return out
 }
@@ -147,23 +182,21 @@ func (h *HandleRegistry) RetireAll(includeReserved ...bool) []*Actor {
 // SnapshotAll returns all currently registered actors with incremented ref counts.
 // Callers must Release each returned actor.
 func (h *HandleRegistry) SnapshotAll() []*Actor {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
+	st := h.slotsPtr.Load()
+	entries := st.entries
 	out := make([]*Actor, 0, 16)
-	for _, a := range h.slots {
-		if a != nil {
-			a.grab()
+	for i := range entries {
+		if a := entries[i].Load(); a != nil && a.tryGrab() {
 			out = append(out, a)
 		}
 	}
 	return out
 }
 
-// FindName looks up a local service name (without leading '.').
+// FindName looks up a local service name (without leading '.') lock-free.
 func (h *HandleRegistry) FindName(name string) uint32 {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	return h.names[name]
+	m := *h.namesPtr.Load()
+	return m[name]
 }
 
 // NameHandle binds a local name (without leading '.') to handle if unused.
@@ -175,6 +208,8 @@ func (h *HandleRegistry) NameHandle(handle uint32, name string) string {
 		return ""
 	}
 	h.names[name] = handle
+	h.handleNames[handle] = append(h.handleNames[handle], name)
+	h.publishNamesLocked()
 	return name
 }
 

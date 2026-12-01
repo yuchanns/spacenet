@@ -1,6 +1,6 @@
 # contrib/all
 
-Convenience aggregator returning all official `spacenet` contrib modules (`socket`, `crypt`, `tls`, `http`, `cluster`, `share`, `sproto`, and `debug`).
+Convenience aggregator returning all official `spacenet` contrib modules (`socket`, `crypt`, `tls`, `http`, `cluster`, `share`, and `sproto`).
 
 ## Usage
 

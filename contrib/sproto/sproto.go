@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 )
 
 // Wire type constants matching lualib-src/sproto/sproto.h.
@@ -512,8 +513,80 @@ func Pack(src []byte) []byte {
 	return out
 }
 
+// Dump formats the schema in the exact textual layout of sproto.c:sproto_dump.
+func (s *Schema) Dump() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "=== %d types ===\n", len(s.Types))
+	for i := range s.Types {
+		t := &s.Types[i]
+		fmt.Fprintf(&b, "%s\n", t.Name)
+		for j := range t.Fields {
+			f := &t.Fields[j]
+			baseType := f.Type &^ TypeArray
+			prefix := ""
+			if f.Type&TypeArray != 0 {
+				prefix = "*"
+			}
+			var typeName string
+			switch baseType {
+			case TypeStruct:
+				if f.St != nil {
+					typeName = f.St.Name
+				} else {
+					typeName = "invalid"
+				}
+			case TypeInteger:
+				typeName = "integer"
+			case TypeBoolean:
+				typeName = "boolean"
+			case TypeString:
+				if f.Extra == StringBinary {
+					typeName = "binary"
+				} else {
+					typeName = "string"
+				}
+			case TypeDouble:
+				typeName = "double"
+			default:
+				typeName = "invalid"
+			}
+			fmt.Fprintf(&b, "\t%s (%d) %s%s", f.Name, f.Tag, prefix, typeName)
+			if baseType == TypeInteger && f.Extra > 0 {
+				fmt.Fprintf(&b, "(%d)", f.Extra)
+			}
+			if f.Key >= 0 {
+				fmt.Fprintf(&b, " key[%d]", f.Key)
+				if f.Map && f.St != nil && len(f.St.Fields) > 1 {
+					fmt.Fprintf(&b, " value[%d]", f.St.Fields[1].Tag)
+				}
+			}
+			b.WriteByte('\n')
+		}
+	}
+	fmt.Fprintf(&b, "=== %d protocol ===\n", len(s.Protocols))
+	for i := range s.Protocols {
+		p := &s.Protocols[i]
+		if p.Req != nil {
+			fmt.Fprintf(&b, "\t%s (%d) request:%s", p.Name, p.Tag, p.Req.Name)
+		} else {
+			fmt.Fprintf(&b, "\t%s (%d) request:(null)", p.Name, p.Tag)
+		}
+		if p.Resp != nil {
+			fmt.Fprintf(&b, " response:%s", p.Resp.Name)
+		} else if p.Confirm {
+			b.WriteString(" response nil")
+		}
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
 // Unpack implements sproto's zero-decompression wire unpacking (sproto_unpack).
 func Unpack(src []byte) ([]byte, error) {
+	return unpackWithLimit(src, 0)
+}
+
+func unpackWithLimit(src []byte, maxSize int) ([]byte, error) {
 	out := make([]byte, 0, len(src)*2)
 	pos := 0
 	for pos < len(src) {
@@ -528,9 +601,15 @@ func Unpack(src []byte) ([]byte, error) {
 			if pos+n > len(src) {
 				return nil, errors.New("Invalid unpack stream")
 			}
+			if maxSize > 0 && len(out)+n > maxSize {
+				return nil, fmt.Errorf("object is too large (>%d)", maxSize)
+			}
 			out = append(out, src[pos:pos+n]...)
 			pos += n
 		} else {
+			if maxSize > 0 && len(out)+8 > maxSize {
+				return nil, fmt.Errorf("object is too large (>%d)", maxSize)
+			}
 			for i := 0; i < 8; i++ {
 				if (header>>uint(i))&1 != 0 {
 					if pos >= len(src) {

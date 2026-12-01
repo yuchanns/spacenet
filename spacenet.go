@@ -24,7 +24,10 @@ type Option func(*nodeConfig)
 
 // WithThreads sets the number of bounded actor worker goroutines.
 func WithThreads(n int) Option {
-	return func(c *nodeConfig) { c.rt.Threads = n }
+	return func(c *nodeConfig) {
+		c.rt.Threads = n
+		c.rt.ThreadsSet = true
+	}
 }
 
 // WithMonitorInterval configures the endless-loop monitor polling interval (default 5s).
@@ -34,7 +37,10 @@ func WithMonitorInterval(d time.Duration) Option {
 
 // WithHarbor sets the 8-bit harbor ID (default 0, standalone).
 func WithHarbor(id uint8) Option {
-	return func(c *nodeConfig) { c.rt.Harbor = id }
+	return func(c *nodeConfig) {
+		c.rt.Harbor = id
+		c.rt.HarborSet = true
+	}
 }
 
 // WithJIT enables MoeLua's optional native JIT tier on supported platforms.
@@ -52,6 +58,11 @@ func WithDisableOSFS() Option {
 	return func(c *nodeConfig) { c.rt.DisableOSFS = true }
 }
 
+// WithOutput redirects Lua print() output to w (defaults to os.Stdout).
+func WithOutput(w io.Writer) Option {
+	return func(c *nodeConfig) { c.rt.Output = w }
+}
+
 // WithLogOutput redirects default logger output to w (defaults to os.Stdout).
 func WithLogOutput(w io.Writer) Option {
 	return func(c *nodeConfig) { c.rt.LogOutput = w }
@@ -64,7 +75,10 @@ func WithLoggerFile(path string) Option {
 
 // WithBootstrap overrides the bootstrap service command (default "snlua bootstrap").
 func WithBootstrap(cmd string) Option {
-	return func(c *nodeConfig) { c.rt.Bootstrap = cmd }
+	return func(c *nodeConfig) {
+		c.rt.Bootstrap = cmd
+		c.rt.BootstrapSet = true
+	}
 }
 
 // WithStart sets the "start" Lua service launched by bootstrap.lua (default "main").
@@ -194,6 +208,18 @@ func (n *Node) GetEnv(key string) (string, bool) { return n.rt.GetEnv(key) }
 
 // SetEnv sets a Skynet environment variable.
 func (n *Node) SetEnv(key, val string) { n.rt.SetEnv(key, val) }
+
+// After schedules fn to run on the Node's 5-level hierarchical timing wheel after delay.
+// fn runs outside the wheel lock and must return promptly. The returned handle cancels in O(1).
+func (n *Node) After(delay time.Duration, fn func()) (*runtime.TimerHandle, error) {
+	return n.rt.Timer().After(delay, fn)
+}
+
+// WithTimeout returns a child context bound to the Node's timing wheel that is canceled
+// with context.DeadlineExceeded after delay, or unlinked in O(1) when canceled early.
+func (n *Node) WithTimeout(parent context.Context, delay time.Duration) (context.Context, context.CancelFunc, error) {
+	return n.rt.Timer().WithTimeout(parent, delay)
+}
 
 // Abort retires all actors to initiate clean shutdown.
 func (n *Node) Abort() { n.rt.Abort() }

@@ -88,6 +88,40 @@ func (m *Mailbox) expandLocked() {
 	m.queue = newQ
 }
 
+// PopWithStats pops one message while also returning the remaining queue length
+// and any newly triggered overload watermark in a single lock acquisition.
+func (m *Mailbox) PopWithStats() (msg Message, remLen int, overload int, ok bool) {
+	m.mu.Lock()
+	if m.head == m.tail {
+		m.overloadThreshold = mqOverloadBase
+		m.inGlobal = false
+		m.mu.Unlock()
+		return Message{}, 0, 0, false
+	}
+
+	msg = m.queue[m.head]
+	m.queue[m.head] = Message{} // clear references for GC
+	m.head++
+	if m.head >= len(m.queue) {
+		m.head = 0
+	}
+
+	remLen = m.tail - m.head
+	if remLen < 0 {
+		remLen += len(m.queue)
+	}
+	for remLen > m.overloadThreshold {
+		m.overload = remLen
+		m.overloadThreshold *= 2
+	}
+	overload = m.overload
+	if overload > 0 {
+		m.overload = 0
+	}
+	m.mu.Unlock()
+	return msg, remLen, overload, true
+}
+
 func (m *Mailbox) Pop() (Message, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

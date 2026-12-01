@@ -100,13 +100,20 @@ func (l *LayeredFS) ReadFile(name string) ([]byte, string, error) {
 }
 
 // LoadChunkUncached reads filename fresh from LayeredFS and compiles it without
-// consulting or updating CodeCache.
+// consulting or updating CodeCache (default "bt" mode).
 func (l *LayeredFS) LoadChunkUncached(filename string) (*moelua.Chunk, error) {
+	return l.LoadChunkUncachedMode(filename, "bt")
+}
+
+// LoadChunkUncachedMode reads filename fresh from LayeredFS and compiles it with
+// the given Lua loadfile mode ("bt", "t", "b") without consulting CodeCache.
+func (l *LayeredFS) LoadChunkUncachedMode(filename, mode string) (*moelua.Chunk, error) {
 	data, resolvedName, err := l.ReadFile(filename)
 	if err != nil {
 		return nil, err
 	}
-	return compileChunkBytes("@"+resolvedName, data)
+	ch, _, err := compileChunkBytes("@"+resolvedName, data, mode)
+	return ch, err
 }
 
 // SearchPath implements Lua 5.5 package.searchpath(name, path [, sep [, rep]])
@@ -132,198 +139,166 @@ func (l *LayeredFS) SearchPath(name, pathTemplate, sep, rep string) (string, str
 	return "", tried.String()
 }
 
-// CodeCacheMode controls Skynet-compatible bytecode sharing across actors.
+// CodeCacheMode controls per-service bytecode sharing (matching 3rd/lua/lauxlib.c:1298-1339).
 type CodeCacheMode int
 
 const (
-	CodeCacheON CodeCacheMode = iota
-	CodeCacheEXIST
-	CodeCacheOFF
+	CodeCacheOFF   CodeCacheMode = 0
+	CodeCacheEXIST CodeCacheMode = 1
+	CodeCacheON    CodeCacheMode = 2
 )
 
 func (m CodeCacheMode) String() string {
 	switch m {
-	case CodeCacheON:
-		return "ON"
-	case CodeCacheEXIST:
-		return "EXIST"
 	case CodeCacheOFF:
 		return "OFF"
+	case CodeCacheEXIST:
+		return "EXIST"
+	case CodeCacheON:
+		return "ON"
 	default:
 		return "ON"
 	}
 }
 
-type searchPathKey struct {
-	name string
-	tmpl string
-	sep  string
-	rep  string
+func ParseCodeCacheMode(name string) (CodeCacheMode, error) {
+	switch name {
+	case "OFF":
+		return CodeCacheOFF, nil
+	case "EXIST":
+		return CodeCacheEXIST, nil
+	case "ON":
+		return CodeCacheON, nil
+	default:
+		return CodeCacheON, fmt.Errorf("invalid option '%s' (expected 'OFF', 'EXIST', or 'ON')", name)
+	}
 }
 
-type searchPathResult struct {
-	filename string
-	errMsg   string
+type cachedChunk struct {
+	chunk    *moelua.Chunk
+	isBinary bool
 }
 
-// CodeCache compiles and caches immutable *moelua.Chunk bytecode prototypes
-// shared across all actors in a Node. Debug info is NEVER stripped so
-// debug.getupvalue(f, 1) == "_ENV" holds for skynet.service and sharetable.update.
+// CodeCache caches ONLY successfully compiled immutable *moelua.Chunk prototypes
+// shared across all actors in a Node, matching Skynet 3rd/lua/lauxlib.c:1341-1375.
+// Cache mode (OFF/EXIST/ON) is owned per Lua service in its own State Registry,
+// and missing files / searchpath misses are NEVER negatively cached.
 type CodeCache struct {
 	vfs *LayeredFS
 
-	mu       sync.RWMutex
-	mode     CodeCacheMode
-	chunks   map[string]*moelua.Chunk
-	paths    map[searchPathKey]searchPathResult
-	notFound map[string]struct{}
+	mu     sync.RWMutex
+	chunks map[string]cachedChunk
 }
 
 func NewCodeCache(vfs *LayeredFS) *CodeCache {
 	return &CodeCache{
-		vfs:      vfs,
-		mode:     CodeCacheON,
-		chunks:   make(map[string]*moelua.Chunk),
-		paths:    make(map[searchPathKey]searchPathResult),
-		notFound: make(map[string]struct{}),
+		vfs:    vfs,
+		chunks: make(map[string]cachedChunk),
 	}
-}
-
-func (c *CodeCache) Mode(newMode string) (string, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if newMode == "" {
-		return c.mode.String(), nil
-	}
-	switch strings.ToUpper(newMode) {
-	case "ON":
-		c.mode = CodeCacheON
-	case "EXIST":
-		c.mode = CodeCacheEXIST
-	case "OFF":
-		c.mode = CodeCacheOFF
-	default:
-		return "", fmt.Errorf("invalid codecache mode %q (expected ON, OFF, or EXIST)", newMode)
-	}
-	return c.mode.String(), nil
 }
 
 func (c *CodeCache) Clear() {
 	c.mu.Lock()
-	c.chunks = make(map[string]*moelua.Chunk)
-	c.paths = make(map[searchPathKey]searchPathResult)
-	c.notFound = make(map[string]struct{})
+	c.chunks = make(map[string]cachedChunk)
 	c.mu.Unlock()
 }
 
-// SearchPath resolves Lua module paths via LayeredFS, caching lookups whenever
-// CodeCache is not OFF so spawning thousands of actors avoids redundant os.Stat syscalls.
-func (c *CodeCache) SearchPath(name, pathTemplate, sep, rep string) (string, string) {
-	key := searchPathKey{name: name, tmpl: pathTemplate, sep: sep, rep: rep}
-	c.mu.RLock()
-	mode := c.mode
-	if mode != CodeCacheOFF {
-		if res, ok := c.paths[key]; ok {
-			c.mu.RUnlock()
-			return res.filename, res.errMsg
-		}
+// LoadChunk returns a compiled immutable *moelua.Chunk for filename according to
+// the caller service's CodeCacheMode and Lua loadfile mode ("bt", "t", "b").
+func (c *CodeCache) LoadChunk(filename, loadMode string, cacheMode CodeCacheMode) (*moelua.Chunk, error) {
+	if loadMode == "" {
+		loadMode = "bt"
 	}
-	c.mu.RUnlock()
-
-	filename, errMsg := c.vfs.SearchPath(name, pathTemplate, sep, rep)
-	if mode == CodeCacheON {
-		c.mu.Lock()
-		if c.mode == CodeCacheON {
-			c.paths[key] = searchPathResult{filename: filename, errMsg: errMsg}
-		}
-		c.mu.Unlock()
+	if cacheMode == CodeCacheOFF {
+		return c.vfs.LoadChunkUncachedMode(filename, loadMode)
 	}
-	return filename, errMsg
-}
 
-// LoadChunk returns a compiled immutable *moelua.Chunk for filename, respecting
-// the current CodeCache mode and LayeredFS precedence.
-func (c *CodeCache) LoadChunk(filename string) (*moelua.Chunk, error) {
 	key := normalizeVFSPath(filename)
 	if filepath.IsAbs(filename) {
 		key = filename
 	}
 
 	c.mu.RLock()
-	mode := c.mode
-	var cached *moelua.Chunk
-	var miss bool
-	if mode != CodeCacheOFF {
-		cached = c.chunks[key]
-		if cached == nil && mode == CodeCacheON {
-			_, miss = c.notFound[key]
-		}
-	}
+	entry, ok := c.chunks[key]
 	c.mu.RUnlock()
-
-	if cached != nil {
-		return cached, nil
+	if ok {
+		if entry.isBinary && !strings.ContainsRune(loadMode, 'b') {
+			return nil, fmt.Errorf("attempt to load a binary chunk (mode is '%s')", loadMode)
+		}
+		if !entry.isBinary && !strings.ContainsRune(loadMode, 't') {
+			return nil, fmt.Errorf("attempt to load a text chunk (mode is '%s')", loadMode)
+		}
+		return entry.chunk, nil
 	}
-	if miss {
-		return nil, fmt.Errorf("cannot open %s: No such file or directory", filename)
+
+	if cacheMode == CodeCacheEXIST {
+		return c.vfs.LoadChunkUncachedMode(filename, loadMode)
 	}
 
 	data, resolvedName, err := c.vfs.ReadFile(filename)
 	if err != nil {
-		if mode == CodeCacheON {
-			c.mu.Lock()
-			if c.mode == CodeCacheON {
-				c.notFound[key] = struct{}{}
-			}
-			c.mu.Unlock()
-		}
 		return nil, err
 	}
-	ch, err := compileChunkBytes("@"+resolvedName, data)
+	ch, isBin, err := compileChunkBytes("@"+resolvedName, data, loadMode)
 	if err != nil {
 		return nil, err
 	}
 
-	if mode == CodeCacheON {
-		c.mu.Lock()
-		if c.mode == CodeCacheON {
-			if existing := c.chunks[key]; existing != nil {
-				ch = existing
-			} else {
-				c.chunks[key] = ch
-			}
-			delete(c.notFound, key)
-		}
-		c.mu.Unlock()
+	c.mu.Lock()
+	if existing, exists := c.chunks[key]; exists {
+		ch = existing.chunk
+	} else {
+		c.chunks[key] = cachedChunk{chunk: ch, isBinary: isBin}
 	}
+	c.mu.Unlock()
 	return ch, nil
 }
 
-// compileChunkBytes handles UTF-8 BOM, leading shebang '#', and binary Lua chunks
-// just like Lua 5.5 luaL_loadfilex, preserving full debug metadata.
-func compileChunkBytes(chunkName string, data []byte) (*moelua.Chunk, error) {
+// compileChunkBytes strips UTF-8 BOM, strips leading '#' shebang BEFORE binary
+// signature detection (matching Lua 5.5 lauxlib.c:838-851 skipcomment -> LUA_SIGNATURE),
+// enforces mode ('b'/'t'), and compiles preserving full debug metadata.
+func compileChunkBytes(chunkName string, data []byte, mode string) (*moelua.Chunk, bool, error) {
+	if mode == "" {
+		mode = "bt"
+	}
 	// Strip UTF-8 BOM if present.
 	if bytes.HasPrefix(data, []byte{0xEF, 0xBB, 0xBF}) {
 		data = data[3:]
 	}
-	// Binary Lua 5.5 chunk.
-	if len(data) >= 4 && data[0] == 0x1b && data[1] == 'L' && data[2] == 'u' && data[3] == 'a' {
-		return moelua.LoadChunk(data)
-	}
-	// Strip leading '#' shebang line (preserving line count by keeping '\n').
+	// Strip leading '#' shebang comment FIRST (matching lauxlib.c:skipcomment).
+	hadComment := false
 	if len(data) > 0 && data[0] == '#' {
+		hadComment = true
 		if idx := bytes.IndexByte(data, '\n'); idx >= 0 {
-			data = data[idx:]
+			data = data[idx+1:]
 		} else {
 			data = nil
 		}
 	}
-	ch, err := moelua.Compile(chunkName, string(data))
+	// Binary Lua 5.5 chunk check AFTER skipcomment (matching lauxlib.c:840).
+	if len(data) >= 4 && data[0] == 0x1b && data[1] == 'L' && data[2] == 'u' && data[3] == 'a' {
+		if !strings.ContainsRune(mode, 'b') {
+			return nil, true, fmt.Errorf("attempt to load a binary chunk (mode is '%s')", mode)
+		}
+		ch, err := moelua.LoadChunk(data)
+		return ch, true, err
+	}
+	if !strings.ContainsRune(mode, 't') {
+		return nil, false, fmt.Errorf("attempt to load a text chunk (mode is '%s')", mode)
+	}
+	var src string
+	if hadComment {
+		// Restore newline to keep source line numbers aligned (lauxlib.c:839).
+		src = "\n" + string(data)
+	} else {
+		src = string(data)
+	}
+	ch, err := moelua.Compile(chunkName, src)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if ch == nil {
-		return nil, errors.New("empty chunk")
+		return nil, false, errors.New("empty chunk")
 	}
-	return ch, nil
+	return ch, false, nil
 }

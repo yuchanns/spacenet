@@ -11,10 +11,11 @@ import (
 
 const metaSocketBuffer = "spacenet_socket_buffer"
 
-// socketBuffer is a pure-Go ring/chunk buffer implementing Skynet's
+// socketBuffer is a pure-Go chunk buffer implementing Skynet's
 // socketdriver.buffer / push / pop / readall / clear / readline semantics.
 type socketBuffer struct {
 	chunks [][]byte
+	head   int
 	offset int
 	size   int
 }
@@ -29,8 +30,24 @@ func (sb *socketBuffer) push(data []byte) int {
 
 func (sb *socketBuffer) clear() {
 	sb.chunks = nil
+	sb.head = 0
 	sb.offset = 0
 	sb.size = 0
+}
+
+func (sb *socketBuffer) popFrontChunk() {
+	sb.chunks[sb.head] = nil
+	sb.head++
+	sb.offset = 0
+	if sb.head >= len(sb.chunks) {
+		sb.chunks = sb.chunks[:0]
+		sb.head = 0
+	} else if sb.head >= 64 && sb.head*2 >= len(sb.chunks) {
+		n := copy(sb.chunks, sb.chunks[sb.head:])
+		clear(sb.chunks[n:])
+		sb.chunks = sb.chunks[:n]
+		sb.head = 0
+	}
 }
 
 func (sb *socketBuffer) popBytes(sz int, skip int) []byte {
@@ -41,10 +58,25 @@ func (sb *socketBuffer) popBytes(sz int, skip int) []byte {
 	if want < 0 {
 		want = 0
 	}
+	// Fast path: single chunk covers the entire pop without extra allocation.
+	if sb.head < len(sb.chunks) {
+		cur := sb.chunks[sb.head]
+		avail := len(cur) - sb.offset
+		if avail >= sz {
+			res := cur[sb.offset : sb.offset+want]
+			sb.offset += sz
+			if sb.offset == len(cur) {
+				sb.popFrontChunk()
+			}
+			sb.size -= sz
+			return res
+		}
+	}
+
 	out := make([]byte, 0, want)
 	rem := sz
-	for rem > 0 && len(sb.chunks) > 0 {
-		cur := sb.chunks[0]
+	for rem > 0 && sb.head < len(sb.chunks) {
+		cur := sb.chunks[sb.head]
 		avail := len(cur) - sb.offset
 		if avail >= rem {
 			take := rem
@@ -54,9 +86,7 @@ func (sb *socketBuffer) popBytes(sz int, skip int) []byte {
 			}
 			sb.offset += take
 			if sb.offset == len(cur) {
-				sb.chunks[0] = nil
-				sb.chunks = sb.chunks[1:]
-				sb.offset = 0
+				sb.popFrontChunk()
 			}
 			rem = 0
 		} else {
@@ -64,9 +94,7 @@ func (sb *socketBuffer) popBytes(sz int, skip int) []byte {
 				copyN := min(avail, want-len(out))
 				out = append(out, cur[sb.offset:sb.offset+copyN]...)
 			}
-			sb.chunks[0] = nil
-			sb.chunks = sb.chunks[1:]
-			sb.offset = 0
+			sb.popFrontChunk()
 			rem -= avail
 		}
 	}
@@ -78,12 +106,18 @@ func (sb *socketBuffer) readAll() []byte {
 	if sb.size == 0 {
 		return nil
 	}
+	// Single-chunk fast path.
+	if sb.head+1 == len(sb.chunks) {
+		out := sb.chunks[sb.head][sb.offset:]
+		sb.clear()
+		return out
+	}
 	out := make([]byte, 0, sb.size)
-	for i, ch := range sb.chunks {
-		if i == 0 {
-			out = append(out, ch[sb.offset:]...)
+	for i := sb.head; i < len(sb.chunks); i++ {
+		if i == sb.head {
+			out = append(out, sb.chunks[i][sb.offset:]...)
 		} else {
-			out = append(out, ch...)
+			out = append(out, sb.chunks[i]...)
 		}
 	}
 	sb.clear()
@@ -92,15 +126,19 @@ func (sb *socketBuffer) readAll() []byte {
 
 func (sb *socketBuffer) findSep(sep []byte) int {
 	seplen := len(sep)
-	if seplen == 0 || sb.size < seplen || len(sb.chunks) == 0 {
+	if seplen == 0 {
+		// Match lua-socket.c:lreadline: empty separator matches at offset 0.
+		return 0
+	}
+	if sb.size < seplen || sb.head >= len(sb.chunks) {
 		return -1
 	}
 	// Fast path: single chunk.
-	if len(sb.chunks) == 1 {
-		return bytes.Index(sb.chunks[0][sb.offset:], sep)
+	if sb.head+1 == len(sb.chunks) {
+		return bytes.Index(sb.chunks[sb.head][sb.offset:], sep)
 	}
 	// Cross-chunk scan without copying.
-	ci := 0
+	ci := sb.head
 	off := sb.offset
 	maxPos := sb.size - seplen
 	for pos := 0; pos <= maxPos; pos++ {
@@ -171,7 +209,11 @@ func (m *manager) lPushBuffer(s *moelua.State, args []moelua.Value) ([]moelua.Va
 	if !ok || tok == 0 {
 		return nil, errors.New("need message block at param 3")
 	}
-	sz := int(toInt(args[3]))
+	szVal, ok := checkInt(args[3])
+	if !ok || szVal < 0 {
+		return nil, errors.New("bad argument #4 to 'push' (non-negative integer expected)")
+	}
+	sz := int(szVal)
 	data, ok := m.node.Msgs().Take(tok)
 	if !ok {
 		return nil, errors.New("invalid or freed message block at param 3")
@@ -191,7 +233,11 @@ func (m *manager) lPopBuffer(s *moelua.State, args []moelua.Value) ([]moelua.Val
 	if len(args) < 3 || !args[1].IsTable() {
 		return nil, errors.New("pop requires (buffer, pool, sz)")
 	}
-	sz := int(toInt(args[2]))
+	szVal, ok := checkInt(args[2])
+	if !ok || szVal < 0 {
+		return nil, errors.New("bad argument #3 to 'pop' (non-negative integer expected)")
+	}
+	sz := int(szVal)
 	if sb.size < sz || sz == 0 {
 		return []moelua.Value{moelua.Nil(), moelua.Int(int64(sb.size))}, nil
 	}
@@ -249,6 +295,9 @@ func (m *manager) lReadLine(s *moelua.State, args []moelua.Value) ([]moelua.Valu
 	}
 	if checkOnly {
 		return []moelua.Value{moelua.Bool(true)}, nil
+	}
+	if len(sep) == 0 {
+		return []moelua.Value{s.String("")}, nil
 	}
 	out := sb.popBytes(pos+len(sep), len(sep))
 	return []moelua.Value{s.String(string(out))}, nil

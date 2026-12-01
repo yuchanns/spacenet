@@ -8,7 +8,10 @@ import (
 	"crypto/md5"
 	"crypto/rand"
 	"crypto/sha1"
+	"crypto/subtle"
+	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math/bits"
@@ -246,30 +249,11 @@ func lDESDecode(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 }
 
 func lHexEncode(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
-	const hexChars = "0123456789abcdef"
 	text, err := checkString(s, args, 0)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]byte, len(text)*2)
-	for i := 0; i < len(text); i++ {
-		out[i*2] = hexChars[text[i]>>4]
-		out[i*2+1] = hexChars[text[i]&0xf]
-	}
-	return []moelua.Value{s.String(string(out))}, nil
-}
-
-func hexNibble(c byte) (byte, bool) {
-	switch {
-	case c >= '0' && c <= '9':
-		return c - '0', true
-	case c >= 'a' && c <= 'f':
-		return c - 'a' + 10, true
-	case c >= 'A' && c <= 'F':
-		return c - 'A' + 10, true
-	default:
-		return 0, false
-	}
+	return []moelua.Value{s.String(hex.EncodeToString([]byte(text)))}, nil
 }
 
 func lHexDecode(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
@@ -280,14 +264,9 @@ func lHexDecode(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 	if len(text)&1 != 0 {
 		return nil, fmt.Errorf("Invalid hex text size %d", len(text))
 	}
-	out := make([]byte, len(text)/2)
-	for i := 0; i < len(text); i += 2 {
-		hi, ok1 := hexNibble(text[i])
-		lo, ok2 := hexNibble(text[i+1])
-		if !ok1 || !ok2 {
-			return nil, errors.New("Invalid hex text")
-		}
-		out[i/2] = (hi << 4) | lo
+	out, err := hex.DecodeString(text)
+	if err != nil {
+		return nil, errors.New("Invalid hex text")
 	}
 	return []moelua.Value{s.String(string(out))}, nil
 }
@@ -442,28 +421,13 @@ func lHMACHash(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 }
 
 func mulModP(a, b uint64) uint64 {
-	var m uint64
-	for b != 0 {
-		if b&1 != 0 {
-			t := dhPrime - a
-			if m >= t {
-				m -= t
-			} else {
-				m += a
-			}
-		}
-		if a >= dhPrime-a {
-			a = a*2 - dhPrime
-		} else {
-			a = a * 2
-		}
-		b >>= 1
-	}
-	return m
+	// Precondition: a < dhPrime && b < dhPrime, so hi < dhPrime always holds.
+	hi, lo := bits.Mul64(a, b)
+	return bits.Rem64(hi, lo, dhPrime)
 }
 
 func powModP(a, b uint64) uint64 {
-	if a > dhPrime {
+	if a >= dhPrime {
 		a %= dhPrime
 	}
 	res := uint64(1)
@@ -526,59 +490,25 @@ func lDHSecret(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 }
 
 func lBase64Encode(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
-	const enc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 	text, err := checkString(s, args, 0)
 	if err != nil {
 		return nil, err
 	}
-	sz := len(text)
-	out := make([]byte, (sz+2)/3*4)
-	i, j := 0, 0
-	for ; i < sz-2; i += 3 {
-		v := uint32(text[i])<<16 | uint32(text[i+1])<<8 | uint32(text[i+2])
-		out[j] = enc[v>>18]
-		out[j+1] = enc[(v>>12)&0x3f]
-		out[j+2] = enc[(v>>6)&0x3f]
-		out[j+3] = enc[v&0x3f]
-		j += 4
-	}
-	switch sz - i {
-	case 1:
-		v := uint32(text[i])
-		out[j] = enc[v>>2]
-		out[j+1] = enc[(v&3)<<4]
-		out[j+2] = '='
-		out[j+3] = '='
-	case 2:
-		v := uint32(text[i])<<8 | uint32(text[i+1])
-		out[j] = enc[v>>10]
-		out[j+1] = enc[(v>>4)&0x3f]
-		out[j+2] = enc[(v&0xf)<<2]
-		out[j+3] = '='
-	}
-	return []moelua.Value{s.String(string(out))}, nil
+	return []moelua.Value{s.String(base64.StdEncoding.EncodeToString([]byte(text)))}, nil
 }
 
-var b64Table = [...]int{
-	62, -1, -1, -1, 63, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, -1,
-	-1, -1, -2, -1, -1, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,
-	10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
-	-1, -1, -1, -1, -1, -1, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35,
-	36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51,
+func isB64Char(c byte) bool {
+	return (c >= 'A' && c <= 'Z') ||
+		(c >= 'a' && c <= 'z') ||
+		(c >= '0' && c <= '9') ||
+		c == '+' || c == '/' || c == '='
 }
 
-func b64Index(c byte) int {
-	if c < 43 {
-		return -1
-	}
-	idx := int(c - 43)
-	if idx >= len(b64Table) {
-		return -1
-	}
-	return b64Table[idx]
-}
+var strictStdB64 = base64.StdEncoding.Strict()
 
-// lBase64Decode matches lua-crypt.c's exact lenient whitespace/missing-padding rules.
+// lBase64Decode delegates bit decoding and unused-bit validation to stdlib
+// base64.StdEncoding.Strict while preserving Skynet lua-crypt.c's exact
+// 4-character grouping, non-alphabet skipping, and missing-padding tolerance.
 func lBase64Decode(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 	text, err := checkString(s, args, 0)
 	if err != nil {
@@ -586,44 +516,29 @@ func lBase64Decode(s *moelua.State, args []moelua.Value) ([]moelua.Value, error)
 	}
 	sz := len(text)
 	out := make([]byte, 0, (sz+3)/4*3)
+	var grp [4]byte
+	var dst [3]byte
 	for i := 0; i < sz; {
-		padding := 0
-		var c [4]int
 		for j := 0; j < 4; {
 			if i >= sz {
-				c[j] = -2
-			} else {
-				c[j] = b64Index(text[i])
-			}
-			if c[j] == -1 {
+				grp[j] = '='
 				i++
+				j++
 				continue
 			}
-			if c[j] == -2 {
-				padding++
-			}
+			c := text[i]
 			i++
+			if !isB64Char(c) {
+				continue
+			}
+			grp[j] = c
 			j++
 		}
-		switch padding {
-		case 0:
-			v := uint32(c[0])<<18 | uint32(c[1])<<12 | uint32(c[2])<<6 | uint32(c[3])
-			out = append(out, byte(v>>16), byte(v>>8), byte(v))
-		case 1:
-			if c[3] != -2 || (c[2]&3) != 0 {
-				return nil, errors.New("Invalid base64 text")
-			}
-			v := uint32(c[0])<<10 | uint32(c[1])<<4 | uint32(c[2])>>2
-			out = append(out, byte(v>>8), byte(v))
-		case 2:
-			if c[3] != -2 || c[2] != -2 || (c[1]&0xf) != 0 {
-				return nil, errors.New("Invalid base64 text")
-			}
-			v := uint32(c[0])<<2 | uint32(c[1])>>4
-			out = append(out, byte(v))
-		default:
+		n, err := strictStdB64.Decode(dst[:], grp[:])
+		if err != nil {
 			return nil, errors.New("Invalid base64 text")
 		}
+		out = append(out, dst[:n]...)
 	}
 	return []moelua.Value{s.String(string(out))}, nil
 }
@@ -695,9 +610,7 @@ func preloadMD5Core(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 			return nil, errors.New("bad argument #2 to 'exor' (lengths must be equal)")
 		}
 		out := make([]byte, len(s1))
-		for i := range out {
-			out[i] = s1[i] ^ s2[i]
-		}
+		subtle.XORBytes(out, []byte(s1), []byte(s2))
 		return []moelua.Value{st.String(string(out))}, nil
 	}))
 	_ = tbl.SetString("crypt", s.NewFunc("md5.crypt", lMD5Crypt))

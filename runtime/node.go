@@ -1,7 +1,9 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -33,17 +35,27 @@ type InitHook struct {
 	Fn   func(*Node) (io.Closer, error)
 }
 
+// SocketLogFormatter optionally formats PTYPE_SOCKET payloads for LOGON output,
+// matching skynet-src/skynet_log.c:log_socket.
+type SocketLogFormatter interface {
+	FormatSocketLog() (msgType, id, ud int, data []byte, text string)
+}
+
 // Config configures a spacenet Node.
 type Config struct {
 	Threads         int
+	ThreadsSet      bool
 	MonitorInterval time.Duration
 	Harbor          uint8
+	HarborSet       bool
 	JIT             bool
 	BaseDir         string
 	DisableOSFS     bool
+	Output          io.Writer
 	LogOutput       io.Writer
 	LoggerFile      string
 	Bootstrap       string
+	BootstrapSet    bool
 	Env             map[string]string
 	FS              []fs.FS
 	ContribFS       []fs.FS
@@ -72,6 +84,7 @@ type Actor struct {
 	cpuStartNS   atomic.Int64
 	memUsage     atomic.Int64
 
+	hasLog  atomic.Bool
 	logMu   sync.Mutex
 	logfile *os.File
 
@@ -88,8 +101,16 @@ func (a *Actor) InterruptFlag() *atomic.Bool { return &a.sig0Flag }
 func (a *Actor) MemoryUsage() int64          { return a.memUsage.Load() }
 func (a *Actor) SetMemoryUsage(bytes int64)  { a.memUsage.Store(bytes) }
 
-func (a *Actor) grab() {
-	a.ref.Add(1)
+func (a *Actor) tryGrab() bool {
+	for {
+		cur := a.ref.Load()
+		if cur <= 0 {
+			return false
+		}
+		if a.ref.CompareAndSwap(cur, cur+1) {
+			return true
+		}
+	}
 }
 
 // Release decrements the actor's reference count and tears it down when reaching 0.
@@ -101,12 +122,15 @@ func (a *Actor) Release() {
 
 func (a *Actor) destroy() {
 	a.killCancel()
-	a.logMu.Lock()
-	if a.logfile != nil {
-		_ = a.logfile.Close()
-		a.logfile = nil
+	if a.hasLog.Swap(false) {
+		a.logMu.Lock()
+		if a.logfile != nil {
+			_, _ = fmt.Fprintf(a.logfile, "close time: %d\n", uint32(a.node.timer.Now()))
+			_ = a.logfile.Close()
+			a.logfile = nil
+		}
+		a.logMu.Unlock()
 	}
-	a.logMu.Unlock()
 
 	if a.handler != nil {
 		a.handler.Close(a)
@@ -134,14 +158,38 @@ func (a *Actor) NewSession() int32 {
 }
 
 func (a *Actor) writeServiceLog(msg *Message) {
+	if !a.hasLog.Load() {
+		return
+	}
 	a.logMu.Lock()
 	f := a.logfile
 	if f != nil {
-		_, _ = fmt.Fprintf(f, "%08x %d %d %d\n", msg.Source, msg.Type, msg.Session, len(msg.Data))
-		if len(msg.Data) > 0 {
-			_, _ = f.Write(msg.Data)
-			_, _ = f.Write([]byte{'\n'})
+		var line bytes.Buffer
+		if msg.Type == PTypeSocket {
+			if sf, ok := msg.Payload.(SocketLogFormatter); ok {
+				mtype, id, ud, data, text := sf.FormatSocketLog()
+				fmt.Fprintf(&line, "[socket] %d %d %d ", mtype, id, ud)
+				if data == nil {
+					if idx := strings.IndexByte(text, 0); idx >= 0 {
+						text = text[:idx]
+					}
+					fmt.Fprintf(&line, "[%s]\n", text)
+				} else {
+					line.WriteString(hex.EncodeToString(data))
+					line.WriteByte('\n')
+				}
+			} else {
+				fmt.Fprintf(&line, "[socket] 0 0 %d %s\n", len(msg.Data), hex.EncodeToString(msg.Data))
+			}
+		} else {
+			ti := uint32(a.node.timer.Now())
+			fmt.Fprintf(&line, ":%08x %d %d %d ", msg.Source, msg.Type, msg.Session, ti)
+			if len(msg.Data) > 0 {
+				line.WriteString(hex.EncodeToString(msg.Data))
+			}
+			line.WriteByte('\n')
 		}
+		_, _ = f.Write(line.Bytes())
 	}
 	a.logMu.Unlock()
 }
@@ -189,6 +237,9 @@ type Node struct {
 
 	logOutput   io.Writer
 	loggerActor *Actor
+	bridgeMu    sync.Mutex
+	bridgeActor *Actor
+	bridgeSvc   *goBridgeService
 	harborMu    sync.RWMutex
 	localHarbor *localHarborService
 	monitorExit atomic.Uint32
@@ -240,20 +291,30 @@ func NewNode(cfg Config) (*Node, error) {
 	cache := NewCodeCache(vfs)
 
 	envMap := map[string]string{
-		"thread":     strconv.Itoa(cfg.Threads),
-		"harbor":     strconv.Itoa(int(cfg.Harbor)),
 		"lualoader":  "./lualib/loader.lua",
 		"luaservice": "./service/?.lua;./test/?.lua;./examples/?.lua",
 		"lua_path":   "./lualib/?.lua;./lualib/?/init.lua",
 		"lua_cpath":  "./luaclib/?.so",
-		"bootstrap":  cfg.Bootstrap,
 	}
 	for k, v := range cfg.Env {
 		envMap[k] = v
 	}
+	if cfg.ThreadsSet || envMap["thread"] == "" {
+		envMap["thread"] = strconv.Itoa(cfg.Threads)
+	}
+	if cfg.HarborSet || envMap["harbor"] == "" {
+		envMap["harbor"] = strconv.Itoa(int(cfg.Harbor))
+	}
+	if cfg.BootstrapSet || envMap["bootstrap"] == "" {
+		envMap["bootstrap"] = cfg.Bootstrap
+	}
 	profileDef := true
-	if v, ok := envMap["profile"]; ok && (v == "false" || v == "0") {
-		profileDef = false
+	if v, ok := envMap["profile"]; ok {
+		if v == "false" || v == "0" {
+			profileDef = false
+		}
+	} else {
+		envMap["profile"] = "true"
 	}
 
 	n := &Node{
@@ -358,6 +419,12 @@ func (n *Node) Objs() *ObjRegistry       { return n.objs }
 func (n *Node) VFS() *LayeredFS          { return n.vfs }
 func (n *Node) CodeCache() *CodeCache    { return n.cache }
 func (n *Node) LogOutput() io.Writer     { return n.logOutput }
+func (n *Node) Output() io.Writer {
+	if n.cfg.Output != nil {
+		return n.cfg.Output
+	}
+	return os.Stdout
+}
 func (n *Node) ActiveActors() int64      { return n.activeActors.Load() }
 
 // MemoryInfo returns the last recorded Lua VM memory usage (in bytes) for every
@@ -458,6 +525,7 @@ func (n *Node) signalZeroIfEmpty() {
 // Start launches the configured bootstrap service (default "snlua bootstrap").
 func (n *Node) Start() error {
 	boot, _ := n.GetEnv("bootstrap")
+	boot = strings.TrimSpace(boot)
 	if boot == "" {
 		boot = "snlua bootstrap"
 	}
@@ -477,6 +545,12 @@ func (n *Node) Start() error {
 	return nil
 }
 
+// ReopenLogger sends a PTYPE_SYSTEM signal to the built-in logger service
+// to reopen its log file (matching Skynet's SIGHUP log rotation handler).
+func (n *Node) ReopenLogger() {
+	n.SendName(nil, 0, ".logger", PTypeSystem, 0, nil)
+}
+
 // Wait blocks until all non-reserved actors exit (or ctx is canceled).
 func (n *Node) Wait(ctx context.Context) error {
 	n.zeroMu.Lock()
@@ -490,13 +564,23 @@ func (n *Node) Wait(ctx context.Context) error {
 	}
 }
 
-// Abort retires all non-reserved actors, signaling the node to shut down.
+// Abort retires all non-reserved actors, looping until no actors spawned during
+// teardown remain (matching skynet_handle_retireall).
 func (n *Node) Abort() {
-	actors := n.handles.RetireAll(false)
-	for _, a := range actors {
-		a.retired.Store(true)
-		a.killCancel()
-		a.Release()
+	closing := n.closed.Load()
+	for {
+		actors := n.handles.RetireAll(false)
+		if len(actors) == 0 {
+			break
+		}
+		for _, a := range actors {
+			a.retired.Store(true)
+			if closing {
+				a.sig0Flag.Store(true)
+			}
+			a.killCancel()
+			a.Release()
+		}
 	}
 	n.signalZeroIfEmpty()
 }
@@ -529,6 +613,20 @@ func (n *Node) Close() error {
 		// Stop worker pool (rejects further pushes and wakes idle workers).
 		n.globalQ.Close()
 		n.workerWG.Wait()
+
+		// Retire and release the persistent Go->Lua bridge actor if initialized.
+		n.bridgeMu.Lock()
+		bridge := n.bridgeActor
+		n.bridgeActor = nil
+		n.bridgeSvc = nil
+		n.bridgeMu.Unlock()
+		if bridge != nil {
+			if retired := n.handles.Retire(bridge.handle); retired != nil {
+				retired.retired.Store(true)
+				retired.Release()
+			}
+			bridge.Release()
+		}
 
 		// Retire, drain, and release the reserved logger actor now that all workers stopped.
 		if n.loggerActor != nil {
@@ -699,6 +797,12 @@ func (n *Node) dropMessage(handle uint32, msg Message) {
 // Send delivers a message to destination handle, mirroring skynet_send.
 // Returns session (>= 0), -1 on invalid destination, or -2 on oversized payload.
 func (n *Node) Send(ctx *Actor, source, dest uint32, msgType int, session int32, data []byte) int32 {
+	return n.SendWithPayload(ctx, source, dest, msgType, session, data, nil)
+}
+
+// SendWithPayload delivers a message with an optional typed Go payload (e.g. forwarded
+// socket event) to destination handle.
+func (n *Node) SendWithPayload(ctx *Actor, source, dest uint32, msgType int, session int32, data []byte, typedPayload any) int32 {
 	ptype := uint8(msgType & PTypeMask)
 	if len(data) > MaxMessageSize {
 		src := source
@@ -706,7 +810,7 @@ func (n *Node) Send(ctx *Actor, source, dest uint32, msgType int, session int32,
 			src = ctx.handle
 		}
 		n.Error(src, "error: The message to %x is too large", dest)
-		n.invokeDropHandler(&Message{Source: src, Session: session, Type: ptype, Data: data})
+		n.invokeDropHandler(&Message{Source: src, Session: session, Type: ptype, Data: data, Payload: typedPayload})
 		return -2
 	}
 	allocSession := (msgType & PTypeTagAllocSession) != 0
@@ -719,9 +823,9 @@ func (n *Node) Send(ctx *Actor, source, dest uint32, msgType int, session int32,
 		source = ctx.handle
 	}
 	if dest == 0 {
-		if len(data) > 0 {
+		if len(data) > 0 || typedPayload != nil {
 			n.Error(source, "error: Destination address can't be 0")
-			n.invokeDropHandler(&Message{Source: source, Session: session, Type: ptype, Data: data})
+			n.invokeDropHandler(&Message{Source: source, Session: session, Type: ptype, Data: data, Payload: typedPayload})
 			return -1
 		}
 		return session
@@ -740,6 +844,7 @@ func (n *Node) Send(ctx *Actor, source, dest uint32, msgType int, session int32,
 		Session: session,
 		Type:    ptype,
 		Data:    payload,
+		Payload: typedPayload,
 	}
 	if !n.pushMessage(dest, msg) {
 		n.invokeDropHandler(&msg)
@@ -764,13 +869,18 @@ func (n *Node) clearHarbor(h *localHarborService) {
 
 // SendName resolves addr (":hex", ".localname", or standalone global name) and sends a message.
 func (n *Node) SendName(ctx *Actor, source uint32, addr string, msgType int, session int32, data []byte) int32 {
+	return n.SendNameWithPayload(ctx, source, addr, msgType, session, data, nil)
+}
+
+// SendNameWithPayload resolves addr and delivers a message with an optional typed Go payload.
+func (n *Node) SendNameWithPayload(ctx *Actor, source uint32, addr string, msgType int, session int32, data []byte, typedPayload any) int32 {
 	ptype := uint8(msgType & PTypeMask)
 	if len(addr) == 0 {
 		src := source
 		if src == 0 && ctx != nil {
 			src = ctx.handle
 		}
-		n.invokeDropHandler(&Message{Source: src, Session: session, Type: ptype, Data: data})
+		n.invokeDropHandler(&Message{Source: src, Session: session, Type: ptype, Data: data, Payload: typedPayload})
 		return -1
 	}
 	if addr[0] == ':' || addr[0] == '.' {
@@ -780,10 +890,10 @@ func (n *Node) SendName(ctx *Actor, source uint32, addr string, msgType int, ses
 			if src == 0 && ctx != nil {
 				src = ctx.handle
 			}
-			n.invokeDropHandler(&Message{Source: src, Session: session, Type: ptype, Data: data})
+			n.invokeDropHandler(&Message{Source: src, Session: session, Type: ptype, Data: data, Payload: typedPayload})
 			return -1
 		}
-		return n.Send(ctx, source, dest, msgType, session, data)
+		return n.SendWithPayload(ctx, source, dest, msgType, session, data, typedPayload)
 	}
 
 	// Global name (standalone local harbor routing).
@@ -793,7 +903,7 @@ func (n *Node) SendName(ctx *Actor, source uint32, addr string, msgType int, ses
 			src = ctx.handle
 		}
 		n.Error(src, "error: The message to %s is too large", addr)
-		n.invokeDropHandler(&Message{Source: src, Session: session, Type: ptype, Data: data})
+		n.invokeDropHandler(&Message{Source: src, Session: session, Type: ptype, Data: data, Payload: typedPayload})
 		return -2
 	}
 	allocSession := (msgType & PTypeTagAllocSession) != 0
@@ -818,6 +928,7 @@ func (n *Node) SendName(ctx *Actor, source uint32, addr string, msgType int, ses
 		Session: session,
 		Type:    ptype,
 		Data:    payload,
+		Payload: typedPayload,
 	}
 	n.harborMu.RLock()
 	h := n.localHarbor
@@ -961,7 +1072,11 @@ func (n *Node) Command(actor *Actor, cmd, param string) (string, bool) {
 			if actor.profile.Load() {
 				start := actor.cpuStartNS.Load()
 				if start > 0 {
-					return fmt.Sprintf("%f", float64(time.Now().UnixNano()-start)/1e9), true
+					diff := threadCPUTimeNS() - start
+					if diff < 0 {
+						diff = 0
+					}
+					return fmt.Sprintf("%f", float64(diff)/1e9), true
 				}
 			}
 			return "0", true
@@ -990,7 +1105,14 @@ func (n *Node) Command(actor *Actor, cmd, param string) (string, bool) {
 		target.logMu.Lock()
 		if target.logfile == nil {
 			if f, err := os.OpenFile(fname, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); err == nil {
+				nowCS := n.timer.Now()
+				ti := time.Unix(int64(n.timer.StartTime()+nowCS/100), 0)
+				n.Error(actor.handle, "Open log file %s", fname)
+				_, _ = fmt.Fprintf(f, "open time: %d %s\n", uint32(nowCS), ti.Format(time.ANSIC))
 				target.logfile = f
+				target.hasLog.Store(true)
+			} else {
+				n.Error(actor.handle, "Open log file %s fail", fname)
 			}
 		}
 		target.logMu.Unlock()
@@ -1008,6 +1130,9 @@ func (n *Node) Command(actor *Actor, cmd, param string) (string, bool) {
 		defer target.Release()
 		target.logMu.Lock()
 		if target.logfile != nil {
+			target.hasLog.Store(false)
+			n.Error(actor.handle, "Close log file :%08x", h)
+			_, _ = fmt.Fprintf(target.logfile, "close time: %d\n", uint32(n.timer.Now()))
 			_ = target.logfile.Close()
 			target.logfile = nil
 		}
@@ -1042,6 +1167,7 @@ func (n *Node) Command(actor *Actor, cmd, param string) (string, bool) {
 
 func (n *Node) workerLoop(mon *workerMonitor, weight int) {
 	defer n.workerWG.Done()
+
 	var q *Mailbox
 	for {
 		if q == nil {
@@ -1073,19 +1199,18 @@ func (n *Node) dispatchQueue(mon *workerMonitor, q *Mailbox, weight int) *Mailbo
 		if actor.retired.Load() {
 			break
 		}
-		msg, ok := q.Pop()
+		msg, rem, ov, ok := q.PopWithStats()
 		if !ok {
 			actor.Release()
 			return n.globalQ.Pop()
 		}
 		if i == 0 && weight >= 0 {
-			rem := q.Len()
 			batch = rem >> uint(weight)
 			if batch < 1 {
 				batch = 1
 			}
 		}
-		if ov := q.ConsumeOverload(); ov > 0 {
+		if ov > 0 {
 			n.Error(handle, "error: May overload, message queue length = %d", ov)
 		}
 
@@ -1094,11 +1219,18 @@ func (n *Node) dispatchQueue(mon *workerMonitor, q *Mailbox, weight int) *Mailbo
 		actor.writeServiceLog(&msg)
 		actor.messageCount.Add(1)
 		if actor.profile.Load() {
-			start := time.Now().UnixNano()
+			// Pin to the current OS thread only for the active dispatch slice so
+			// threadCPUTimeNS() stays monotonic without forcing kernel thread
+			// wakeups when workers park in globalQ.PopWait().
+			stdruntime.LockOSThread()
+			start := threadCPUTimeNS()
 			actor.cpuStartNS.Store(start)
 			_ = actor.handler.Dispatch(actor, &msg)
-			cost := time.Now().UnixNano() - start
-			actor.cpuCostNS.Add(cost)
+			cost := threadCPUTimeNS() - start
+			stdruntime.UnlockOSThread()
+			if cost > 0 {
+				actor.cpuCostNS.Add(cost)
+			}
 			actor.cpuStartNS.Store(0)
 		} else {
 			_ = actor.handler.Dispatch(actor, &msg)
@@ -1143,8 +1275,104 @@ func (n *Node) monitorLoop() {
 	}
 }
 
+type goCallResult struct {
+	vals []any
+	err  error
+}
+
+type goBridgeService struct {
+	mu      sync.Mutex
+	pending map[int32]chan goCallResult
+	closed  bool
+}
+
+func (b *goBridgeService) Init(_ *Actor, _ string) error { return nil }
+
+func (b *goBridgeService) register(sess int32, ch chan goCallResult) bool {
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return false
+	}
+	b.pending[sess] = ch
+	b.mu.Unlock()
+	return true
+}
+
+func (b *goBridgeService) cancel(sess int32) {
+	b.mu.Lock()
+	delete(b.pending, sess)
+	b.mu.Unlock()
+}
+
+func (b *goBridgeService) Dispatch(_ *Actor, msg *Message) error {
+	b.mu.Lock()
+	ch, ok := b.pending[msg.Session]
+	if ok {
+		delete(b.pending, msg.Session)
+	}
+	b.mu.Unlock()
+	if !ok {
+		return nil
+	}
+	if msg.Type == PTypeError {
+		ch <- goCallResult{err: errors.New("spacenet: remote service returned PTYPE_ERROR")}
+		return nil
+	}
+	vals, uerr := UnpackGoValues(msg.Data)
+	ch <- goCallResult{vals: vals, err: uerr}
+	return nil
+}
+
+func (b *goBridgeService) Signal(_ *Actor, _ int) {}
+
+func (b *goBridgeService) Close(_ *Actor) {
+	b.mu.Lock()
+	b.closed = true
+	for sess, ch := range b.pending {
+		delete(b.pending, sess)
+		select {
+		case ch <- goCallResult{err: errors.New("spacenet: node is closed")}:
+		default:
+		}
+	}
+	b.mu.Unlock()
+}
+
+func (n *Node) getBridgeActor() (*Actor, *goBridgeService, error) {
+	n.bridgeMu.Lock()
+	defer n.bridgeMu.Unlock()
+	if n.bridgeActor != nil {
+		return n.bridgeActor, n.bridgeSvc, nil
+	}
+	n.lifeMu.RLock()
+	if n.closed.Load() {
+		n.lifeMu.RUnlock()
+		return nil, nil, errors.New("spacenet: node is closed")
+	}
+	svc := &goBridgeService{pending: make(map[int32]chan goCallResult)}
+	killCtx, killCancel := context.WithCancel(context.Background())
+	actor := &Actor{
+		node:       n,
+		handler:    svc,
+		reserved:   true,
+		killCtx:    killCtx,
+		killCancel: killCancel,
+	}
+	actor.ref.Store(2) // 1 for HandleRegistry + 1 for n.bridgeActor
+	handle := n.handles.Register(actor)
+	actor.queue = NewMailbox(handle)
+	actor.initDone.Store(true)
+	n.globalQ.Push(actor.queue)
+	n.bridgeActor = actor
+	n.bridgeSvc = svc
+	n.lifeMu.RUnlock()
+	return actor, svc, nil
+}
+
 // CallLua sends a PTYPE_LUA call from Go code to a Lua service (identified by
 // handle or ".name") and waits for its response or ctx cancellation.
+// Reuses a single persistent reserved bridge actor multiplexed by session ID.
 func (n *Node) CallLua(ctx context.Context, target string, args ...any) ([]any, error) {
 	dest := n.handles.ParseHandle(target)
 	if dest == 0 {
@@ -1155,62 +1383,30 @@ func (n *Node) CallLua(ctx context.Context, target string, args ...any) ([]any, 
 		return nil, err
 	}
 
-	type callResult struct {
-		vals []any
-		err  error
-	}
-	resCh := make(chan callResult, 1)
-
-	caller := &ephemeralCaller{
-		onMsg: func(m *Message) {
-			if m.Type == PTypeError {
-				resCh <- callResult{err: errors.New("spacenet: remote service returned PTYPE_ERROR")}
-				return
-			}
-			vals, uerr := UnpackGoValues(m.Data)
-			resCh <- callResult{vals: vals, err: uerr}
-		},
+	actor, svc, err := n.getBridgeActor()
+	if err != nil {
+		return nil, err
 	}
 
-	killCtx, killCancel := context.WithCancel(context.Background())
-	actor := &Actor{
-		node:       n,
-		handler:    caller,
-		reserved:   true,
-		killCtx:    killCtx,
-		killCancel: killCancel,
-	}
-	actor.ref.Store(2)
-	n.lifeMu.RLock()
-	if n.closed.Load() {
-		n.lifeMu.RUnlock()
-		killCancel()
+	sess := actor.NewSession()
+	resCh := make(chan goCallResult, 1)
+	if !svc.register(sess, resCh) {
 		return nil, errors.New("spacenet: node is closed")
 	}
-	handle := n.handles.Register(actor)
-	actor.queue = NewMailbox(handle)
-	actor.initDone.Store(true)
-	n.globalQ.Push(actor.queue)
-	n.lifeMu.RUnlock()
-	defer func() {
-		if retired := n.handles.Retire(handle); retired != nil {
-			retired.retired.Store(true)
-			retired.Release()
-		}
-		actor.Release()
-	}()
 
-	sess := n.Send(actor, handle, dest, PTypeLua|PTypeTagAllocSession, 0, payload)
-	if sess < 0 {
-		return nil, fmt.Errorf("spacenet: failed to send to %q (code %d)", target, sess)
+	if ret := n.Send(actor, actor.handle, dest, PTypeLua|PTypeTagDontCopy, sess, payload); ret < 0 {
+		svc.cancel(sess)
+		return nil, fmt.Errorf("spacenet: failed to send to %q (code %d)", target, ret)
 	}
 
 	select {
 	case r := <-resCh:
 		return r.vals, r.err
 	case <-n.closeCh:
+		svc.cancel(sess)
 		return nil, errors.New("spacenet: node is closed")
 	case <-ctx.Done():
+		svc.cancel(sess)
 		return nil, ctx.Err()
 	}
 }
@@ -1225,25 +1421,8 @@ func (n *Node) SendLua(target string, args ...any) error {
 	if err != nil {
 		return err
 	}
-	if s := n.Send(nil, 0, dest, PTypeLua, 0, payload); s < 0 {
+	if s := n.Send(nil, 0, dest, PTypeLua|PTypeTagDontCopy, 0, payload); s < 0 {
 		return fmt.Errorf("spacenet: failed to send to %q (code %d)", target, s)
 	}
 	return nil
 }
-
-type ephemeralCaller struct {
-	once  sync.Once
-	onMsg func(*Message)
-}
-
-func (e *ephemeralCaller) Init(_ *Actor, _ string) error { return nil }
-func (e *ephemeralCaller) Dispatch(_ *Actor, msg *Message) error {
-	e.once.Do(func() {
-		if e.onMsg != nil {
-			e.onMsg(msg)
-		}
-	})
-	return nil
-}
-func (e *ephemeralCaller) Signal(_ *Actor, _ int) {}
-func (e *ephemeralCaller) Close(_ *Actor)         {}

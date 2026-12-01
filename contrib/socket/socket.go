@@ -4,6 +4,7 @@
 package socket
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/yuchanns/moelua"
+	"github.com/yuchanns/moelua/vm"
 	"github.com/yuchanns/spacenet/runtime"
 	"github.com/yuchanns/spacenet/runtime/contrib"
 )
@@ -34,7 +36,8 @@ const (
 	udpProtoIPv4 = 1
 	udpProtoIPv6 = 2
 
-	defaultWarnSize = 64 * 1024
+	// Matches Skynet's WARNING_SIZE (skynet-src/socket_server.c).
+	defaultWarnSize = 1024 * 1024
 )
 
 const extKey = "contrib.socket.manager"
@@ -47,6 +50,19 @@ type SocketEvent struct {
 	Data    []byte
 	Text    string
 	UDPAddr []byte
+}
+
+// FormatSocketLog implements runtime.SocketLogFormatter to format PTYPE_SOCKET
+// entries in service logs identically to Skynet's skynet_log.c:log_socket.
+func (e *SocketEvent) FormatSocketLog() (mtype, id, ud int, data []byte, text string) {
+	if e.Type == SocketTypeData || e.Type == SocketTypeUDP {
+		data = e.Data
+		if data == nil {
+			data = []byte{}
+		}
+		return e.Type, e.ID, e.UD, data, ""
+	}
+	return e.Type, e.ID, e.UD, nil, e.Text
 }
 
 // New returns the socket contrib.
@@ -89,12 +105,50 @@ type writeItem struct {
 	addr *net.UDPAddr // non-nil for unconnected UDP sendto
 }
 
+type writeQueue struct {
+	items []writeItem
+	head  int
+}
+
+func (q *writeQueue) len() int {
+	return len(q.items) - q.head
+}
+
+func (q *writeQueue) push(it writeItem) {
+	q.items = append(q.items, it)
+}
+
+func (q *writeQueue) pop() (writeItem, bool) {
+	if q.head >= len(q.items) {
+		return writeItem{}, false
+	}
+	it := q.items[q.head]
+	q.items[q.head] = writeItem{}
+	q.head++
+	if q.head >= len(q.items) {
+		q.items = q.items[:0]
+		q.head = 0
+	} else if q.head >= 64 && q.head*2 >= len(q.items) {
+		n := copy(q.items, q.items[q.head:])
+		clear(q.items[n:])
+		q.items = q.items[:n]
+		q.head = 0
+	}
+	return it, true
+}
+
+func (q *writeQueue) clear() {
+	clear(q.items)
+	q.items = nil
+	q.head = 0
+}
+
 type sockEntry struct {
 	id   int
 	kind sockKind
 
-	mu        sync.Mutex
-	owner     uint32
+	mu           sync.Mutex
+	owner        uint32
 	conn         net.Conn
 	listener     net.Listener
 	pktConn      net.PacketConn
@@ -103,12 +157,15 @@ type sockEntry struct {
 	bindDone     chan struct{}
 	udpPeer      *net.UDPAddr
 	localAddr    string
+	listenSock   string
 	peerAddr     string
 
+	connecting    bool
 	started       bool
 	readerRunning bool
 	paused        bool
 	pauseCond     *sync.Cond
+	writeCond     *sync.Cond
 	stopCh        chan struct{}
 	readClosed    bool
 	errored       bool
@@ -116,11 +173,12 @@ type sockEntry struct {
 	closed        bool
 	closeSent     bool
 
-	highQ    []writeItem
-	lowQ     []writeItem
-	wbSize   int64
-	warnSize int64
-	writing  bool
+	highQ         writeQueue
+	lowQ          writeQueue
+	wbSize        int64
+	warnSize      int64
+	writing       bool
+	writerRunning bool
 
 	statRead  atomic.Uint64
 	statWrite atomic.Uint64
@@ -150,22 +208,43 @@ func newManager(n *runtime.Node) *manager {
 	}
 }
 
+func (m *manager) nextPositiveID() int {
+	for {
+		cur := m.nextID.Load()
+		next := cur + 1
+		if next <= 0 {
+			next = 1
+		}
+		if m.nextID.CompareAndSwap(cur, next) {
+			return int(next)
+		}
+	}
+}
+
 func (m *manager) allocEntry(kind sockKind, owner uint32, initFn func(*sockEntry)) *sockEntry {
-	id := int(m.nextID.Add(1))
 	e := &sockEntry{
-		id:     id,
 		kind:   kind,
 		owner:  owner,
 		stopCh: make(chan struct{}),
 	}
 	e.pauseCond = sync.NewCond(&e.mu)
+	e.writeCond = sync.NewCond(&e.mu)
 	if initFn != nil {
 		initFn(e)
 	}
 	m.mu.Lock()
 	closed := m.closed.Load()
 	if !closed {
-		m.sockets[id] = e
+		for {
+			id := m.nextPositiveID()
+			if _, exists := m.sockets[id]; !exists {
+				e.id = id
+				m.sockets[id] = e
+				break
+			}
+		}
+	} else {
+		e.id = m.nextPositiveID()
 	}
 	m.mu.Unlock()
 	if closed {
@@ -230,17 +309,24 @@ func (e *sockEntry) failTransport(m *manager, err error) {
 		return
 	}
 	e.errored = true
+	e.connecting = false
 	conn := e.conn
+	pc := e.pktConn
 	owner := e.owner
-	e.highQ = nil
-	e.lowQ = nil
+	e.highQ.clear()
+	e.lowQ.clear()
 	e.wbSize = 0
 	e.warnSize = 0
+	e.writing = false
 	e.pauseCond.Broadcast()
+	e.writeCond.Broadcast()
 	e.mu.Unlock()
 
 	if conn != nil {
 		_ = conn.Close()
+	}
+	if pc != nil {
+		_ = pc.Close()
 	}
 	if !m.emit(owner, &SocketEvent{
 		Type: SocketTypeError,
@@ -283,8 +369,10 @@ func (e *sockEntry) forceClose(m *manager, notify bool) {
 	alreadyClosed := e.closed
 	e.closed = true
 	e.closing = true
+	e.connecting = false
 	e.paused = false
 	e.pauseCond.Broadcast()
+	e.writeCond.Broadcast()
 	conn := e.conn
 	ln := e.listener
 	pc := e.pktConn
@@ -295,9 +383,10 @@ func (e *sockEntry) forceClose(m *manager, notify bool) {
 	if sendClose {
 		e.closeSent = true
 	}
-	e.highQ = nil
-	e.lowQ = nil
+	e.highQ.clear()
+	e.lowQ.clear()
 	e.wbSize = 0
+	e.writing = false
 	e.mu.Unlock()
 
 	if !alreadyClosed {
@@ -331,19 +420,47 @@ func (e *sockEntry) forceClose(m *manager, notify bool) {
 	}
 }
 
+// closeGraceful mirrors socket_server.c:close_socket.
+// When no outbound writes remain (or while still dialing), it closes immediately.
+// When outbound writes are pending, it stops reading immediately (SHUT_RD),
+// emits SOCKET_CLOSE immediately (if not already emitted by peer EOF), and lets
+// the persistent writer drain pending data before retiring the socket.
 func (e *sockEntry) closeGraceful(m *manager) {
 	e.mu.Lock()
 	if e.closed {
 		e.mu.Unlock()
 		return
 	}
-	e.closing = true
-	if !e.writing && len(e.highQ) == 0 && len(e.lowQ) == 0 {
+	if e.connecting || (!e.writing && e.highQ.len() == 0 && e.lowQ.len() == 0) {
 		e.mu.Unlock()
 		e.forceClose(m, true)
 		return
 	}
+	e.closing = true
+	alreadyReadClosed := e.readClosed
+	e.readClosed = true
+	e.paused = false
+	conn := e.conn
+	owner := e.owner
+	sendClose := !e.closeSent
+	if sendClose {
+		e.closeSent = true
+	}
+	e.pauseCond.Broadcast()
+	e.writeCond.Broadcast()
 	e.mu.Unlock()
+
+	if !alreadyReadClosed {
+		if tc, ok := conn.(*net.TCPConn); ok {
+			_ = tc.CloseRead()
+		}
+	}
+	if sendClose {
+		m.emit(owner, &SocketEvent{
+			Type: SocketTypeClose,
+			ID:   e.id,
+		})
+	}
 }
 
 func (e *sockEntry) enqueueWrite(m *manager, item writeItem, low bool) bool {
@@ -352,14 +469,26 @@ func (e *sockEntry) enqueueWrite(m *manager, item writeItem, low bool) bool {
 		e.mu.Unlock()
 		return false
 	}
+	// Reject writes on listen/bind sockets and unstarted accepted sockets
+	// (matching socket_server.c:send_socket).
+	if e.kind == kindListen || e.kind == kindBind {
+		e.mu.Unlock()
+		return false
+	}
+	if e.kind == kindTCP && !e.connecting && !e.started {
+		e.mu.Unlock()
+		return false
+	}
 	if e.kind == kindUDP && item.addr == nil && e.udpPeer != nil {
 		peerCopy := *e.udpPeer
 		item.addr = &peerCopy
 	}
-	if low {
-		e.lowQ = append(e.lowQ, item)
+	// When idle on TCP, promote even low-priority writes to highQ
+	// (matching socket_server.c:send_socket).
+	if low && (e.writing || e.highQ.len() > 0 || e.lowQ.len() > 0 || e.kind != kindTCP) {
+		e.lowQ.push(item)
 	} else {
-		e.highQ = append(e.highQ, item)
+		e.highQ.push(item)
 	}
 	e.wbSize += int64(len(item.data))
 	var warnKB int
@@ -374,10 +503,13 @@ func (e *sockEntry) enqueueWrite(m *manager, item writeItem, low bool) bool {
 		}
 	}
 	owner := e.owner
+	e.writing = true
 	spawn := false
-	if !e.writing {
-		e.writing = true
+	if !e.writerRunning {
+		e.writerRunning = true
 		spawn = true
+	} else {
+		e.writeCond.Signal()
 	}
 	e.mu.Unlock()
 
@@ -397,8 +529,36 @@ func (e *sockEntry) enqueueWrite(m *manager, item writeItem, low bool) bool {
 func (e *sockEntry) writerLoop(m *manager) {
 	for {
 		e.mu.Lock()
+		for !e.closed && !e.errored {
+			if e.connecting && !e.closing {
+				e.writeCond.Wait()
+				continue
+			}
+			if e.highQ.len() == 0 && e.lowQ.len() == 0 {
+				if e.closing {
+					break
+				}
+				e.writing = false
+				if e.warnSize > 0 {
+					e.warnSize = 0
+					owner := e.owner
+					e.mu.Unlock()
+					m.emit(owner, &SocketEvent{
+						Type: SocketTypeWarning,
+						ID:   e.id,
+						UD:   0,
+					})
+					e.mu.Lock()
+					continue
+				}
+				e.writeCond.Wait()
+				continue
+			}
+			break
+		}
 		if e.closed || e.errored {
 			e.writing = false
+			e.writerRunning = false
 			closing := e.closing && !e.closed
 			e.mu.Unlock()
 			if closing {
@@ -406,44 +566,20 @@ func (e *sockEntry) writerLoop(m *manager) {
 			}
 			return
 		}
-		var item writeItem
-		hasItem := false
-		if len(e.highQ) > 0 {
-			item = e.highQ[0]
-			e.highQ[0] = writeItem{}
-			e.highQ = e.highQ[1:]
-			hasItem = true
-		} else if len(e.lowQ) > 0 {
-			item = e.lowQ[0]
-			e.lowQ[0] = writeItem{}
-			e.lowQ = e.lowQ[1:]
-			hasItem = true
-		}
-		if !hasItem {
+		if e.highQ.len() == 0 && e.lowQ.len() == 0 {
 			e.writing = false
-			closing := e.closing
-			emitRecovery := !closing && !e.errored && e.warnSize > 0
-			if emitRecovery {
-				e.warnSize = 0
-			}
-			owner := e.owner
+			e.writerRunning = false
 			e.mu.Unlock()
-			if emitRecovery {
-				m.emit(owner, &SocketEvent{
-					Type: SocketTypeWarning,
-					ID:   e.id,
-					UD:   0,
-				})
-			}
-			if closing {
-				e.forceClose(m, true)
-			}
+			e.forceClose(m, true)
 			return
 		}
-		e.wbSize -= int64(len(item.data))
-		if e.wbSize < 0 {
-			e.wbSize = 0
+		var item writeItem
+		if it, ok := e.highQ.pop(); ok {
+			item = it
+		} else {
+			item, _ = e.lowQ.pop()
 		}
+		e.writing = true
 		conn := e.conn
 		pc := e.pktConn
 		e.mu.Unlock()
@@ -468,9 +604,15 @@ func (e *sockEntry) writerLoop(m *manager) {
 			e.statWrite.Add(uint64(n))
 			e.statWTime.Store(m.node.Timer().Now())
 		}
+
+		e.mu.Lock()
+		e.wbSize -= int64(len(item.data))
+		if e.wbSize < 0 {
+			e.wbSize = 0
+		}
 		if err != nil && e.kind != kindUDP {
-			e.mu.Lock()
 			e.writing = false
+			e.writerRunning = false
 			closed := e.closed
 			errored := e.errored
 			closing := e.closing
@@ -482,12 +624,13 @@ func (e *sockEntry) writerLoop(m *manager) {
 			}
 			return
 		}
+		e.mu.Unlock()
 	}
 }
 
 func (e *sockEntry) startTCPReader(m *manager) {
 	e.mu.Lock()
-	if e.closed || e.errored || e.readerRunning || e.conn == nil {
+	if e.closed || e.errored || e.readClosed || e.readerRunning || e.conn == nil {
 		e.mu.Unlock()
 		return
 	}
@@ -499,10 +642,10 @@ func (e *sockEntry) startTCPReader(m *manager) {
 		buf := make([]byte, 32*1024)
 		for {
 			e.mu.Lock()
-			for e.paused && !e.closed && !e.errored {
+			for e.paused && !e.closed && !e.errored && !e.readClosed {
 				e.pauseCond.Wait()
 			}
-			if e.closed || e.errored {
+			if e.closed || e.errored || e.readClosed {
 				e.mu.Unlock()
 				return
 			}
@@ -514,10 +657,10 @@ func (e *sockEntry) startTCPReader(m *manager) {
 			closed := e.closed
 			errored := e.errored
 			closing := e.closing
-			writing := e.writing
+			readClosed := e.readClosed
 			e.mu.Unlock()
 
-			if n > 0 && !closed && !errored {
+			if n > 0 && !closed && !errored && !readClosed {
 				e.statRead.Add(uint64(n))
 				e.statRTime.Store(m.node.Timer().Now())
 				cp := make([]byte, n)
@@ -533,13 +676,7 @@ func (e *sockEntry) startTCPReader(m *manager) {
 				}
 			}
 			if err != nil {
-				if closed || errored {
-					return
-				}
-				if closing {
-					if !writing {
-						e.forceClose(m, true)
-					}
+				if closed || errored || readClosed || closing {
 					return
 				}
 				if errors.Is(err, io.EOF) {
@@ -566,6 +703,16 @@ func (e *sockEntry) startAcceptLoop(m *manager) {
 	go func() {
 		var tempDelay time.Duration
 		for {
+			e.mu.Lock()
+			for e.paused && !e.closed && !e.closing && !e.errored {
+				e.pauseCond.Wait()
+			}
+			if e.closed || e.closing || e.errored {
+				e.mu.Unlock()
+				return
+			}
+			e.mu.Unlock()
+
 			conn, err := ln.Accept()
 			e.mu.Lock()
 			owner := e.owner
@@ -639,14 +786,24 @@ func (e *sockEntry) startUDPReader(m *manager) {
 	go func() {
 		buf := make([]byte, 65536)
 		for {
+			e.mu.Lock()
+			for e.paused && !e.closed && !e.closing && !e.errored {
+				e.pauseCond.Wait()
+			}
+			if e.closed || e.closing || e.errored {
+				e.mu.Unlock()
+				return
+			}
+			e.mu.Unlock()
+
 			n, addr, err := pc.ReadFrom(buf)
 			e.mu.Lock()
 			owner := e.owner
-			closing := e.closing || e.closed
+			closing := e.closing || e.closed || e.errored
 			e.mu.Unlock()
 			if err != nil {
 				if !closing {
-					e.forceClose(m, true)
+					e.failTransport(m, err)
 				}
 				return
 			}
@@ -689,13 +846,13 @@ func encodeUDPAddr(u *net.UDPAddr) []byte {
 }
 
 func decodeUDPAddr(raw []byte) (*net.UDPAddr, error) {
-	if len(raw) == 1+2+4 {
+	if len(raw) == 1+2+4 && raw[0] == udpProtoIPv4 {
 		port := int(binary.BigEndian.Uint16(raw[1:3]))
 		ip := make(net.IP, 4)
 		copy(ip, raw[3:7])
 		return &net.UDPAddr{IP: ip, Port: port}, nil
 	}
-	if len(raw) == 1+2+16 {
+	if len(raw) == 1+2+16 && raw[0] == udpProtoIPv6 {
 		port := int(binary.BigEndian.Uint16(raw[1:3]))
 		ip := make(net.IP, 16)
 		copy(ip, raw[3:19])
@@ -725,27 +882,40 @@ func extractSocketEvent(node *runtime.Node, actor *runtime.Actor, v moelua.Value
 	return nil, errors.New("not a socket event")
 }
 
+func checkInt(v moelua.Value) (int64, bool) {
+	if v.IsInt() {
+		return v.Int(), true
+	}
+	if v.IsFloat() {
+		f := v.Float()
+		iv := int64(f)
+		if float64(iv) == f {
+			return iv, true
+		}
+	}
+	return 0, false
+}
+
+func checkIntState(s *moelua.State, v moelua.Value) (int64, bool) {
+	if iv, ok := checkInt(v); ok {
+		return iv, true
+	}
+	if v.IsString() {
+		if str, ok := s.ToString(v); ok {
+			if iv, err := strconv.ParseInt(strings.TrimSpace(str), 10, 64); err == nil {
+				return iv, true
+			}
+		}
+	}
+	return 0, false
+}
+
 func toInt(v moelua.Value) int64 {
 	if v.IsInt() {
 		return v.Int()
 	}
 	if v.IsFloat() {
 		return int64(v.Float())
-	}
-	return 0
-}
-
-func toIntState(s *moelua.State, v moelua.Value) int64 {
-	if v.IsInt() {
-		return v.Int()
-	}
-	if v.IsFloat() {
-		return int64(v.Float())
-	}
-	if str, ok := s.ToString(v); ok {
-		if iv, err := strconv.ParseInt(strings.TrimSpace(str), 10, 64); err == nil {
-			return iv
-		}
 	}
 	return 0
 }
@@ -759,7 +929,11 @@ func parseHostPort(s *moelua.State, args []moelua.Value, addrIdx, portIdx int) (
 		return "", 0, errors.New("address must be a string")
 	}
 	if portIdx < len(args) && !args[portIdx].IsNil() {
-		return addr, int(toIntState(s, args[portIdx])), nil
+		port, ok := checkIntState(s, args[portIdx])
+		if !ok || port < 0 || port > 65535 {
+			return "", 0, fmt.Errorf("Invalid port in address %s.", addr)
+		}
+		return addr, int(port), nil
 	}
 	host, portStr, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -772,14 +946,30 @@ func parseHostPort(s *moelua.State, args []moelua.Value, addrIdx, portIdx int) (
 	return host, port, nil
 }
 
+func luaToString(s *moelua.State, v moelua.Value) (string, bool) {
+	if v.IsString() {
+		return s.Raw().AsString(v).Str(), true
+	}
+	if v.IsInt() {
+		return strconv.FormatInt(v.Int(), 10), true
+	}
+	if v.IsFloat() {
+		return vm.FormatFloat(v.Float()), true
+	}
+	return "", false
+}
+
 func extractSendPayload(node *runtime.Node, actor *runtime.Actor, s *moelua.State, args []moelua.Value, idx int) ([]byte, error) {
 	if idx >= len(args) {
 		return nil, errors.New("missing send buffer")
 	}
 	v := args[idx]
 	switch {
-	case v.IsString():
-		str, _ := s.ToString(v)
+	case v.IsString(), v.IsNumber():
+		str, ok := luaToString(s, v)
+		if !ok {
+			return nil, fmt.Errorf("unsupported send buffer type %s", v.TypeName())
+		}
 		return []byte(str), nil
 	case v.IsTable():
 		tbl := s.TableOf(v)
@@ -789,7 +979,7 @@ func extractSendPayload(node *runtime.Node, actor *runtime.Actor, s *moelua.Stat
 			if elem.IsNil() {
 				break
 			}
-			str, ok := s.ToString(elem)
+			str, ok := luaToString(s, elem)
 			if !ok {
 				return nil, errors.New("Invalid strings table")
 			}
@@ -803,7 +993,11 @@ func extractSendPayload(node *runtime.Node, actor *runtime.Actor, s *moelua.Stat
 		}
 		sz := -1
 		if idx+1 < len(args) && args[idx+1].IsNumber() {
-			sz = int(toInt(args[idx+1]))
+			if iv, ok := checkInt(args[idx+1]); ok {
+				sz = int(iv)
+			} else {
+				sz = int(toInt(args[idx+1]))
+			}
 		}
 		kind, _, _ := runtime.SplitToken(tok)
 		switch kind {
@@ -936,6 +1130,7 @@ func (m *manager) lListen(s *moelua.State, args []moelua.Value) ([]moelua.Value,
 	e := m.allocEntry(kindListen, actor.Handle(), func(entry *sockEntry) {
 		entry.listener = ln
 		entry.localAddr = actualIP
+		entry.listenSock = ln.Addr().String()
 	})
 
 	// CRITICAL Skynet contract: emit CONNECT with actual IP & port immediately before driver.start!
@@ -960,12 +1155,25 @@ func (m *manager) lConnect(s *moelua.State, args []moelua.Value) ([]moelua.Value
 	if port == 0 {
 		return nil, errors.New("Invalid port")
 	}
-	e := m.allocEntry(kindTCP, actor.Handle(), nil)
+	e := m.allocEntry(kindTCP, actor.Handle(), func(entry *sockEntry) {
+		entry.connecting = true
+	})
 	target := net.JoinHostPort(host, strconv.Itoa(port))
-	owner := actor.Handle()
 
 	go func() {
-		conn, derr := net.Dial("tcp", target)
+		ctx, cancel := context.WithCancel(context.Background())
+		dialDone := make(chan struct{})
+		go func() {
+			select {
+			case <-e.stopCh:
+				cancel()
+			case <-dialDone:
+			}
+		}()
+		var dialer net.Dialer
+		conn, derr := dialer.DialContext(ctx, "tcp", target)
+		close(dialDone)
+		cancel()
 		if derr != nil {
 			e.failTransport(m, derr)
 			return
@@ -979,7 +1187,10 @@ func (m *manager) lConnect(s *moelua.State, args []moelua.Value) ([]moelua.Value
 		}
 		e.conn = conn
 		e.peerAddr = peerAddr
+		e.connecting = false
 		e.started = true
+		owner := e.owner
+		e.writeCond.Broadcast()
 		e.mu.Unlock()
 
 		if !m.emit(owner, &SocketEvent{
@@ -1004,18 +1215,32 @@ func (m *manager) lStart(s *moelua.State, args []moelua.Value) ([]moelua.Value, 
 	if len(args) < 1 {
 		return nil, errors.New("start requires socket id")
 	}
-	id := int(toInt(args[0]))
+	idVal, ok := checkIntState(s, args[0])
+	if !ok {
+		return nil, errors.New("bad argument #1 to 'start' (integer expected)")
+	}
+	id := int(idVal)
 	e := m.get(id)
 	if e == nil {
+		m.emit(actor.Handle(), &SocketEvent{
+			Type: SocketTypeError,
+			ID:   id,
+			Text: "invalid socket",
+		})
 		return nil, nil
 	}
 
 	e.mu.Lock()
 	if e.closed {
 		e.mu.Unlock()
+		m.emit(actor.Handle(), &SocketEvent{
+			Type: SocketTypeError,
+			ID:   id,
+			Text: "invalid socket",
+		})
 		return nil, nil
 	}
-	if e.errored || e.readClosed {
+	if e.errored || e.readClosed || e.closing {
 		e.mu.Unlock()
 		m.emit(actor.Handle(), &SocketEvent{
 			Type: SocketTypeError,
@@ -1024,46 +1249,53 @@ func (m *manager) lStart(s *moelua.State, args []moelua.Value) ([]moelua.Value, 
 		})
 		return nil, nil
 	}
+	wasStarted := e.started
+	needReader := !e.readerRunning
 	e.owner = actor.Handle()
 	e.started = true
-	wasPaused := e.paused
 	e.paused = false
 	e.pauseCond.Broadcast()
 	kind := e.kind
-	peer := e.peerAddr
-	local := e.localAddr
-	ln := e.listener
 	e.mu.Unlock()
+
+	text := "start"
+	if wasStarted {
+		text = "transfer"
+	}
 
 	switch kind {
 	case kindListen:
-		port := 0
-		if ln != nil {
-			if ta, ok := ln.Addr().(*net.TCPAddr); ok {
-				port = ta.Port
-			}
-		}
 		m.emit(actor.Handle(), &SocketEvent{
 			Type: SocketTypeConnect,
 			ID:   e.id,
-			UD:   port,
-			Text: local,
+			Text: text,
 		})
-		e.startAcceptLoop(m)
+		if needReader {
+			e.startAcceptLoop(m)
+		}
 	case kindTCP:
 		m.emit(actor.Handle(), &SocketEvent{
 			Type: SocketTypeConnect,
 			ID:   e.id,
-			Text: peer,
+			Text: text,
 		})
-		if wasPaused || !e.readerRunning {
+		if needReader {
 			e.startTCPReader(m)
+		}
+	case kindUDP:
+		m.emit(actor.Handle(), &SocketEvent{
+			Type: SocketTypeConnect,
+			ID:   e.id,
+			Text: "transfer",
+		})
+		if needReader {
+			e.startUDPReader(m)
 		}
 	case kindBind:
 		m.emit(actor.Handle(), &SocketEvent{
 			Type: SocketTypeConnect,
 			ID:   e.id,
-			Text: "bind",
+			Text: "transfer",
 		})
 	}
 	return nil, nil
@@ -1073,7 +1305,11 @@ func (m *manager) lPause(s *moelua.State, args []moelua.Value) ([]moelua.Value, 
 	if len(args) < 1 {
 		return nil, errors.New("pause requires socket id")
 	}
-	e := m.get(int(toInt(args[0])))
+	idVal, ok := checkIntState(s, args[0])
+	if !ok {
+		return nil, errors.New("bad argument #1 to 'pause' (integer expected)")
+	}
+	e := m.get(int(idVal))
 	if e != nil {
 		e.mu.Lock()
 		e.paused = true
@@ -1086,7 +1322,11 @@ func (m *manager) lClose(s *moelua.State, args []moelua.Value) ([]moelua.Value, 
 	if len(args) < 1 {
 		return nil, errors.New("close requires socket id")
 	}
-	e := m.get(int(toInt(args[0])))
+	idVal, ok := checkIntState(s, args[0])
+	if !ok {
+		return nil, errors.New("bad argument #1 to 'close' (integer expected)")
+	}
+	e := m.get(int(idVal))
 	if e != nil {
 		e.closeGraceful(m)
 	}
@@ -1097,18 +1337,26 @@ func (m *manager) lShutdown(s *moelua.State, args []moelua.Value) ([]moelua.Valu
 	if len(args) < 1 {
 		return nil, errors.New("shutdown requires socket id")
 	}
-	e := m.get(int(toInt(args[0])))
+	idVal, ok := checkIntState(s, args[0])
+	if !ok {
+		return nil, errors.New("bad argument #1 to 'shutdown' (integer expected)")
+	}
+	e := m.get(int(idVal))
 	if e != nil {
 		e.forceClose(m, true)
 	}
 	return nil, nil
 }
 
-func (m *manager) lNoDelay(_ *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+func (m *manager) lNoDelay(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 	if len(args) < 1 {
-		return nil, nil
+		return nil, errors.New("nodelay requires socket id")
 	}
-	e := m.get(int(toInt(args[0])))
+	idVal, ok := checkIntState(s, args[0])
+	if !ok {
+		return nil, errors.New("bad argument #1 to 'nodelay' (integer expected)")
+	}
+	e := m.get(int(idVal))
 	if e != nil {
 		e.mu.Lock()
 		conn := e.conn
@@ -1136,7 +1384,11 @@ func (m *manager) sendImpl(s *moelua.State, args []moelua.Value, low bool) ([]mo
 	if len(args) < 2 {
 		return nil, errors.New("send requires (id, data)")
 	}
-	id := int(toInt(args[0]))
+	idVal, ok := checkIntState(s, args[0])
+	if !ok {
+		return nil, errors.New("bad argument #1 to 'send' (integer expected)")
+	}
+	id := int(idVal)
 	data, err := extractSendPayload(m.node, actor, s, args, 1)
 	if err != nil {
 		return nil, err
@@ -1145,8 +1397,8 @@ func (m *manager) sendImpl(s *moelua.State, args []moelua.Value, low bool) ([]mo
 	if e == nil {
 		return []moelua.Value{moelua.Bool(false)}, nil
 	}
-	ok := e.enqueueWrite(m, writeItem{data: data}, low)
-	return []moelua.Value{moelua.Bool(ok)}, nil
+	okSend := e.enqueueWrite(m, writeItem{data: data}, low)
+	return []moelua.Value{moelua.Bool(okSend)}, nil
 }
 
 func (m *manager) lBind(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
@@ -1157,7 +1409,11 @@ func (m *manager) lBind(s *moelua.State, args []moelua.Value) ([]moelua.Value, e
 	if len(args) < 1 {
 		return nil, errors.New("bind requires os fd")
 	}
-	fd := int(toInt(args[0]))
+	fdVal, ok := checkIntState(s, args[0])
+	if !ok {
+		return nil, errors.New("bad argument #1 to 'bind' (integer expected)")
+	}
+	fd := int(fdVal)
 	if fd != 0 {
 		return nil, fmt.Errorf("socket.bind: binding os fd %d is not supported (only stdin fd 0 is supported)", fd)
 	}
@@ -1192,13 +1448,15 @@ func (m *manager) lBind(s *moelua.State, args []moelua.Value) ([]moelua.Value, e
 	e := m.allocEntry(kindBind, actor.Handle(), func(entry *sockEntry) {
 		entry.bindFile = stdin
 		entry.bindPollable = pollable
+		entry.started = true
+		entry.readerRunning = true
 	})
 	owner := actor.Handle()
 
 	if !m.emit(owner, &SocketEvent{
 		Type: SocketTypeConnect,
 		ID:   e.id,
-		Text: "bind",
+		Text: "binding",
 	}) {
 		e.forceClose(m, false)
 		return []moelua.Value{moelua.Int(int64(e.id))}, nil
@@ -1221,6 +1479,9 @@ func (m *manager) lBind(s *moelua.State, args []moelua.Value) ([]moelua.Value, e
 			buf := make([]byte, 4096)
 			for {
 				e.mu.Lock()
+				for e.paused && !e.closed && !e.errored {
+					e.pauseCond.Wait()
+				}
 				closed := e.closed || e.errored
 				e.mu.Unlock()
 				if closed {
@@ -1276,6 +1537,9 @@ func (m *manager) lBind(s *moelua.State, args []moelua.Value) ([]moelua.Value, e
 			buf := make([]byte, 4096)
 			for {
 				e.mu.Lock()
+				for e.paused && !e.closed && !e.errored {
+					e.pauseCond.Wait()
+				}
 				closed := e.closed || e.errored
 				e.mu.Unlock()
 				if closed {
@@ -1420,7 +1684,11 @@ func (m *manager) lUDPConnect(s *moelua.State, args []moelua.Value) ([]moelua.Va
 	if len(args) < 2 {
 		return nil, errors.New("udp_connect requires (id, addr [, port])")
 	}
-	id := int(toInt(args[0]))
+	idVal, ok := checkIntState(s, args[0])
+	if !ok {
+		return nil, errors.New("bad argument #1 to 'udp_connect' (integer expected)")
+	}
+	id := int(idVal)
 	host, port, err := parseHostPort(s, args, 1, 2)
 	if err != nil {
 		return nil, err
@@ -1502,16 +1770,22 @@ func (m *manager) lUDPSend(s *moelua.State, args []moelua.Value) ([]moelua.Value
 	if len(args) < 3 {
 		return nil, errors.New("udp_send requires (id, address, data)")
 	}
-	id := int(toInt(args[0]))
+	idVal, ok := checkIntState(s, args[0])
+	if !ok {
+		return nil, errors.New("bad argument #1 to 'udp_send' (integer expected)")
+	}
+	id := int(idVal)
 	addrStr, ok := s.ToString(args[1])
 	if !ok {
 		return nil, errors.New("bad argument #2 to 'udp_send' (string expected)")
 	}
-	target, err := decodeUDPAddr([]byte(addrStr))
+	// Consume any KindMsgBuf payload before validating address so an invalid
+	// UDP address never leaks a message token.
+	data, err := extractSendPayload(m.node, actor, s, args, 2)
 	if err != nil {
 		return nil, err
 	}
-	data, err := extractSendPayload(m.node, actor, s, args, 2)
+	target, err := decodeUDPAddr([]byte(addrStr))
 	if err != nil {
 		return nil, err
 	}
@@ -1578,7 +1852,9 @@ func (m *manager) lInfo(s *moelua.State, _ []moelua.Value) ([]moelua.Value, erro
 			_ = row.SetString("type", s.String("LISTEN"))
 			_ = row.SetString("accept", moelua.Int(int64(e.statRead.Load())))
 			_ = row.SetString("rtime", moelua.Int(int64(e.statRTime.Load())))
-			if e.localAddr != "" {
+			if e.listenSock != "" {
+				_ = row.SetString("sock", s.String(e.listenSock))
+			} else if e.localAddr != "" {
 				_ = row.SetString("sock", s.String(e.localAddr))
 			}
 			e.mu.Unlock()
@@ -1608,6 +1884,3 @@ func (m *manager) lInfo(s *moelua.State, _ []moelua.Value) ([]moelua.Value, erro
 	}
 	return []moelua.Value{out.Value()}, nil
 }
-
-// unused import guard
-var _ = strings.TrimSpace

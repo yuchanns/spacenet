@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"sync"
 
 	"github.com/yuchanns/moelua"
 	"github.com/yuchanns/moelua/vm"
@@ -28,9 +29,17 @@ const (
 	seriNumberQword = 6
 	seriNumberReal  = 8
 
-	seriMaxCookie = 32
-	seriMaxDepth  = 32
+	seriMaxCookie  = 32
+	seriMaxDepth   = 32
+	seriMaxArrSize = 1 << 24
 )
+
+var seriBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 256)
+		return &b
+	},
+}
 
 func combineType(t, v byte) byte {
 	return t | (v << 3)
@@ -39,24 +48,29 @@ func combineType(t, v byte) byte {
 // PackLuaValues serializes Lua values into Skynet's exact binary wire format.
 func PackLuaValues(s *moelua.State, vals []moelua.Value) ([]byte, error) {
 	raw := s.Raw()
-	var stack [64]byte
-	buf := stack[:0]
+	bp := seriBufPool.Get().(*[]byte)
+	buf := (*bp)[:0]
 	var err error
 	for _, v := range vals {
 		buf, err = packOneLua(s, raw, buf, v, 0)
 		if err != nil {
+			if cap(buf) <= 64*1024 {
+				*bp = buf[:0]
+				seriBufPool.Put(bp)
+			}
 			return nil, err
 		}
 	}
-	if len(buf) == 0 {
-		return nil, nil
-	}
-	if cap(buf) <= len(stack) {
-		out := make([]byte, len(buf))
+	var out []byte
+	if len(buf) > 0 {
+		out = make([]byte, len(buf))
 		copy(out, buf)
-		return out, nil
 	}
-	return buf, nil
+	if cap(buf) <= 64*1024 {
+		*bp = buf[:0]
+		seriBufPool.Put(bp)
+	}
+	return out, nil
 }
 
 func packOneLua(s *moelua.State, raw *vm.State, buf []byte, v moelua.Value, depth int) ([]byte, error) {
@@ -212,14 +226,14 @@ func packTableMetaPairs(s *moelua.State, raw *vm.State, buf []byte, pairsFn, tbl
 	if len(iterRes) > 2 {
 		ctrlVal = iterRes[2]
 	}
-	// Pin iterator state across loop iterations so post-call GC steps cannot
-	// sweep fresh closures/tables returned by custom __pairs metamethods.
-	iterRef := raw.Ref(iterFn)
-	defer raw.Unref(iterRef)
-	stateRef := raw.Ref(stateVal)
-	defer raw.Unref(stateRef)
-	ctrlRef := raw.Ref(ctrlVal)
-	defer func() { raw.Unref(ctrlRef) }()
+	// Pin iterator state on MoeLua's stack-based tempRoots so post-call GC steps
+	// cannot sweep fresh closures/tables returned by custom __pairs metamethods.
+	baseMark := raw.PinTempMark()
+	defer raw.UnpinTemp(baseMark)
+	raw.PinTemp(iterFn)
+	raw.PinTemp(stateVal)
+	iterMark := raw.PinTempMark()
+	raw.PinTemp(ctrlVal)
 	for {
 		pair, err := s.Call(iterFn, stateVal, ctrlVal)
 		if err != nil {
@@ -233,19 +247,19 @@ func packTableMetaPairs(s *moelua.State, raw *vm.State, buf []byte, pairsFn, tbl
 		if len(pair) > 1 {
 			v = pair[1]
 		}
-		kRef := raw.Ref(k)
-		vRef := raw.Ref(v)
+		raw.UnpinTemp(iterMark)
+		raw.PinTemp(k)
+		raw.PinTemp(v)
 		buf, err = packOneLua(s, raw, buf, k, depth)
 		if err == nil {
 			buf, err = packOneLua(s, raw, buf, v, depth)
 		}
-		raw.Unref(vRef)
 		if err != nil {
-			raw.Unref(kRef)
 			return nil, err
 		}
-		raw.Unref(ctrlRef)
-		ctrlRef = kRef
+		// Keep only ctrlVal (= k) pinned for the next iteration.
+		raw.UnpinTemp(iterMark)
+		raw.PinTemp(k)
 		ctrlVal = k
 	}
 	return append(buf, seriTypeNil), nil
@@ -305,17 +319,26 @@ func (r *seriReader) readInt(cookie byte) (int64, error) {
 }
 
 // UnpackLuaValues decodes all values from a Skynet lua-seri byte stream.
+// All decoded GC-managed Lua values remain rooted on raw's tempRoots stack for
+// the entire unpack batch so emergency GC triggered by later elements cannot
+// sweep earlier results (matching lua-seri.c stack rooting).
 func UnpackLuaValues(s *moelua.State, data []byte) ([]moelua.Value, error) {
 	if len(data) == 0 {
 		return nil, nil
 	}
 	raw := s.Raw()
+	mark := raw.PinTempMark()
+	defer raw.UnpinTemp(mark)
+
 	r := seriReader{buf: data}
 	out := make([]moelua.Value, 0, 4)
 	for r.pos < len(r.buf) {
-		v, err := unpackOneLua(raw, &r)
+		v, err := unpackOneLua(raw, &r, 0)
 		if err != nil {
 			return nil, err
+		}
+		if v.IsGCObject() {
+			raw.PinTemp(v)
 		}
 		out = append(out, v)
 	}
@@ -323,28 +346,39 @@ func UnpackLuaValues(s *moelua.State, data []byte) ([]moelua.Value, error) {
 }
 
 // UnpackLuaValuesN decodes up to limit values starting at byte offset,
-// returning the next byte offset and decoded values (matching skynet.unpackn).
+// returning the next byte offset and decoded values (matching lua-seri.c:luaseri_unpackn).
+// Any negative limit decodes until the end of the buffer.
 func UnpackLuaValuesN(s *moelua.State, data []byte, offset int, limit int) (int, []moelua.Value, error) {
 	if offset < 0 || offset > len(data) {
-		return 0, nil, fmt.Errorf("Invalid offset %d for buffer size %d", offset, len(data))
-	}
-	if limit < 0 {
-		return 0, nil, fmt.Errorf("Invalid unpack count %d", limit)
+		return 0, nil, fmt.Errorf("invalid offset %d (length %d)", offset, len(data))
 	}
 	raw := s.Raw()
+	mark := raw.PinTempMark()
+	defer raw.UnpinTemp(mark)
+
 	r := seriReader{buf: data, pos: offset}
-	out := make([]moelua.Value, 0, min(limit, 8))
-	for i := 0; i < limit && r.pos < len(r.buf); i++ {
-		v, err := unpackOneLua(raw, &r)
+	initCap := 8
+	if limit >= 0 && limit < initCap {
+		initCap = limit
+	}
+	out := make([]moelua.Value, 0, initCap)
+	for i := 0; (limit < 0 || i < limit) && r.pos < len(r.buf); i++ {
+		v, err := unpackOneLua(raw, &r, 0)
 		if err != nil {
 			return 0, nil, err
+		}
+		if v.IsGCObject() {
+			raw.PinTemp(v)
 		}
 		out = append(out, v)
 	}
 	return r.pos, out, nil
 }
 
-func unpackOneLua(raw *vm.State, r *seriReader) (moelua.Value, error) {
+func unpackOneLua(raw *vm.State, r *seriReader, depth int) (moelua.Value, error) {
+	if depth > seriMaxDepth+1 {
+		return moelua.Nil(), errors.New("Invalid serialize stream depth")
+	}
 	b, err := r.readByte()
 	if err != nil {
 		return moelua.Nil(), err
@@ -426,7 +460,7 @@ func unpackOneLua(raw *vm.State, r *seriReader) (moelua.Value, error) {
 				return moelua.Nil(), err
 			}
 		}
-		if arrSize < 0 || arrSize > 1<<24 {
+		if arrSize < 0 || arrSize > seriMaxArrSize {
 			return moelua.Nil(), fmt.Errorf("Invalid serialize stream array size %d", arrSize)
 		}
 		tbl, err := raw.TryNewTable(int(arrSize), 0)
@@ -434,17 +468,19 @@ func unpackOneLua(raw *vm.State, r *seriReader) (moelua.Value, error) {
 			return moelua.Nil(), err
 		}
 		tblVal := vm.TableValue(tbl)
-		tblRef := raw.Ref(tblVal)
-		defer raw.Unref(tblRef)
+		tblMark := raw.PinTempMark()
+		defer raw.UnpinTemp(tblMark)
+		raw.PinTemp(tblVal)
+		elemMark := raw.PinTempMark()
 		for i := int64(1); i <= arrSize; i++ {
-			v, err := unpackOneLua(raw, r)
+			v, err := unpackOneLua(raw, r, depth+1)
 			if err != nil {
 				return moelua.Nil(), err
 			}
 			if v.IsGCObject() {
-				vref := raw.Ref(v)
+				raw.PinTemp(v)
 				tbl.RawSetInt(raw, i, v)
-				raw.Unref(vref)
+				raw.UnpinTemp(elemMark)
 			} else {
 				tbl.RawSetInt(raw, i, v)
 			}
@@ -453,35 +489,25 @@ func unpackOneLua(raw *vm.State, r *seriReader) (moelua.Value, error) {
 			}
 		}
 		for {
-			k, err := unpackOneLua(raw, r)
+			k, err := unpackOneLua(raw, r, depth+1)
 			if err != nil {
 				return moelua.Nil(), err
 			}
 			if k.IsNil() {
 				return tblVal, nil
 			}
-			kref := 0
 			if k.IsGCObject() {
-				kref = raw.Ref(k)
+				raw.PinTemp(k)
 			}
-			v, err := unpackOneLua(raw, r)
+			v, err := unpackOneLua(raw, r, depth+1)
 			if err != nil {
-				if kref != 0 {
-					raw.Unref(kref)
-				}
 				return moelua.Nil(), err
 			}
-			vref := 0
 			if v.IsGCObject() {
-				vref = raw.Ref(v)
+				raw.PinTemp(v)
 			}
 			err = tbl.RawSet(raw, k, v)
-			if vref != 0 {
-				raw.Unref(vref)
-			}
-			if kref != 0 {
-				raw.Unref(kref)
-			}
+			raw.UnpinTemp(elemMark)
 			if err != nil {
 				_ = raw.ConsumeMemErr()
 				return moelua.Nil(), err
@@ -495,18 +521,32 @@ func unpackOneLua(raw *vm.State, r *seriReader) (moelua.Value, error) {
 	}
 }
 
-// PackGoValues serializes native Go values (nil, bool, int/int64/uint32, float64,
-// string, []any, map[string]any) into Skynet's lua-seri binary format for Go <-> Lua RPC.
+// PackGoValues serializes native Go values (nil, bool, integer types, float32/64,
+// string, []byte, []any, map[string]any, map[any]any) into Skynet's lua-seri binary format.
 func PackGoValues(vals ...any) ([]byte, error) {
-	buf := make([]byte, 0, 64)
+	bp := seriBufPool.Get().(*[]byte)
+	buf := (*bp)[:0]
 	var err error
 	for _, v := range vals {
 		buf, err = packOneGo(buf, v, 0)
 		if err != nil {
+			if cap(buf) <= 64*1024 {
+				*bp = buf[:0]
+				seriBufPool.Put(bp)
+			}
 			return nil, err
 		}
 	}
-	return buf, nil
+	var out []byte
+	if len(buf) > 0 {
+		out = make([]byte, len(buf))
+		copy(out, buf)
+	}
+	if cap(buf) <= 64*1024 {
+		*bp = buf[:0]
+		seriBufPool.Put(bp)
+	}
+	return out, nil
 }
 
 func packOneGo(buf []byte, v any, depth int) ([]byte, error) {
@@ -523,10 +563,20 @@ func packOneGo(buf []byte, v any, depth int) ([]byte, error) {
 		return append(buf, combineType(seriTypeBoolean, 0)), nil
 	case int:
 		return appendSeriInt(buf, int64(x)), nil
+	case int8:
+		return appendSeriInt(buf, int64(x)), nil
+	case int16:
+		return appendSeriInt(buf, int64(x)), nil
 	case int32:
 		return appendSeriInt(buf, int64(x)), nil
 	case int64:
 		return appendSeriInt(buf, x), nil
+	case uint:
+		return appendSeriInt(buf, int64(x)), nil
+	case uint8:
+		return appendSeriInt(buf, int64(x)), nil
+	case uint16:
+		return appendSeriInt(buf, int64(x)), nil
 	case uint32:
 		return appendSeriInt(buf, int64(x)), nil
 	case uint64:
@@ -566,6 +616,23 @@ func packOneGo(buf []byte, v any, depth int) ([]byte, error) {
 			}
 		}
 		return append(buf, seriTypeNil), nil
+	case map[any]any:
+		buf = append(buf, combineType(seriTypeTable, 0))
+		var err error
+		for k, val := range x {
+			if k == nil {
+				return nil, errors.New("serialize map[any]any contains nil key")
+			}
+			buf, err = packOneGo(buf, k, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			buf, err = packOneGo(buf, val, depth+1)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return append(buf, seriTypeNil), nil
 	default:
 		return nil, fmt.Errorf("unsupported Go type %T to serialize", v)
 	}
@@ -577,7 +644,7 @@ func UnpackGoValues(data []byte) ([]any, error) {
 	r := seriReader{buf: data}
 	var out []any
 	for r.pos < len(r.buf) {
-		v, err := unpackOneGo(&r)
+		v, err := unpackOneGo(&r, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -586,7 +653,10 @@ func UnpackGoValues(data []byte) ([]any, error) {
 	return out, nil
 }
 
-func unpackOneGo(r *seriReader) (any, error) {
+func unpackOneGo(r *seriReader, depth int) (any, error) {
+	if depth > seriMaxDepth+1 {
+		return nil, errors.New("Invalid serialize stream depth")
+	}
 	b, err := r.readByte()
 	if err != nil {
 		return nil, err
@@ -648,28 +718,38 @@ func unpackOneGo(r *seriReader) (any, error) {
 			if err != nil {
 				return nil, err
 			}
+			if (tb&7) != seriTypeNumber || (tb>>3) == seriNumberReal {
+				return nil, errors.New("Invalid serialize stream table array size")
+			}
 			arrSize, err = r.readInt(tb >> 3)
 			if err != nil {
 				return nil, err
 			}
 		}
-		m := make(map[any]any, arrSize)
+		if arrSize < 0 || arrSize > seriMaxArrSize {
+			return nil, fmt.Errorf("Invalid serialize stream array size %d", arrSize)
+		}
+		hint := arrSize
+		if rem := int64(len(r.buf) - r.pos); hint > rem {
+			hint = rem
+		}
+		m := make(map[any]any, hint)
 		for i := int64(1); i <= arrSize; i++ {
-			v, err := unpackOneGo(r)
+			v, err := unpackOneGo(r, depth+1)
 			if err != nil {
 				return nil, err
 			}
 			m[i] = v
 		}
 		for {
-			k, err := unpackOneGo(r)
+			k, err := unpackOneGo(r, depth+1)
 			if err != nil {
 				return nil, err
 			}
 			if k == nil {
 				return m, nil
 			}
-			v, err := unpackOneGo(r)
+			v, err := unpackOneGo(r, depth+1)
 			if err != nil {
 				return nil, err
 			}

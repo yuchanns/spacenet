@@ -9,7 +9,10 @@ import (
 	"github.com/yuchanns/spacenet/runtime"
 )
 
-const metaNetpackQueue = "spacenet_netpack_queue"
+const (
+	metaNetpackQueue = "spacenet_netpack_queue"
+	netpackInitCap   = 1024
+)
 
 type netpackItem struct {
 	fd   int
@@ -23,30 +26,68 @@ type netpackUncomplete struct {
 	buf    []byte
 }
 
+// netpackQueue mirrors lualib-src/lua-netpack.c's ring queue + per-fd uncomplete map.
 type netpackQueue struct {
-	items      []netpackItem
+	ring       []netpackItem
+	head       int
+	tail       int
+	count      int
 	uncomplete map[int]*netpackUncomplete
 }
 
 func newNetpackQueue() *netpackQueue {
 	return &netpackQueue{
+		ring:       make([]netpackItem, netpackInitCap),
 		uncomplete: make(map[int]*netpackUncomplete),
 	}
 }
 
 func (q *netpackQueue) clear() {
-	q.items = nil
+	clear(q.ring)
+	q.head = 0
+	q.tail = 0
+	q.count = 0
 	clear(q.uncomplete)
+}
+
+func (q *netpackQueue) grow() {
+	newCap := len(q.ring) * 2
+	if newCap < netpackInitCap {
+		newCap = netpackInitCap
+	}
+	nr := make([]netpackItem, newCap)
+	for i := 0; i < q.count; i++ {
+		nr[i] = q.ring[(q.head+i)&(len(q.ring)-1)]
+	}
+	q.ring = nr
+	q.head = 0
+	q.tail = q.count
+}
+
+func (q *netpackQueue) pushOwned(fd int, payload []byte) {
+	if q.count == len(q.ring) {
+		q.grow()
+	}
+	q.ring[q.tail] = netpackItem{fd: fd, data: payload}
+	q.tail = (q.tail + 1) & (len(q.ring) - 1)
+	q.count++
 }
 
 func (q *netpackQueue) push(fd int, payload []byte) {
 	cp := make([]byte, len(payload))
 	copy(cp, payload)
-	q.items = append(q.items, netpackItem{fd: fd, data: cp})
+	q.pushOwned(fd, cp)
 }
 
-func (q *netpackQueue) pushOwned(fd int, payload []byte) {
-	q.items = append(q.items, netpackItem{fd: fd, data: payload})
+func (q *netpackQueue) pop() (netpackItem, bool) {
+	if q.count == 0 {
+		return netpackItem{}, false
+	}
+	item := q.ring[q.head]
+	q.ring[q.head] = netpackItem{}
+	q.head = (q.head + 1) & (len(q.ring) - 1)
+	q.count--
+	return item, true
 }
 
 func (q *netpackQueue) pushMore(fd int, buf []byte) {
@@ -92,12 +133,10 @@ func preloadNetpack(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 		if !ok {
 			return nil, nil
 		}
-		if len(q.items) == 0 {
+		item, ok := q.pop()
+		if !ok {
 			return nil, nil
 		}
-		item := q.items[0]
-		q.items[0] = netpackItem{}
-		q.items = q.items[1:]
 		tok := node.Msgs().Alloc(item.data)
 		return []moelua.Value{
 			moelua.Int(int64(item.fd)),
@@ -125,7 +164,11 @@ func preloadNetpack(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 			if len(args) < 2 {
 				return nil, errors.New("netpack.pack(msg, sz) requires size")
 			}
-			sz := int(toInt(args[1]))
+			szVal, ok := checkInt(args[1])
+			if !ok || szVal < 0 {
+				return nil, errors.New("bad argument #2 to 'pack' (non-negative integer expected)")
+			}
+			sz := int(szVal)
 			tok, _ := runtime.ExtractToken(args[0])
 			if tok != 0 {
 				if b, ok := node.Msgs().Borrow(tok); ok {
@@ -161,12 +204,16 @@ func preloadNetpack(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 		return []moelua.Value{runtime.LightUDToken(tok), moelua.Int(int64(len(buf)))}, nil
 	}))
 
-	// CRITICAL Skynet contract: netpack.tostring(msg, sz) FREES msg (unlike skynet.tostring)!
+	// CRITICAL Skynet contract: netpack.tostring(msg, sz) FREES msg (unlike skynet.tostring).
 	_ = tbl.SetString("tostring", s.NewFunc("netpack.tostring", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 		if len(args) < 2 {
 			return nil, errors.New("netpack.tostring requires (msg, sz)")
 		}
-		sz := int(toInt(args[1]))
+		szVal, ok := checkInt(args[1])
+		if !ok || szVal < 0 {
+			return nil, errors.New("bad argument #2 to 'tostring' (non-negative integer expected)")
+		}
+		sz := int(szVal)
 		tok, ok := runtime.ExtractToken(args[0])
 		if !ok || tok == 0 {
 			return []moelua.Value{st.String("")}, nil
@@ -284,9 +331,9 @@ func preloadNetpack(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 				return []moelua.Value{qVal}, nil
 			}
 			if len(buf) == packSize {
-				cp := make([]byte, packSize)
-				copy(cp, buf)
-				tok := node.Msgs().Alloc(cp)
+				// Single exact packet: ev.Data is already an owned per-event slice,
+				// so slice directly without an extra allocation/copy.
+				tok := node.Msgs().Alloc(buf)
 				return []moelua.Value{
 					qVal,
 					st.String("data"),

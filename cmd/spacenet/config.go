@@ -5,7 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 
 	"github.com/yuchanns/moelua"
 	"github.com/yuchanns/spacenet"
@@ -110,10 +109,10 @@ return result
 	tbl := s.TableOf(res[0])
 	out := make(map[string]string)
 	err = tbl.ForEach(func(k, v moelua.Value) error {
-		ks, ok := s.ToString(k)
-		if !ok {
-			return nil
+		if !k.IsString() {
+			return fmt.Errorf("invalid config key type %s (string expected)", k.TypeName())
 		}
+		ks, _ := s.ToString(k)
 		switch {
 		case v.IsBool():
 			if v.IsTrue() {
@@ -129,7 +128,7 @@ return result
 		case v.IsFloat():
 			out[ks] = strconv.FormatFloat(v.Float(), 'f', -1, 64)
 		default:
-			out[ks] = strings.TrimSpace(s.FormatValue(v))
+			return fmt.Errorf("invalid config value for key %q: unsupported type %s", ks, v.TypeName())
 		}
 		return nil
 	})

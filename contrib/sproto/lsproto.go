@@ -17,7 +17,13 @@ import (
 const (
 	maxGlobalSproto = 16
 	maxDeepLevel    = 64
+	encodeMaxSize   = 0x1000000 // Matches lsproto.c ENCODE_MAXSIZE (16 MiB)
 	extKey          = "contrib.sproto.store"
+
+	// Exact IEEE 754 float64 boundaries for lossless int64 conversion:
+	// [-2^63, 2^63). Values >= maxInt64Float or < minInt64Float overflow int64.
+	minInt64Float = -9223372036854775808.0
+	maxInt64Float = 9223372036854775808.0
 )
 
 type nodeStore struct {
@@ -35,6 +41,13 @@ func newNodeStore() *nodeStore {
 }
 
 func (st *nodeStore) typeToken(node *runtime.Node, schemaTok uint64, tp *Type) uint64 {
+	st.mu.RLock()
+	if tok, ok := st.typeToks[tp]; ok {
+		st.mu.RUnlock()
+		return tok
+	}
+	st.mu.RUnlock()
+
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if tok, ok := st.typeToks[tp]; ok {
@@ -91,14 +104,17 @@ func getStore(n *runtime.Node) (*nodeStore, error) {
 	return st, nil
 }
 
-func toInt(v moelua.Value) int64 {
+func checkInt(v moelua.Value) (int64, bool) {
 	if v.IsInt() {
-		return v.Int()
+		return v.Int(), true
 	}
 	if v.IsFloat() {
-		return int64(v.Float())
+		f := v.Float()
+		if !math.IsNaN(f) && f >= minInt64Float && f < maxInt64Float && f == math.Trunc(f) {
+			return int64(f), true
+		}
 	}
-	return 0
+	return 0, false
 }
 
 func preloadSprotoCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
@@ -124,10 +140,11 @@ func preloadSprotoCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error
 			if idx+1 >= len(args) {
 				return nil, errors.New("Need buffer size")
 			}
-			sz := int(toInt(args[idx+1]))
-			if sz < 0 {
-				return nil, errors.New("negative buffer size")
+			szVal, ok := checkInt(args[idx+1])
+			if !ok || szVal < 0 {
+				return nil, errors.New("bad buffer size (non-negative integer expected)")
 			}
+			sz := int(szVal)
 			tok, _ := runtime.ExtractToken(v)
 			if tok == 0 {
 				return nil, nil
@@ -183,6 +200,15 @@ func preloadSprotoCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error
 		if len(args) < 1 {
 			return nil, errors.New("Need a sproto_type object")
 		}
+		tok, ok := runtime.ExtractToken(args[0])
+		if !ok || tok == 0 {
+			return nil, errors.New("Need a sproto_type object")
+		}
+		sc, ok := node.Objs().Get[*Schema](runtime.KindSprotoObj, tok)
+		if !ok {
+			return nil, errors.New("Need a sproto_type object")
+		}
+		_, _ = io.WriteString(node.Output(), sc.Dump())
 		return nil, nil
 	}))
 
@@ -226,8 +252,11 @@ func preloadSprotoCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error
 		var proto *Protocol
 		var first moelua.Value
 		if args[1].IsNumber() {
-			tag := int(toInt(args[1]))
-			proto = sc.QueryProtocolByTag(tag)
+			tagVal, ok := checkInt(args[1])
+			if !ok {
+				return nil, nil
+			}
+			proto = sc.QueryProtocolByTag(int(tagVal))
 			if proto == nil {
 				return nil, nil
 			}
@@ -270,7 +299,11 @@ func preloadSprotoCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error
 		}
 		idx := 0
 		if len(args) >= 2 && !args[1].IsNil() {
-			idx = int(toInt(args[1]))
+			iv, ok := checkInt(args[1])
+			if !ok {
+				return nil, errors.New("bad argument #2 to 'saveproto' (integer expected)")
+			}
+			idx = int(iv)
 		}
 		if idx < 0 || idx >= maxGlobalSproto {
 			return nil, fmt.Errorf("Invalid global slot index %d", idx)
@@ -284,7 +317,11 @@ func preloadSprotoCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error
 	_ = tbl.SetString("loadproto", s.NewFunc("sproto.loadproto", func(_ *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 		idx := 0
 		if len(args) >= 1 && !args[0].IsNil() {
-			idx = int(toInt(args[0]))
+			iv, ok := checkInt(args[0])
+			if !ok {
+				return nil, errors.New("bad argument #1 to 'loadproto' (integer expected)")
+			}
+			idx = int(iv)
 		}
 		if idx < 0 || idx >= maxGlobalSproto {
 			return nil, fmt.Errorf("Invalid global slot index %d", idx)
@@ -314,12 +351,15 @@ func preloadSprotoCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error
 		if !ok {
 			return nil, errors.New("invalid sproto_type")
 		}
-		if !args[1].IsTable() {
+		if !args[1].IsTable() && !(args[1].IsUserdata() && !st.GetMetafield(args[1], "__index").IsNil()) {
 			return nil, fmt.Errorf("bad argument #2 to 'encode' (table expected, got %s)", args[1].TypeName())
 		}
 		encoded, err := encodeTable(st, tp, args[1], 0)
 		if err != nil {
 			return nil, err
+		}
+		if len(encoded) > encodeMaxSize {
+			return nil, fmt.Errorf("object is too large (>%d)", encodeMaxSize)
 		}
 		return []moelua.Value{st.String(string(encoded))}, nil
 	}))
@@ -341,6 +381,8 @@ func preloadSprotoCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error
 			return nil, err
 		}
 		raw := st.Raw()
+		mark := raw.PinTempMark()
+		defer raw.UnpinTemp(mark)
 		var target *vm.Table
 		var targetVal moelua.Value
 		if args[len(args)-1].IsTable() {
@@ -353,10 +395,9 @@ func preloadSprotoCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error
 				return nil, terr
 			}
 			targetVal = vm.TableValue(target)
+			raw.PinTemp(targetVal)
 		}
-		tref := raw.Ref(targetVal)
-		nread, err := decodeTable(raw, tp, buf, target, 0)
-		raw.Unref(tref)
+		nread, err := decodeTable(st, raw, tp, buf, targetVal, target, 0)
 		if err != nil {
 			return nil, fmt.Errorf("decode error: %w", err)
 		}
@@ -368,6 +409,10 @@ func preloadSprotoCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error
 		if err != nil {
 			return nil, err
 		}
+		maxsz := (len(buf)+2047)/2048*2 + len(buf) + 2
+		if maxsz > encodeMaxSize {
+			return nil, fmt.Errorf("object is too large (>%d)", encodeMaxSize)
+		}
 		return []moelua.Value{st.String(string(Pack(buf)))}, nil
 	}))
 
@@ -376,7 +421,7 @@ func preloadSprotoCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error
 		if err != nil {
 			return nil, err
 		}
-		out, err := Unpack(buf)
+		out, err := unpackWithLimit(buf, encodeMaxSize)
 		if err != nil {
 			return nil, err
 		}
@@ -480,12 +525,55 @@ func getLuaField(s *moelua.State, raw *vm.State, tblVal moelua.Value, name strin
 	return moelua.Nil(), errors.New("'__index' chain too long; possible loop")
 }
 
+func getLuaIndex(s *moelua.State, raw *vm.State, arrVal moelua.Value, idx int64) (moelua.Value, error) {
+	const maxIndexLoop = 100
+	cur := arrVal
+	for step := 0; step < maxIndexLoop; step++ {
+		if cur.IsTable() {
+			t := raw.AsTable(cur)
+			if v := t.RawGetInt(raw, idx); !v.IsNil() {
+				return v, nil
+			}
+			mt := t.Metatable(raw)
+			if mt == nil {
+				return moelua.Nil(), nil
+			}
+			idxLs, ok := raw.LookupString("__index")
+			if !ok {
+				return moelua.Nil(), nil
+			}
+			idxVal := mt.RawGetStr(raw, idxLs)
+			if idxVal.IsNil() {
+				return moelua.Nil(), nil
+			}
+			if idxVal.IsFunction() {
+				return s.Call1(idxVal, cur, moelua.Int(idx))
+			}
+			cur = idxVal
+			continue
+		}
+		idxVal := s.GetMetafield(cur, "__index")
+		if idxVal.IsNil() {
+			return moelua.Nil(), nil
+		}
+		if idxVal.IsFunction() {
+			return s.Call1(idxVal, cur, moelua.Int(idx))
+		}
+		cur = idxVal
+	}
+	return moelua.Nil(), errors.New("'__index' chain too long; possible loop")
+}
+
 func appendLenStr(dst []byte, s string) []byte {
 	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(s)))
 	return append(dst, s...)
 }
 
 func encodeTable(s *moelua.State, tp *Type, tblVal moelua.Value, depth int) ([]byte, error) {
+	return encodeTableLimit(s, tp, tblVal, depth, encodeMaxSize)
+}
+
+func encodeTableLimit(s *moelua.State, tp *Type, tblVal moelua.Value, depth, maxSize int) ([]byte, error) {
 	if depth >= maxDeepLevel {
 		return nil, errors.New("The table is too deep")
 	}
@@ -529,7 +617,7 @@ func encodeTable(s *moelua.State, tp *Type, tblVal moelua.Value, depth int) ([]b
 			if fv.IsGCObject() {
 				fvRef = raw.Ref(fv)
 			}
-			arrBytes, err := encodeArrayField(s, raw, tp, f, fv, depth)
+			arrBytes, err := encodeArrayField(s, raw, tp, f, fv, depth, maxSize)
 			if fvRef != 0 {
 				raw.Unref(fvRef)
 			}
@@ -612,7 +700,7 @@ func encodeTable(s *moelua.State, tp *Type, tblVal moelua.Value, depth int) ([]b
 			if fv.IsGCObject() {
 				fvRef = raw.Ref(fv)
 			}
-			sub, err := encodeTable(s, f.St, fv, depth+1)
+			sub, err := encodeTableLimit(s, f.St, fv, depth+1, maxSize)
 			if fvRef != 0 {
 				raw.Unref(fvRef)
 			}
@@ -629,7 +717,11 @@ func encodeTable(s *moelua.State, tp *Type, tblVal moelua.Value, depth int) ([]b
 	if len(records) > 0xffff {
 		return nil, errors.New("sproto: too many fields")
 	}
-	out := make([]byte, 0, 2+len(records)*2+len(data))
+	totalLen := 2 + len(records)*2 + len(data)
+	if totalLen > maxSize {
+		return nil, fmt.Errorf("object is too large (>%d)", maxSize)
+	}
+	out := make([]byte, 0, totalLen)
 	out = binary.LittleEndian.AppendUint16(out, uint16(len(records)))
 	for _, r := range records {
 		out = binary.LittleEndian.AppendUint16(out, r)
@@ -648,14 +740,18 @@ func luaToSprotoInt(tp *Type, f *Field, v moelua.Value) (int64, error) {
 		} else {
 			return 0, fmt.Errorf("%s.%s is not a number", tp.Name, f.Name)
 		}
-		return int64(math.Round(num * float64(f.Extra))), nil
+		scaled := math.Round(num * float64(f.Extra))
+		if math.IsNaN(scaled) || scaled < minInt64Float || scaled >= maxInt64Float {
+			return 0, fmt.Errorf("%s.%s is out of integer range", tp.Name, f.Name)
+		}
+		return int64(scaled), nil
 	}
 	if v.IsInt() {
 		return v.Int(), nil
 	}
 	if v.IsFloat() {
 		f64 := v.Float()
-		if f64 == math.Trunc(f64) && !math.IsInf(f64, 0) && !math.IsNaN(f64) {
+		if !math.IsNaN(f64) && f64 >= minInt64Float && f64 < maxInt64Float && f64 == math.Trunc(f64) {
 			return int64(f64), nil
 		}
 	}
@@ -717,7 +813,7 @@ func forEachMapEntry(s *moelua.State, raw *vm.State, arrVal moelua.Value, fn fun
 	return s.TableOf(arrVal).ForEach(fn)
 }
 
-func encodeArrayField(s *moelua.State, raw *vm.State, tp *Type, f *Field, arrVal moelua.Value, depth int) ([]byte, error) {
+func encodeArrayField(s *moelua.State, raw *vm.State, tp *Type, f *Field, arrVal moelua.Value, depth, maxSize int) ([]byte, error) {
 	baseType := f.Type &^ TypeArray
 
 	// Indexed map or *Struct(key)
@@ -747,22 +843,28 @@ func encodeArrayField(s *moelua.State, raw *vm.State, tp *Type, f *Field, arrVal
 			if err := forEachMapEntry(s, raw, arrVal, func(k, v moelua.Value) error {
 				tmp.RawSetStr(raw, kls, k)
 				tmp.RawSetStr(raw, vls, v)
-				sub, err := encodeTable(s, f.St, tmpVal, depth+1)
+				sub, err := encodeTableLimit(s, f.St, tmpVal, depth+1, maxSize)
 				if err != nil {
 					return err
 				}
 				out = appendLenBytes(out, sub)
+				if len(out) > maxSize {
+					return fmt.Errorf("object is too large (>%d)", maxSize)
+				}
 				return nil
 			}); err != nil {
 				return nil, err
 			}
 		} else {
 			if err := forEachMapEntry(s, raw, arrVal, func(_, v moelua.Value) error {
-				sub, err := encodeTable(s, f.St, v, depth+1)
+				sub, err := encodeTableLimit(s, f.St, v, depth+1, maxSize)
 				if err != nil {
 					return err
 				}
 				out = appendLenBytes(out, sub)
+				if len(out) > maxSize {
+					return fmt.Errorf("object is too large (>%d)", maxSize)
+				}
 				return nil
 			}); err != nil {
 				return nil, err
@@ -771,10 +873,9 @@ func encodeArrayField(s *moelua.State, raw *vm.State, tp *Type, f *Field, arrVal
 		return out, nil
 	}
 
-	if !arrVal.IsTable() {
-		return nil, fmt.Errorf("%s.%s should be a table (Is a %s)", tp.Name, f.Name, arrVal.TypeName())
+	if !arrVal.IsTable() && !(arrVal.IsUserdata() && !s.GetMetafield(arrVal, "__index").IsNil()) {
+		return nil, fmt.Errorf("%s.%s should be a table or an userdata with metamethods (Is a %s)", tp.Name, f.Name, arrVal.TypeName())
 	}
-	tbl := raw.AsTable(arrVal)
 
 	switch baseType {
 	case TypeInteger:
@@ -782,7 +883,10 @@ func encodeArrayField(s *moelua.State, raw *vm.State, tp *Type, f *Field, arrVal
 		vals := valStack[:0]
 		need64 := false
 		for i := int64(1); ; i++ {
-			elem := tbl.RawGetInt(raw, i)
+			elem, err := getLuaIndex(s, raw, arrVal, i)
+			if err != nil {
+				return nil, err
+			}
 			if elem.IsNil() {
 				break
 			}
@@ -795,6 +899,13 @@ func encodeArrayField(s *moelua.State, raw *vm.State, tp *Type, f *Field, arrVal
 				need64 = true
 			}
 			vals = append(vals, iv)
+			elemWidth := 4
+			if need64 {
+				elemWidth = 8
+			}
+			if 1+len(vals)*elemWidth > maxSize {
+				return nil, fmt.Errorf("object is too large (>%d)", maxSize)
+			}
 		}
 		if len(vals) == 0 {
 			return nil, nil
@@ -818,7 +929,10 @@ func encodeArrayField(s *moelua.State, raw *vm.State, tp *Type, f *Field, arrVal
 		var valStack [16]float64
 		vals := valStack[:0]
 		for i := int64(1); ; i++ {
-			elem := tbl.RawGetInt(raw, i)
+			elem, err := getLuaIndex(s, raw, arrVal, i)
+			if err != nil {
+				return nil, err
+			}
 			if elem.IsNil() {
 				break
 			}
@@ -828,6 +942,9 @@ func encodeArrayField(s *moelua.State, raw *vm.State, tp *Type, f *Field, arrVal
 				vals = append(vals, elem.Float())
 			} else {
 				return nil, fmt.Errorf("%s.%s[%d] is not a number", tp.Name, f.Name, i)
+			}
+			if 1+len(vals)*8 > maxSize {
+				return nil, fmt.Errorf("object is too large (>%d)", maxSize)
 			}
 		}
 		if len(vals) == 0 {
@@ -843,7 +960,10 @@ func encodeArrayField(s *moelua.State, raw *vm.State, tp *Type, f *Field, arrVal
 	case TypeBoolean:
 		var out []byte
 		for i := int64(1); ; i++ {
-			elem := tbl.RawGetInt(raw, i)
+			elem, err := getLuaIndex(s, raw, arrVal, i)
+			if err != nil {
+				return nil, err
+			}
 			if elem.IsNil() {
 				break
 			}
@@ -855,13 +975,19 @@ func encodeArrayField(s *moelua.State, raw *vm.State, tp *Type, f *Field, arrVal
 			} else {
 				out = append(out, 0)
 			}
+			if len(out) > maxSize {
+				return nil, fmt.Errorf("object is too large (>%d)", maxSize)
+			}
 		}
 		return out, nil
 
 	case TypeString:
 		var out []byte
 		for i := int64(1); ; i++ {
-			elem := tbl.RawGetInt(raw, i)
+			elem, err := getLuaIndex(s, raw, arrVal, i)
+			if err != nil {
+				return nil, err
+			}
 			if elem.IsNil() {
 				break
 			}
@@ -869,21 +995,35 @@ func encodeArrayField(s *moelua.State, raw *vm.State, tp *Type, f *Field, arrVal
 				return nil, fmt.Errorf("%s.%s[%d] is not a string", tp.Name, f.Name, i)
 			}
 			out = appendLenStr(out, raw.AsString(elem).Str())
+			if len(out) > maxSize {
+				return nil, fmt.Errorf("object is too large (>%d)", maxSize)
+			}
 		}
 		return out, nil
 
 	case TypeStruct:
 		var out []byte
 		for i := int64(1); ; i++ {
-			elem := tbl.RawGetInt(raw, i)
+			elem, err := getLuaIndex(s, raw, arrVal, i)
+			if err != nil {
+				return nil, err
+			}
 			if elem.IsNil() {
 				break
 			}
-			sub, err := encodeTable(s, f.St, elem, depth+1)
+			mark := raw.PinTempMark()
+			if elem.IsGCObject() {
+				raw.PinTemp(elem)
+			}
+			sub, err := encodeTableLimit(s, f.St, elem, depth+1, maxSize)
+			raw.UnpinTemp(mark)
 			if err != nil {
 				return nil, err
 			}
 			out = appendLenBytes(out, sub)
+			if len(out) > maxSize {
+				return nil, fmt.Errorf("object is too large (>%d)", maxSize)
+			}
 		}
 		return out, nil
 	}
@@ -893,25 +1033,84 @@ func encodeArrayField(s *moelua.State, raw *vm.State, tp *Type, f *Field, arrVal
 // ---------- Sproto -> Lua Decoder ----------
 
 func rawSetField(raw *vm.State, target *vm.Table, name string, val moelua.Value) error {
-	vref := 0
+	mark := raw.PinTempMark()
 	if val.IsGCObject() {
-		vref = raw.Ref(val)
+		raw.PinTemp(val)
 	}
 	ls, err := raw.TryIntern(name)
 	if err != nil {
-		if vref != 0 {
-			raw.Unref(vref)
-		}
+		raw.UnpinTemp(mark)
 		return err
 	}
 	target.RawSetStr(raw, ls, val)
-	if vref != 0 {
-		raw.Unref(vref)
-	}
+	raw.UnpinTemp(mark)
 	return raw.ConsumeMemErr()
 }
 
-func decodeTable(raw *vm.State, tp *Type, data []byte, target *vm.Table, depth int) (int, error) {
+// setLuaField implements Lua 5.4 lua_setfield semantics (matching lsproto.c:489, 605):
+// fast-paths directly to RawSetStr when target has no metatable, and dispatches
+// __newindex (function or table chain) when target has a metatable and lacks a raw key.
+func setLuaField(s *moelua.State, raw *vm.State, targetVal moelua.Value, target *vm.Table, name string, val moelua.Value) error {
+	if target.Metatable(raw) == nil {
+		return rawSetField(raw, target, name, val)
+	}
+	const maxNewIndexLoop = 100
+	mark := raw.PinTempMark()
+	defer raw.UnpinTemp(mark)
+	if val.IsGCObject() {
+		raw.PinTemp(val)
+	}
+	ls, err := raw.TryIntern(name)
+	if err != nil {
+		return err
+	}
+	keyVal := vm.StringValue(ls)
+	raw.PinTemp(keyVal)
+
+	curVal := targetVal
+	for step := 0; step < maxNewIndexLoop; step++ {
+		if curVal.IsTable() {
+			t := raw.AsTable(curVal)
+			if !t.RawGetStr(raw, ls).IsNil() {
+				t.RawSetStr(raw, ls, val)
+				return raw.ConsumeMemErr()
+			}
+			mt := t.Metatable(raw)
+			if mt == nil {
+				t.RawSetStr(raw, ls, val)
+				return raw.ConsumeMemErr()
+			}
+			niLs, ok := raw.LookupString("__newindex")
+			if !ok {
+				t.RawSetStr(raw, ls, val)
+				return raw.ConsumeMemErr()
+			}
+			niVal := mt.RawGetStr(raw, niLs)
+			if niVal.IsNil() {
+				t.RawSetStr(raw, ls, val)
+				return raw.ConsumeMemErr()
+			}
+			if niVal.IsFunction() {
+				_, err := s.Call(niVal, curVal, keyVal, val)
+				return err
+			}
+			curVal = niVal
+			continue
+		}
+		niVal := s.GetMetafield(curVal, "__newindex")
+		if niVal.IsNil() {
+			return fmt.Errorf("attempt to index a %s value", curVal.TypeName())
+		}
+		if niVal.IsFunction() {
+			_, err := s.Call(niVal, curVal, keyVal, val)
+			return err
+		}
+		curVal = niVal
+	}
+	return errors.New("'__newindex' chain too long; possible loop")
+}
+
+func decodeTable(s *moelua.State, raw *vm.State, tp *Type, data []byte, targetVal moelua.Value, target *vm.Table, depth int) (int, error) {
 	if depth >= maxDeepLevel {
 		return 0, errors.New("The table is too deep")
 	}
@@ -953,11 +1152,11 @@ func decodeTable(raw *vm.State, tp *Type, data []byte, target *vm.Table, depth i
 
 		if val < 0 {
 			if f.Type&TypeArray != 0 {
-				arrVal, err := decodeArrayField(raw, f, fieldData, depth)
+				arrVal, err := decodeArrayField(s, raw, f, fieldData, depth)
 				if err != nil {
 					return 0, err
 				}
-				if err := rawSetField(raw, target, f.Name, arrVal); err != nil {
+				if err := setLuaField(s, raw, targetVal, target, f.Name, arrVal); err != nil {
 					return 0, err
 				}
 			} else {
@@ -972,11 +1171,11 @@ func decodeTable(raw *vm.State, tp *Type, data []byte, target *vm.Table, depth i
 						return 0, errors.New("invalid integer length")
 					}
 					if f.Extra > 0 {
-						if err := rawSetField(raw, target, f.Name, moelua.Float(float64(iv)/float64(f.Extra))); err != nil {
+						if err := setLuaField(s, raw, targetVal, target, f.Name, moelua.Float(float64(iv)/float64(f.Extra))); err != nil {
 							return 0, err
 						}
 					} else {
-						if err := rawSetField(raw, target, f.Name, moelua.Int(iv)); err != nil {
+						if err := setLuaField(s, raw, targetVal, target, f.Name, moelua.Int(iv)); err != nil {
 							return 0, err
 						}
 					}
@@ -985,7 +1184,7 @@ func decodeTable(raw *vm.State, tp *Type, data []byte, target *vm.Table, depth i
 						return 0, errors.New("invalid double length")
 					}
 					f64 := math.Float64frombits(binary.LittleEndian.Uint64(fieldData))
-					if err := rawSetField(raw, target, f.Name, moelua.Float(f64)); err != nil {
+					if err := setLuaField(s, raw, targetVal, target, f.Name, moelua.Float(f64)); err != nil {
 						return 0, err
 					}
 				case TypeString:
@@ -993,7 +1192,7 @@ func decodeTable(raw *vm.State, tp *Type, data []byte, target *vm.Table, depth i
 					if err != nil {
 						return 0, err
 					}
-					if err := rawSetField(raw, target, f.Name, vm.StringValue(ls)); err != nil {
+					if err := setLuaField(s, raw, targetVal, target, f.Name, vm.StringValue(ls)); err != nil {
 						return 0, err
 					}
 				case TypeStruct:
@@ -1002,14 +1201,15 @@ func decodeTable(raw *vm.State, tp *Type, data []byte, target *vm.Table, depth i
 						return 0, err
 					}
 					subVal := vm.TableValue(sub)
-					sref := raw.Ref(subVal)
-					nread, err := decodeTable(raw, f.St, fieldData, sub, depth+1)
+					mark := raw.PinTempMark()
+					raw.PinTemp(subVal)
+					nread, err := decodeTable(s, raw, f.St, fieldData, subVal, sub, depth+1)
 					if err != nil || nread != len(fieldData) {
-						raw.Unref(sref)
+						raw.UnpinTemp(mark)
 						return 0, errors.New("invalid nested struct")
 					}
-					err = rawSetField(raw, target, f.Name, subVal)
-					raw.Unref(sref)
+					err = setLuaField(s, raw, targetVal, target, f.Name, subVal)
+					raw.UnpinTemp(mark)
 					if err != nil {
 						return 0, err
 					}
@@ -1021,16 +1221,16 @@ func decodeTable(raw *vm.State, tp *Type, data []byte, target *vm.Table, depth i
 			switch f.Type {
 			case TypeInteger:
 				if f.Extra > 0 {
-					if err := rawSetField(raw, target, f.Name, moelua.Float(float64(val)/float64(f.Extra))); err != nil {
+					if err := setLuaField(s, raw, targetVal, target, f.Name, moelua.Float(float64(val)/float64(f.Extra))); err != nil {
 						return 0, err
 					}
 				} else {
-					if err := rawSetField(raw, target, f.Name, moelua.Int(int64(val))); err != nil {
+					if err := setLuaField(s, raw, targetVal, target, f.Name, moelua.Int(int64(val))); err != nil {
 						return 0, err
 					}
 				}
 			case TypeBoolean:
-				if err := rawSetField(raw, target, f.Name, moelua.Bool(val != 0)); err != nil {
+				if err := setLuaField(s, raw, targetVal, target, f.Name, moelua.Bool(val != 0)); err != nil {
 					return 0, err
 				}
 			default:
@@ -1041,14 +1241,15 @@ func decodeTable(raw *vm.State, tp *Type, data []byte, target *vm.Table, depth i
 	return pos, nil
 }
 
-func decodeArrayField(raw *vm.State, f *Field, bodyRaw []byte, depth int) (moelua.Value, error) {
+func decodeArrayField(s *moelua.State, raw *vm.State, f *Field, bodyRaw []byte, depth int) (moelua.Value, error) {
 	arr, err := raw.TryNewTable(4, 0)
 	if err != nil {
 		return moelua.Nil(), err
 	}
 	arrVal := vm.TableValue(arr)
-	aref := raw.Ref(arrVal)
-	defer raw.Unref(aref)
+	mark := raw.PinTempMark()
+	raw.PinTemp(arrVal)
+	defer raw.UnpinTemp(mark)
 
 	if len(bodyRaw) == 0 {
 		return arrVal, nil
@@ -1121,9 +1322,10 @@ func decodeArrayField(raw *vm.State, f *Field, bodyRaw []byte, depth int) (moelu
 				return moelua.Nil(), err
 			}
 			sv := vm.StringValue(ls)
-			sref := raw.Ref(sv)
+			sm := raw.PinTempMark()
+			raw.PinTemp(sv)
 			arr.RawSetInt(raw, idx, sv)
-			raw.Unref(sref)
+			raw.UnpinTemp(sm)
 			if err := raw.ConsumeMemErr(); err != nil {
 				return moelua.Nil(), err
 			}
@@ -1158,44 +1360,45 @@ func decodeArrayField(raw *vm.State, f *Field, bodyRaw []byte, depth int) (moelu
 				return moelua.Nil(), err
 			}
 			subVal := vm.TableValue(sub)
-			sref := raw.Ref(subVal)
-			nread, err := decodeTable(raw, f.St, elemBytes, sub, depth+1)
+			sm := raw.PinTempMark()
+			raw.PinTemp(subVal)
+			nread, err := decodeTable(s, raw, f.St, elemBytes, subVal, sub, depth+1)
 			if err != nil || nread != len(elemBytes) {
-				raw.Unref(sref)
+				raw.UnpinTemp(sm)
 				return moelua.Nil(), errors.New("invalid struct array element")
 			}
 			if f.Key >= 0 {
 				if f.Map {
 					if len(f.St.Fields) < 2 {
-						raw.Unref(sref)
+						raw.UnpinTemp(sm)
 						return moelua.Nil(), fmt.Errorf("invalid map struct in [%s]", f.Name)
 					}
 					kls, ok1 := raw.LookupString(f.St.Fields[0].Name)
 					vls, ok2 := raw.LookupString(f.St.Fields[1].Name)
 					if !ok1 || !ok2 {
-						raw.Unref(sref)
+						raw.UnpinTemp(sm)
 						return moelua.Nil(), fmt.Errorf("Can't find key/value field in [%s]", f.Name)
 					}
 					kv := sub.RawGetStr(raw, kls)
 					vv := sub.RawGetStr(raw, vls)
 					if kv.IsNil() {
-						raw.Unref(sref)
+						raw.UnpinTemp(sm)
 						return moelua.Nil(), fmt.Errorf("Can't find key field in [%s]", f.Name)
 					}
 					if vv.IsNil() {
-						raw.Unref(sref)
+						raw.UnpinTemp(sm)
 						return moelua.Nil(), fmt.Errorf("Can't find value field in [%s]", f.Name)
 					}
 					_ = arr.RawSet(raw, kv, vv)
 				} else {
 					kls, ok := raw.LookupString(mainKeyName)
 					if !ok {
-						raw.Unref(sref)
+						raw.UnpinTemp(sm)
 						return moelua.Nil(), fmt.Errorf("Can't find main index (tag=%d) in [%s]", f.Key, f.Name)
 					}
 					kv := sub.RawGetStr(raw, kls)
 					if kv.IsNil() {
-						raw.Unref(sref)
+						raw.UnpinTemp(sm)
 						return moelua.Nil(), fmt.Errorf("Can't find main index (tag=%d) in [%s]", f.Key, f.Name)
 					}
 					_ = arr.RawSet(raw, kv, subVal)
@@ -1203,7 +1406,7 @@ func decodeArrayField(raw *vm.State, f *Field, bodyRaw []byte, depth int) (moelu
 			} else {
 				arr.RawSetInt(raw, idx, subVal)
 			}
-			raw.Unref(sref)
+			raw.UnpinTemp(sm)
 			if err := raw.ConsumeMemErr(); err != nil {
 				return moelua.Nil(), err
 			}
