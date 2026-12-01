@@ -20,6 +20,7 @@ func TestHandleRegistryWraparound(t *testing.T) {
 	var handles []uint32
 	for i := 0; i < 6; i++ {
 		a := &Actor{}
+		a.ref.Store(1)
 		h := reg.Register(a)
 		if h == 0 {
 			t.Fatalf("handle %d unexpectedly 0", i)
@@ -51,11 +52,12 @@ func TestHandleRegistryWraparound(t *testing.T) {
 	// Churn 5000 sequential register/retire cycles; slot table should stay tiny.
 	for i := 0; i < 5000; i++ {
 		a := &Actor{}
+		a.ref.Store(1)
 		h := reg.Register(a)
 		reg.Retire(h)
 	}
-	if len(reg.slots) > 32 {
-		t.Fatalf("handle slot table grew unexpectedly under churn: %d", len(reg.slots))
+	if len(reg.slots.entries) > 32 {
+		t.Fatalf("handle slot table grew unexpectedly under churn: %d", len(reg.slots.entries))
 	}
 }
 

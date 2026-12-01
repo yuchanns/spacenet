@@ -75,16 +75,6 @@ MANIFEST = {
         "service/clustersender.lua",
         "service/clusterproxy.lua",
     ],
-    "contrib/debug/lua": [
-        "lualib/skynet/inject.lua",
-        "lualib/skynet/injectcode.lua",
-        "lualib/skynet/remotedebug.lua",
-        "service/cmemory.lua",
-        "service/console.lua",
-        "service/dbg.lua",
-        "service/debug_agent.lua",
-        "service/debug_console.lua",
-    ],
 }
 
 # Deterministic per-file patches applied after skynet -> spacenet require rewriting
@@ -246,62 +236,6 @@ end
     ],
     "service/clusterproxy.lua": [
         ("\t[skynet.PTYPE_SNAX] = skynet.PTYPE_SYSTEM,\n", ""),
-    ],
-    "service/console.lua": [
-        ('local snax   = require "spacenet.snax"\n', ""),
-        (
-            """local function split_cmdline(cmdline)
-\tlocal split = {}
-\tfor i in string.gmatch(cmdline, "%S+") do
-\t\ttable.insert(split,i)
-\tend
-\treturn split
-end
-
-local function console_main_loop()
-\tlocal stdin = socket.stdin()
-\twhile true do
-\t\tlocal cmdline = socket.readline(stdin, "\\n")
-\t\tlocal split = split_cmdline(cmdline)
-\t\tlocal command = split[1]
-\t\tif command == "snax" then
-\t\t\tpcall(snax.newservice, select(2, table.unpack(split)))
-\t\telseif cmdline ~= "" then
-\t\t\tpcall(skynet.newservice, cmdline)
-\t\tend
-\tend
-end""",
-            """local function console_main_loop()
-\tlocal stdin = socket.stdin()
-\twhile true do
-\t\tlocal cmdline = socket.readline(stdin, "\\n")
-\t\tif not cmdline then
-\t\t\tbreak
-\t\tend
-\t\tif cmdline ~= "" then
-\t\t\tpcall(skynet.newservice, cmdline)
-\t\tend
-\tend
-end""",
-        ),
-    ],
-    "service/debug_console.lua": [
-        ('local snax = require "spacenet.snax"\n', ""),
-        ('\t\tsnax = "lanuch a new snax service",\n', ""),
-        (
-            """function COMMAND.snax(...)
-\tlocal ok, s = pcall(snax.newservice, ...)
-\tif ok then
-\t\tlocal addr = s.handle
-\t\treturn { [skynet.address(addr)] = ... }
-\telse
-\t\treturn "Failed"
-\tend
-end
-
-""",
-            "",
-        ),
     ],
 }
 

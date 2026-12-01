@@ -21,7 +21,6 @@ const (
 	KindMulticastPkg TokenKind = 0x04
 	KindShareMatrix  TokenKind = 0x05
 	KindDatasheetDoc TokenKind = 0x06
-	KindDebugChan    TokenKind = 0x07
 	KindSprotoObj    TokenKind = 0x08
 )
 
@@ -57,9 +56,45 @@ func ExtractToken(v moelua.Value) (uint64, bool) {
 	return uint64(v.LightUDAddr()), true
 }
 
-// msgShard holds a single shard of owned MsgBuf byte buffers.
-const msgShardCount = 64
+const (
+	tokenShardShift  = 6
+	tokenShardCount  = 1 << tokenShardShift // 64
+	tokenShardMask   = tokenShardCount - 1
+	maxLocalSlotIdx  = (1 << (32 - tokenShardShift)) - 1
+	fifoCompactShift = 1024
+)
 
+type freeFIFO struct {
+	q    []uint32
+	head int
+}
+
+func (f *freeFIFO) len() int {
+	return len(f.q) - f.head
+}
+
+func (f *freeFIFO) push(idx uint32) {
+	f.q = append(f.q, idx)
+}
+
+func (f *freeFIFO) pop() (uint32, bool) {
+	if f.head >= len(f.q) {
+		return 0, false
+	}
+	idx := f.q[f.head]
+	f.head++
+	if f.head == len(f.q) {
+		f.q = f.q[:0]
+		f.head = 0
+	} else if f.head >= fifoCompactShift && f.head*2 >= len(f.q) {
+		n := copy(f.q, f.q[f.head:])
+		f.q = f.q[:n]
+		f.head = 0
+	}
+	return idx, true
+}
+
+// msgShard holds a single cache-line-padded shard of owned MsgBuf byte buffers.
 type msgSlot struct {
 	gen  uint32
 	data []byte
@@ -69,14 +104,14 @@ type msgSlot struct {
 type msgShard struct {
 	mu    sync.Mutex
 	slots []msgSlot
-	free  []uint32
+	free  freeFIFO
+	_pad  [64]byte
 }
 
-// MsgRegistry is a sharded, generation-checked registry for KindMsgBuf tokens.
-// It enables safe zero-unsafe-pointer passing of Skynet (msg, sz) buffers across
-// actors and Lua VMs while catching double-free / stale-token bugs under -race.
+// MsgRegistry is a 64-way cache-line-padded, FIFO-recycled, generation-checked
+// registry for KindMsgBuf tokens.
 type MsgRegistry struct {
-	shards [msgShardCount]msgShard
+	shards [tokenShardCount]msgShard
 	next   atomic.Uint64
 }
 
@@ -86,22 +121,25 @@ func NewMsgRegistry() *MsgRegistry {
 
 // Alloc registers buf (taking ownership of the slice) and returns a KindMsgBuf token.
 func (r *MsgRegistry) Alloc(buf []byte) uint64 {
-	shardIdx := uint32(r.next.Add(1) & (msgShardCount - 1))
+	shardIdx := uint32(r.next.Add(1) & tokenShardMask)
 	sh := &r.shards[shardIdx]
 	sh.mu.Lock()
 	var local uint32
-	if n := len(sh.free); n > 0 {
-		local = sh.free[n-1]
-		sh.free = sh.free[:n-1]
+	if idx, ok := sh.free.pop(); ok {
+		local = idx
 		sh.slots[local].data = buf
 		sh.slots[local].used = true
 	} else {
 		local = uint32(len(sh.slots))
+		if local > maxLocalSlotIdx {
+			sh.mu.Unlock()
+			panic("spacenet: MsgRegistry shard slot limit exceeded")
+		}
 		sh.slots = append(sh.slots, msgSlot{gen: 1, data: buf, used: true})
 	}
 	gen := sh.slots[local].gen
 	sh.mu.Unlock()
-	slot := (local << 6) | shardIdx
+	slot := (local << tokenShardShift) | shardIdx
 	return MakeToken(KindMsgBuf, gen, slot)
 }
 
@@ -121,8 +159,8 @@ func (r *MsgRegistry) Borrow(tok uint64) ([]byte, bool) {
 	if kind != KindMsgBuf {
 		return nil, false
 	}
-	shardIdx := slot & (msgShardCount - 1)
-	local := slot >> 6
+	shardIdx := slot & tokenShardMask
+	local := slot >> tokenShardShift
 	sh := &r.shards[shardIdx]
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
@@ -142,8 +180,8 @@ func (r *MsgRegistry) Take(tok uint64) ([]byte, bool) {
 	if kind != KindMsgBuf {
 		return nil, false
 	}
-	shardIdx := slot & (msgShardCount - 1)
-	local := slot >> 6
+	shardIdx := slot & tokenShardMask
+	local := slot >> tokenShardShift
 	sh := &r.shards[shardIdx]
 	sh.mu.Lock()
 	if int(local) >= len(sh.slots) {
@@ -162,7 +200,7 @@ func (r *MsgRegistry) Take(tok uint64) ([]byte, bool) {
 	if s.gen == 0 {
 		s.gen = 1
 	}
-	sh.free = append(sh.free, local)
+	sh.free.push(local)
 	sh.mu.Unlock()
 	return data, true
 }
@@ -179,14 +217,14 @@ func (r *MsgRegistry) Count() int {
 	for i := range r.shards {
 		sh := &r.shards[i]
 		sh.mu.Lock()
-		n += len(sh.slots) - len(sh.free)
+		n += len(sh.slots) - sh.free.len()
 		sh.mu.Unlock()
 	}
 	return n
 }
 
-// ObjRegistry is a thread-safe generation-checked table for arbitrary Go objects
-// tagged by TokenKind (used by socket, multicast, share, sproto, debug plugins).
+// ObjRegistry is a 64-way sharded, FIFO-recycled, generation-checked table for
+// arbitrary Go objects tagged by TokenKind (socket, multicast, share, sproto).
 type objSlot struct {
 	kind TokenKind
 	gen  uint32
@@ -194,10 +232,16 @@ type objSlot struct {
 	used bool
 }
 
-type ObjRegistry struct {
+type objShard struct {
 	mu    sync.RWMutex
 	slots []objSlot
-	free  []uint32
+	free  freeFIFO
+	_pad  [64]byte
+}
+
+type ObjRegistry struct {
+	shards [tokenShardCount]objShard
+	next   atomic.Uint64
 }
 
 func NewObjRegistry() *ObjRegistry {
@@ -205,20 +249,26 @@ func NewObjRegistry() *ObjRegistry {
 }
 
 func (r *ObjRegistry) Put(kind TokenKind, val any) uint64 {
-	r.mu.Lock()
-	var slot uint32
-	if n := len(r.free); n > 0 {
-		slot = r.free[n-1]
-		r.free = r.free[:n-1]
-		r.slots[slot].kind = kind
-		r.slots[slot].val = val
-		r.slots[slot].used = true
+	shardIdx := uint32(r.next.Add(1) & tokenShardMask)
+	sh := &r.shards[shardIdx]
+	sh.mu.Lock()
+	var local uint32
+	if idx, ok := sh.free.pop(); ok {
+		local = idx
+		sh.slots[local].kind = kind
+		sh.slots[local].val = val
+		sh.slots[local].used = true
 	} else {
-		slot = uint32(len(r.slots))
-		r.slots = append(r.slots, objSlot{kind: kind, gen: 1, val: val, used: true})
+		local = uint32(len(sh.slots))
+		if local > maxLocalSlotIdx {
+			sh.mu.Unlock()
+			panic("spacenet: ObjRegistry shard slot limit exceeded")
+		}
+		sh.slots = append(sh.slots, objSlot{kind: kind, gen: 1, val: val, used: true})
 	}
-	gen := r.slots[slot].gen
-	r.mu.Unlock()
+	gen := sh.slots[local].gen
+	sh.mu.Unlock()
+	slot := (local << tokenShardShift) | shardIdx
 	return MakeToken(kind, gen, slot)
 }
 
@@ -229,16 +279,22 @@ func (r *ObjRegistry) Get[T any](expectedKind TokenKind, tok uint64) (T, bool) {
 	if kind != expectedKind {
 		return zero, false
 	}
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	if int(slot) >= len(r.slots) {
+	shardIdx := slot & tokenShardMask
+	local := slot >> tokenShardShift
+	sh := &r.shards[shardIdx]
+	sh.mu.RLock()
+	if int(local) >= len(sh.slots) {
+		sh.mu.RUnlock()
 		return zero, false
 	}
-	s := &r.slots[slot]
+	s := &sh.slots[local]
 	if !s.used || s.gen != gen || s.kind != expectedKind {
+		sh.mu.RUnlock()
 		return zero, false
 	}
-	v, ok := s.val.(T)
+	raw := s.val
+	sh.mu.RUnlock()
+	v, ok := raw.(T)
 	return v, ok
 }
 
@@ -249,17 +305,22 @@ func (r *ObjRegistry) Take[T any](expectedKind TokenKind, tok uint64) (T, bool) 
 	if kind != expectedKind {
 		return zero, false
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if int(slot) >= len(r.slots) {
+	shardIdx := slot & tokenShardMask
+	local := slot >> tokenShardShift
+	sh := &r.shards[shardIdx]
+	sh.mu.Lock()
+	if int(local) >= len(sh.slots) {
+		sh.mu.Unlock()
 		return zero, false
 	}
-	s := &r.slots[slot]
+	s := &sh.slots[local]
 	if !s.used || s.gen != gen || s.kind != expectedKind {
+		sh.mu.Unlock()
 		return zero, false
 	}
 	v, ok := s.val.(T)
 	if !ok {
+		sh.mu.Unlock()
 		return zero, false
 	}
 	s.val = nil
@@ -268,7 +329,8 @@ func (r *ObjRegistry) Take[T any](expectedKind TokenKind, tok uint64) (T, bool) 
 	if s.gen == 0 {
 		s.gen = 1
 	}
-	r.free = append(r.free, slot)
+	sh.free.push(local)
+	sh.mu.Unlock()
 	return v, true
 }
 
@@ -278,13 +340,17 @@ func (r *ObjRegistry) Delete(expectedKind TokenKind, tok uint64) bool {
 	if kind != expectedKind {
 		return false
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if int(slot) >= len(r.slots) {
+	shardIdx := slot & tokenShardMask
+	local := slot >> tokenShardShift
+	sh := &r.shards[shardIdx]
+	sh.mu.Lock()
+	if int(local) >= len(sh.slots) {
+		sh.mu.Unlock()
 		return false
 	}
-	s := &r.slots[slot]
+	s := &sh.slots[local]
 	if !s.used || s.gen != gen || s.kind != expectedKind {
+		sh.mu.Unlock()
 		return false
 	}
 	s.val = nil
@@ -293,27 +359,31 @@ func (r *ObjRegistry) Delete(expectedKind TokenKind, tok uint64) bool {
 	if s.gen == 0 {
 		s.gen = 1
 	}
-	r.free = append(r.free, slot)
+	sh.free.push(local)
+	sh.mu.Unlock()
 	return true
 }
 
 // Count returns the number of live entries of the given TokenKind.
 func (r *ObjRegistry) Count(kind TokenKind) int {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
 	n := 0
-	for i := range r.slots {
-		if r.slots[i].used && r.slots[i].kind == kind {
-			n++
+	for i := range r.shards {
+		sh := &r.shards[i]
+		sh.mu.RLock()
+		for j := range sh.slots {
+			if sh.slots[j].used && sh.slots[j].kind == kind {
+				n++
+			}
 		}
+		sh.mu.RUnlock()
 	}
 	return n
 }
 
-// DispatchBorrow holds per-actor transient borrow state active only during a
-// single synchronous dispatch callback (zero global contention on hot RPCs).
+// DispatchBorrow holds per-actor transient borrow state active ONLY during a
+// single synchronous actor Dispatch callback (single-consumer actor ownership,
+// zero mutex overhead on hot RPCs).
 type DispatchBorrow struct {
-	mu      sync.Mutex
 	gen     uint32
 	active  bool
 	data    []byte
@@ -322,7 +392,6 @@ type DispatchBorrow struct {
 }
 
 func (d *DispatchBorrow) Bind(actorID uint32, data []byte, payload any) uint64 {
-	d.mu.Lock()
 	d.gen = (d.gen + 1) & 0xffffff
 	if d.gen == 0 {
 		d.gen = 1
@@ -331,17 +400,13 @@ func (d *DispatchBorrow) Bind(actorID uint32, data []byte, payload any) uint64 {
 	d.data = data
 	d.payload = payload
 	d.actorID = actorID
-	gen := d.gen
-	d.mu.Unlock()
-	return MakeToken(KindDispatchSlot, gen, actorID)
+	return MakeToken(KindDispatchSlot, d.gen, actorID)
 }
 
 func (d *DispatchBorrow) Clear() {
-	d.mu.Lock()
 	d.active = false
 	d.data = nil
 	d.payload = nil
-	d.mu.Unlock()
 }
 
 func (d *DispatchBorrow) Read(tok uint64) ([]byte, any, bool) {
@@ -349,8 +414,6 @@ func (d *DispatchBorrow) Read(tok uint64) ([]byte, any, bool) {
 	if kind != KindDispatchSlot {
 		return nil, nil, false
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
 	if !d.active || d.gen != gen || d.actorID != slot {
 		return nil, nil, false
 	}

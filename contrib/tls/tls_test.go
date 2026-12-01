@@ -91,6 +91,13 @@ spacenet.start(function()
 
 	local sctx = ltls.newctx()
 	sctx:set_cert(cert, key)
+	-- Valid cipher suites (IANA and OpenSSL names) succeed; invalid names error explicitly.
+	sctx:set_ciphers("ECDHE-ECDSA-AES128-GCM-SHA256:TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256")
+	local okBadCipher = pcall(function() sctx:set_ciphers("TOTALLY_INVALID_CIPHER") end)
+	assert(not okBadCipher, "invalid cipher suite must error")
+	local okEmptyCipher = pcall(function() sctx:set_ciphers("") end)
+	assert(not okEmptyCipher, "empty cipher list must error")
+	sctx:set_ciphers("DEFAULT")
 	local server = ltls.newtls("server", sctx)
 
 	local cctx = ltls.newctx()
@@ -248,5 +255,63 @@ end)
 	}
 	if !strings.Contains(logsB.String(), "NODE_B_OK") {
 		t.Fatalf("timeout waiting for NODE_B_OK\nlogs:\n%s", logsB.String())
+	}
+}
+
+func TestSetCiphersValidation(t *testing.T) {
+	customFS := fstest.MapFS{
+		"service/tls_ciphers.lua": &fstest.MapFile{Data: []byte(`
+local spacenet = require "spacenet"
+local ltls = require "ltls.c"
+
+spacenet.start(function()
+	local ctx = ltls.newctx()
+
+	-- Valid TLS 1.2 IANA and OpenSSL cipher suite specs succeed.
+	ctx:set_ciphers("TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256:ECDHE-ECDSA-AES256-GCM-SHA384")
+	ctx:set_ciphers("DEFAULT")
+
+	-- TLS 1.3 cipher suites are not configurable via Go tls.Config.CipherSuites and must fail explicitly.
+	local ok13, err13 = pcall(function() ctx:set_ciphers("TLS_AES_128_GCM_SHA256") end)
+	assert(not ok13 and tostring(err13):find("TLS 1.3", 1, true), "expected TLS 1.3 rejection, got: " .. tostring(err13))
+
+	local okMix, errMix = pcall(function() ctx:set_ciphers("TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256") end)
+	assert(not okMix and tostring(errMix):find("TLS 1.3", 1, true), "expected mixed TLS 1.3 rejection, got: " .. tostring(errMix))
+
+	-- Unknown and empty cipher specs must also fail.
+	local okBad = pcall(function() ctx:set_ciphers("NOT_A_REAL_CIPHER") end)
+	assert(not okBad, "expected unknown cipher rejection")
+	local okEmpty = pcall(function() ctx:set_ciphers("  ") end)
+	assert(not okEmpty, "expected empty cipher rejection")
+
+	spacenet.error("TLS_CIPHERS_OK")
+	spacenet.exit()
+end)
+`)},
+	}
+	logs := &syncBuf{}
+	node, err := spacenet.New(
+		spacenet.WithThreads(2),
+		spacenet.WithLogOutput(logs),
+		spacenet.WithContrib(tlsContrib.New()),
+		spacenet.WithFS(customFS),
+		spacenet.WithStart("tls_ciphers"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.Close()
+	if err := node.Start(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && !strings.Contains(logs.String(), "TLS_CIPHERS_OK") {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !strings.Contains(logs.String(), "TLS_CIPHERS_OK") {
+		t.Fatalf("timeout waiting for TLS_CIPHERS_OK\nlogs:\n%s", logs.String())
+	}
+	if strings.Contains(logs.String(), "lua call [") {
+		t.Fatalf("tls cipher test errored:\n%s", logs.String())
 	}
 }

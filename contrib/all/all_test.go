@@ -152,8 +152,6 @@ local httpc = require "http.httpc"
 local cluster = require "spacenet.cluster"
 local sharetable = require "spacenet.sharetable"
 local sproto = require "sproto"
-local memory = require "spacenet.memory"
-local debugchannel = require "spacenet.debugchannel"
 
 spacenet.start(function()
 	assert(type(socket.listen) == "function")
@@ -163,8 +161,6 @@ spacenet.start(function()
 	assert(type(cluster.open) == "function")
 	assert(type(sharetable.loadtable) == "function")
 	assert(type(sproto.parse) == "function")
-	assert(type(memory.info) == "function")
-	assert(type(debugchannel.create) == "function")
 	spacenet.error("ALL_CONTRIBS_OK")
 	spacenet.exit()
 end)

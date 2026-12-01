@@ -5,12 +5,15 @@ import (
 	"context"
 	"io/fs"
 	"os"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"testing/fstest"
 	"time"
 
+	"github.com/yuchanns/moelua"
 	"github.com/yuchanns/spacenet"
 )
 
@@ -66,6 +69,62 @@ func (b *syncBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf.String()
+}
+
+func jitSupported() bool {
+	s := moelua.New(moelua.WithJIT())
+	defer s.Close()
+	return s.JITEnabled()
+}
+
+func waitForCondition(t *testing.T, timeout time.Duration, desc string, logs, stdout *syncBuffer, check func(logs, stdout string) bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if check(logs.String(), stdout.String()) {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s\n--- captured logs ---\n%s\n--- captured stdout ---\n%s", desc, logs.String(), stdout.String())
+}
+
+func assertNoUnexpectedLuaErrors(t *testing.T, logs string, allowedSubstrs ...string) {
+	t.Helper()
+	lines := strings.Split(logs, "\n")
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
+		if !strings.Contains(line, "lua call [") && !strings.Contains(line, "launch error") && !strings.Contains(line, "Can't load") {
+			continue
+		}
+		// Include contiguous stack traceback lines belonging to this error entry.
+		end := i + 1
+		for end < len(lines) && !strings.HasPrefix(lines[end], "[:") {
+			end++
+		}
+		block := strings.Join(lines[i:end], "\n")
+		allowed := false
+		for _, sub := range allowedSubstrs {
+			if strings.Contains(block, sub) {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			t.Fatalf("unexpected Lua error block %q in logs:\n%s", block, logs)
+		}
+		i = end - 1
+	}
+}
+
+func findLaunchedHandle(logs, svc string) string {
+	re := regexp.MustCompile(`^(\[:[0-9a-fA-F]{8}\]) LAUNCH snlua ` + regexp.QuoteMeta(svc) + `(?:\s|$)`)
+	for _, line := range strings.Split(logs, "\n") {
+		if m := re.FindStringSubmatch(line); m != nil {
+			return m[1]
+		}
+	}
+	return ""
 }
 
 func waitForLog(t *testing.T, buf *syncBuffer, substr string, timeout time.Duration) {
@@ -161,105 +220,421 @@ func TestUpstreamCoreSkynetTests(t *testing.T) {
 	}
 
 	cases := []struct {
-		name      string
-		start     string
-		expectLog string
-		timeout   time.Duration
-		extra     []spacenet.Option
+		name          string
+		start         string
+		timeout       time.Duration
+		extra         []spacenet.Option
+		allowedErrors []string
+		waitDone      func(logs, stdout string) bool
+		verify        func(t *testing.T, logs, stdout string)
 	}{
 		{
-			name:      "testunpackn",
-			start:     "testunpackn",
-			expectLog: "skynet.unpackn tests passed",
-			timeout:   5 * time.Second,
+			name:    "testunpackn",
+			start:   "testunpackn",
+			timeout: 5 * time.Second,
+			waitDone: func(logs, stdout string) bool {
+				h := findLaunchedHandle(logs, "testunpackn")
+				return h != "" && strings.Contains(logs, h+" KILL self")
+			},
+			verify: func(t *testing.T, logs, stdout string) {
+				if !strings.Contains(logs, "skynet.unpackn tests passed") {
+					t.Fatalf("missing unpackn pass marker:\n%s", logs)
+				}
+			},
 		},
 		{
-			name:      "testwarn",
-			start:     "testwarn",
-			expectLog: "error inside __gc",
-			timeout:   5 * time.Second,
+			name:    "testwarn",
+			start:   "testwarn",
+			timeout: 5 * time.Second,
+			waitDone: func(logs, stdout string) bool {
+				return strings.Contains(logs, "error inside __gc")
+			},
+			verify: func(t *testing.T, logs, stdout string) {
+				if !strings.Contains(logs, "Lua warning: test warning") {
+					t.Fatalf("missing single-part warning:\n%s", logs)
+				}
+				if !strings.Contains(logs, "Lua warning< multi-part ") || !strings.Contains(logs, "Lua warning+ test ") || !strings.Contains(logs, "Lua warning> warning") {
+					t.Fatalf("missing multi-part warning:\n%s", logs)
+				}
+				if strings.Contains(logs, "INVISIBLE warning") {
+					t.Fatalf("warn(@off) failed to suppress warning:\n%s", logs)
+				}
+			},
 		},
 		{
-			name:      "testmemlimit",
-			start:     "testmemlimit",
-			expectLog: "Set memory limit to 1.00 M",
-			timeout:   5 * time.Second,
+			name:          "testmemlimit",
+			start:         "testmemlimit",
+			timeout:       5 * time.Second,
+			allowedErrors: []string{"not enough memory"},
+			waitDone: func(logs, stdout string) bool {
+				return strings.Contains(logs, "Set memory limit to 1.00 M") && strings.Contains(logs, "not enough memory")
+			},
 		},
 		{
-			name:      "testselect",
-			start:     "testselect",
-			expectLog: "ping in CALL 20",
-			timeout:   8 * time.Second,
+			name:          "testselect",
+			start:         "testselect",
+			timeout:       8 * time.Second,
+			allowedErrors: []string{"testselect.lua:15: ERROR"},
+			waitDone: func(logs, stdout string) bool {
+				h := findLaunchedHandle(logs, "testselect")
+				return h != "" && strings.Contains(logs, h+" KILL self")
+			},
+			verify: func(t *testing.T, logs, stdout string) {
+				for _, want := range []string{"RESP SLEEP 1", "RESP SLEEP 6", "Error", "Ping : PING", "Timeout : true", "ping in CALL 10", "ping in CALL 20"} {
+					if !strings.Contains(logs, want) {
+						t.Fatalf("missing %q in testselect logs:\n%s", want, logs)
+					}
+				}
+			},
 		},
 		{
-			name:      "testtimeout",
-			start:     "testtimeout",
-			expectLog: "4 ",
-			timeout:   8 * time.Second,
+			name:    "testtimeout",
+			start:   "testtimeout",
+			timeout: 8 * time.Second,
+			waitDone: func(logs, stdout string) bool {
+				h := findLaunchedHandle(logs, "testtimeout")
+				return h != "" && strings.Contains(logs, h+" KILL self")
+			},
+			verify: func(t *testing.T, logs, stdout string) {
+				h := findLaunchedHandle(logs, "testtimeout")
+				if h == "" {
+					t.Fatalf("missing testtimeout handle:\n%s", logs)
+				}
+				if !strings.Contains(logs, h+" false") || !strings.Contains(logs, h+" true") {
+					t.Fatalf("missing timeout/success markers for %s:\n%s", h, logs)
+				}
+				ts := make([]int64, 4)
+				for i := 1; i <= 4; i++ {
+					re := regexp.MustCompile(regexp.QuoteMeta(h) + ` ` + strconv.Itoa(i) + ` (\d+)`)
+					m := re.FindStringSubmatch(logs)
+					if m == nil {
+						t.Fatalf("missing timestamp step %d for %s:\n%s", i, h, logs)
+					}
+					v, err := strconv.ParseInt(m[1], 10, 64)
+					if err != nil {
+						t.Fatalf("parse timestamp step %d: %v", i, err)
+					}
+					ts[i-1] = v
+				}
+				if ts[1]-ts[0] < 80 || ts[2]-ts[1] < 35 || ts[3]-ts[2] < 80 {
+					t.Fatalf("unexpected testtimeout intervals %v:\n%s", ts, logs)
+				}
+			},
 		},
 		{
-			name:      "testterm",
-			start:     "testterm",
-			expectLog: "unblock the unexisted service call",
-			timeout:   5 * time.Second,
+			name:    "testterm",
+			start:   "testterm",
+			timeout: 5 * time.Second,
+			waitDone: func(logs, stdout string) bool {
+				return strings.Contains(logs, "unblock the unexisted service call")
+			},
 		},
 		{
-			name:      "testtobeclosed",
-			start:     "testtobeclosed",
-			expectLog: "closemeta:skynet.exit",
-			timeout:   5 * time.Second,
+			name:          "testtobeclosed",
+			start:         "testtobeclosed",
+			timeout:       5 * time.Second,
+			allowedErrors: []string{"testtobeclosed.lua"},
+			waitDone: func(logs, stdout string) bool {
+				return strings.Contains(logs, "closemeta:skynet.exit")
+			},
+			verify: func(t *testing.T, logs, stdout string) {
+				for _, want := range []string{"closemeta:stack_raise_error", "closemeta:dispatch_error", "closemeta:session_id_coroutine_wait", "closemeta:session_id_coroutine_call"} {
+					if !strings.Contains(logs, want) {
+						t.Fatalf("missing %s in testtobeclosed output:\n%s", want, logs)
+					}
+				}
+			},
 		},
 		{
-			name:      "testdeadcall",
-			start:     "testdeadcall",
-			expectLog: "KILL self",
-			timeout:   5 * time.Second,
+			name:    "testdeadcall",
+			start:   "testdeadcall",
+			timeout: 8 * time.Second,
+			waitDone: func(logs, stdout string) bool {
+				// Phase 2 ("dead" worker sleeps 100 ticks after main exited and prints "return\tfalse").
+				return strings.Contains(stdout, "return\tfalse")
+			},
+			verify: func(t *testing.T, logs, stdout string) {
+				if !strings.Contains(stdout, "====>") {
+					t.Fatalf("missing phase 1 worker call output:\nstdout:\n%s\nlogs:\n%s", stdout, logs)
+				}
+				if !strings.Contains(stdout, "false\t") {
+					t.Fatalf("missing phase 1 pcall failure:\nstdout:\n%s\nlogs:\n%s", stdout, logs)
+				}
+			},
 		},
 		{
-			name:      "testcoroutine_profile",
-			start:     "testcoroutine",
-			expectLog: "KILL self",
-			timeout:   10 * time.Second,
+			name:    "testcoroutine_profile",
+			start:   "testcoroutine",
+			timeout: 12 * time.Second,
+			waitDone: func(logs, stdout string) bool {
+				h := findLaunchedHandle(logs, "testcoroutine")
+				return h != "" && strings.Contains(logs, h+" KILL self")
+			},
+			verify: func(t *testing.T, logs, stdout string) {
+				for _, want := range []string{
+					"Main thead :",
+					"main step\tbegin",
+					"main thread\t1",
+					"main thread\t2",
+					"main thread\t3",
+					"main step\tend",
+					"main thread time:",
+					"close\ttrue",
+					"status thread\t4",
+					"status thread\t5",
+					"status thread\tnil",
+				} {
+					if !strings.Contains(stdout, want) {
+						t.Fatalf("missing %q in testcoroutine stdout:\n%s\nlogs:\n%s", want, stdout, logs)
+					}
+				}
+			},
 		},
 		{
-			name:      "testdatacenter",
-			start:     "testdatacenter",
-			expectLog: "LAUNCH snlua testdatacenter",
-			timeout:   5 * time.Second,
+			name:    "testdatacenter",
+			start:   "testdatacenter",
+			timeout: 8 * time.Second,
+			waitDone: func(logs, stdout string) bool {
+				return strings.Contains(stdout, "\t1>\tbingo")
+			},
+			verify: func(t *testing.T, logs, stdout string) {
+				for _, want := range []string{
+					"world",
+					"====1==== wait hello",
+					"\t1>\tworld",
+					"====1==== wait key.foobar",
+					"\t1>\tfalse",
+					"====2==== set key.foobar",
+					"\t1>\tbingo",
+				} {
+					if !strings.Contains(stdout, want) {
+						t.Fatalf("missing %q in testdatacenter stdout:\n%s\nlogs:\n%s", want, stdout, logs)
+					}
+				}
+			},
+		},
+		{
+			name:    "time",
+			start:   "time",
+			timeout: 8 * time.Second,
+			waitDone: func(logs, stdout string) bool {
+				return strings.Contains(stdout, "in 100\t")
+			},
+			verify: func(t *testing.T, logs, stdout string) {
+				for _, want := range []string{"in 1\t", "in 2\t", "in 3\t", "in 4\t", "in 100\t"} {
+					if !strings.Contains(stdout, want) {
+						t.Fatalf("missing %q in time stdout:\n%s\nlogs:\n%s", want, stdout, logs)
+					}
+				}
+				lines := strings.Split(strings.TrimSpace(stdout), "\n")
+				if len(lines) < 7 {
+					t.Fatalf("expected >=7 lines in time stdout:\n%s", stdout)
+				}
+				st, err := strconv.ParseInt(strings.TrimSpace(lines[0]), 10, 64)
+				if err != nil || st < 1700000000 {
+					t.Fatalf("invalid starttime %q in time stdout:\n%s", lines[0], stdout)
+				}
+			},
+		},
+		{
+			name:    "testtimer",
+			start:   "testtimer",
+			timeout: 15 * time.Second,
+			waitDone: func(logs, stdout string) bool {
+				h := findLaunchedHandle(logs, "testtimer")
+				return h != "" && strings.Contains(logs, h+" KILL self")
+			},
+			verify: func(t *testing.T, logs, stdout string) {
+				for _, want := range []string{
+					"test timeout 10",
+					"session = ",
+					"test sleep\t1\t",
+					"test sleep\t10\t",
+					"Hello World",
+				} {
+					if !strings.Contains(stdout, want) {
+						t.Fatalf("missing %q in testtimer stdout:\n%s\nlogs:\n%s", want, stdout, logs)
+					}
+				}
+				if got := strings.Count(stdout, "\nBREAK\n"); got != 5 {
+					t.Fatalf("expected 5 BREAK wakeups in testtimer, got %d:\n%s", got, stdout)
+				}
+				// Unwoken skynet.sleep(100) returns 0 values so print() emits an empty line
+				// for iterations 6..10.
+				for i := 6; i <= 10; i++ {
+					want := "\n" + strconv.Itoa(i) + "\t"
+					if !strings.Contains(stdout, want) {
+						t.Fatalf("missing iteration %d in testtimer stdout:\n%s", i, stdout)
+					}
+				}
+				if strings.Contains(stdout, "Test timer exit") {
+					t.Fatalf("code after skynet.exit() must not execute:\n%s", stdout)
+				}
+			},
+		},
+		{
+			name:    "testresponse",
+			start:   "testresponse",
+			timeout: 8 * time.Second,
+			waitDone: func(logs, stdout string) bool {
+				return strings.Contains(stdout, "5\tend\t")
+			},
+			verify: func(t *testing.T, logs, stdout string) {
+				for i := 1; i <= 5; i++ {
+					prefix := strconv.Itoa(i)
+					for _, phase := range []string{"\tcall\t", "\tresponse\t", "\tend\t"} {
+						want := prefix + phase
+						if !strings.Contains(stdout, want) {
+							t.Fatalf("missing %q in testresponse stdout:\n%s\nlogs:\n%s", want, stdout, logs)
+						}
+					}
+				}
+			},
+		},
+		{
+			name:    "testservice",
+			start:   "testservice/init",
+			timeout: 8 * time.Second,
+			extra: []spacenet.Option{
+				spacenet.WithEnv("lua_path", "./lualib/?.lua;./lualib/?/init.lua;./test/testservice/?.lua"),
+			},
+			waitDone: func(logs, stdout string) bool {
+				return strings.Contains(stdout, "db10\t19\t20")
+			},
+			verify: func(t *testing.T, logs, stdout string) {
+				for i := 1; i <= 10; i++ {
+					want := "db" + strconv.Itoa(i) + "\t" + strconv.Itoa(2*i-1) + "\t" + strconv.Itoa(2*i)
+					if !strings.Contains(stdout, want) {
+						t.Fatalf("missing %q in testservice stdout:\n%s\nlogs:\n%s", want, stdout, logs)
+					}
+				}
+				if !strings.Contains(logs, "Service Init") {
+					t.Fatalf("missing 'Service Init' in testservice logs:\n%s", logs)
+				}
+			},
+		},
+		{
+			name:    "testdeadloop",
+			start:   "testdeadloop",
+			timeout: 5 * time.Second,
+			extra: []spacenet.Option{
+				spacenet.WithMonitorInterval(100 * time.Millisecond),
+			},
+			waitDone: func(logs, stdout string) bool {
+				if findLaunchedHandle(logs, "testdeadloop") == "" {
+					return false
+				}
+				time.Sleep(180 * time.Millisecond)
+				return true
+			},
+			verify: func(t *testing.T, logs, stdout string) {
+				if strings.Contains(logs, "maybe in an endless loop") {
+					t.Fatalf("yielding sleep(0) loop must not trigger false endless-loop warning:\n%s", logs)
+				}
+			},
+		},
+		{
+			name:    "testecho",
+			start:   "testecho",
+			timeout: 120 * time.Second,
+			waitDone: func(logs, stdout string) bool {
+				return strings.Count(stdout, "qps =") >= 2
+			},
+			verify: func(t *testing.T, logs, stdout string) {
+				for _, want := range []string{
+					"call salve\t100000\ttimes in queue",
+					"call salve\t100000\ttimes in parallel, worker = \t10",
+				} {
+					if !strings.Contains(stdout, want) {
+						t.Fatalf("missing %q in testecho stdout:\n%s\nlogs:\n%s", want, stdout, logs)
+					}
+				}
+			},
+		},
+		{
+			name:    "testoverload",
+			start:   "testoverload",
+			timeout: 60 * time.Second,
+			extra: []spacenet.Option{
+				spacenet.WithMonitorInterval(25 * time.Millisecond),
+			},
+			allowedErrors: []string{"interrupted"},
+			waitDone: func(logs, stdout string) bool {
+				return strings.Contains(logs, "May overload, message queue length =") &&
+					strings.Contains(logs, "for loop begin") &&
+					(strings.Contains(logs, "maybe in an endless loop") || strings.Contains(logs, "for loop end"))
+			},
+			verify: func(t *testing.T, logs, stdout string) {
+				for _, want := range []string{
+					"overload test 1",
+					"overload test 20",
+					"May overload, message queue length =",
+					"endless test n=1000000000",
+					"for loop begin",
+					"maybe in an endless loop",
+				} {
+					if !strings.Contains(logs, want) {
+						t.Fatalf("missing %q in testoverload logs:\n%s", want, logs)
+					}
+				}
+			},
+		},
+		{
+			name:    "testendless",
+			start:   "testendless",
+			timeout: 60 * time.Second,
+			extra: []spacenet.Option{
+				spacenet.WithMonitorInterval(25 * time.Millisecond),
+			},
+			allowedErrors: []string{"interrupted"},
+			waitDone: func(logs, stdout string) bool {
+				return strings.Contains(logs, "maybe in an endless loop") &&
+					strings.Contains(stdout, "Endless = \t1") &&
+					strings.Contains(stdout, "Cost time = ")
+			},
+			verify: func(t *testing.T, logs, stdout string) {
+				for _, want := range []string{"Endless = \t1", "Cost time = "} {
+					if !strings.Contains(stdout, want) {
+						t.Fatalf("missing %q in testendless stdout:\n%s\nlogs:\n%s", want, stdout, logs)
+					}
+				}
+			},
 		},
 	}
 
-	for _, tc := range cases {
-		tc := tc
-		t.Run(tc.name, func(t *testing.T) {
-			opts := append(append([]spacenet.Option{}, upstreamOpts...), tc.extra...)
-			node, logs := newCoreTestNode(t, tc.start, opts...)
-			if err := node.Start(); err != nil {
-				t.Fatal(err)
-			}
-			waitForLog(t, logs, tc.expectLog, tc.timeout)
+	modes := []struct {
+		name string
+		jit  bool
+	}{
+		{name: "interp", jit: false},
+		{name: "jit", jit: true},
+	}
 
-			out := logs.String()
-			if tc.name == "testwarn" {
-				if !strings.Contains(out, "Lua warning: test warning") {
-					t.Fatalf("missing single-part warning:\n%s", out)
-				}
-				if !strings.Contains(out, "Lua warning< multi-part ") || !strings.Contains(out, "Lua warning+ test ") || !strings.Contains(out, "Lua warning> warning") {
-					t.Fatalf("missing multi-part warning:\n%s", out)
-				}
-				if strings.Contains(out, "INVISIBLE warning") {
-					t.Fatalf("warn(@off) failed to suppress warning:\n%s", out)
-				}
+	for _, mode := range modes {
+		mode := mode
+		t.Run(mode.name, func(t *testing.T) {
+			if mode.jit && !jitSupported() {
+				t.Skip("JIT disabled or unsupported in this build")
 			}
-			if tc.name == "testmemlimit" {
-				waitForLog(t, logs, "not enough memory", 5*time.Second)
-			}
-			if tc.name == "testtobeclosed" {
-				for _, want := range []string{"closemeta:stack_raise_error", "closemeta:dispatch_error", "closemeta:session_id_coroutine_wait", "closemeta:session_id_coroutine_call"} {
-					if !strings.Contains(out, want) {
-						t.Fatalf("missing %s in testtobeclosed output:\n%s", want, out)
+			for _, tc := range cases {
+				tc := tc
+				t.Run(tc.name, func(t *testing.T) {
+					stdout := &syncBuffer{}
+					opts := append([]spacenet.Option{spacenet.WithOutput(stdout)}, upstreamOpts...)
+					if mode.jit {
+						opts = append(opts, spacenet.WithJIT())
 					}
-				}
+					opts = append(opts, tc.extra...)
+					node, logs := newCoreTestNode(t, tc.start, opts...)
+					if err := node.Start(); err != nil {
+						t.Fatal(err)
+					}
+					waitForCondition(t, tc.timeout, tc.name+" completion", logs, stdout, tc.waitDone)
+					assertNoUnexpectedLuaErrors(t, logs.String(), tc.allowedErrors...)
+					if tc.verify != nil {
+						tc.verify(t, logs.String(), stdout.String())
+					}
+				})
 			}
 		})
 	}
@@ -317,15 +692,33 @@ end
 
 func TestCodeCacheClearAndMode(t *testing.T) {
 	customFS := fstest.MapFS{
+		"service/cache_other.lua": &fstest.MapFile{Data: []byte(`
+local spacenet = require "spacenet"
+local cc = require "spacenet.codecache"
+
+spacenet.start(function()
+	spacenet.dispatch("lua", function(_, _, cmd)
+		if cmd == "mode" then
+			spacenet.retpack(cc.mode())
+		end
+	end)
+end)
+`)},
 		"service/cache_test.lua": &fstest.MapFile{Data: []byte(`
 local spacenet = require "spacenet"
 local cc = require "spacenet.codecache"
 
 spacenet.start(function()
+	local other = spacenet.newservice("cache_other")
 	assert(cc.mode() == "ON")
-	assert(cc.mode("EXIST") == "EXIST")
-	assert(cc.mode("OFF") == "OFF")
-	assert(cc.mode("ON") == "ON")
+	assert(cc.mode("EXIST") == nil, "setting codecache.mode must return 0 values")
+	assert(cc.mode() == "EXIST")
+	assert(cc.mode("OFF") == nil)
+	assert(cc.mode() == "OFF")
+	-- Per-service isolation: changing this service to OFF must NOT alter other service's mode.
+	assert(spacenet.call(other, "lua", "mode") == "ON", "codecache.mode leaked across services")
+	assert(cc.mode("ON") == nil)
+	assert(cc.mode() == "ON")
 	cc.clear()
 	spacenet.error("CODECACHE_OK")
 	spacenet.exit()

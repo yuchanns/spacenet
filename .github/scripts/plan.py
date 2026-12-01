@@ -5,8 +5,9 @@ Rules:
 - On push to main / workflow_dispatch: run full matrix (core + all contribs + cmd + sync).
 - On pull_request:
   - Changes to core runtime / root module / CI / third_party trigger full matrix.
-  - Changes isolated to specific contrib/<name> modules trigger only those contribs
-    and their transitive reverse dependents (computed from contrib/*/go.mod).
+  - Changes isolated to specific contrib/<name> modules trigger only those contribs,
+    their transitive reverse dependents (computed from contrib/*/go.mod), and
+    cmd/spacenet whenever cmd/spacenet depends on any affected contrib.
   - Changes isolated to cmd/spacenet trigger only cmd.
   - Pure Markdown/doc edits skip Go test matrices cleanly.
 """
@@ -39,6 +40,15 @@ def build_reverse_deps(contribs: list[str]) -> dict[str, set[str]]:
             if dep != c and dep in rdeps:
                 rdeps[dep].add(c)
     return rdeps
+
+
+def discover_cmd_deps(contribs: list[str]) -> set[str]:
+    gomod_path = ROOT / "cmd" / "spacenet" / "go.mod"
+    if not gomod_path.is_file():
+        return set()
+    pattern = re.compile(re.escape(MODULE_PREFIX) + r"([A-Za-z0-9_-]+)")
+    known = set(contribs)
+    return {dep for dep in pattern.findall(gomod_path.read_text(encoding="utf-8")) if dep in known}
 
 
 def expand_rdeps(seeds: set[str], rdeps: dict[str, set[str]]) -> list[str]:
@@ -172,6 +182,9 @@ def compute_plan(event: str, base: str, head: str) -> dict:
         }
 
     selected = expand_rdeps(changed_contribs, rdeps)
+    cmd_deps = discover_cmd_deps(all_contribs)
+    if any(c in cmd_deps for c in selected):
+        run_cmd = True
     return {
         "reason": f"scoped PR diff ({len(files)} files)",
         "run_sync": run_sync,

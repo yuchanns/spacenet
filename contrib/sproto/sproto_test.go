@@ -202,3 +202,140 @@ end)
 	}
 	waitLog(t, logs, "SPROTO_ALL_OK")
 }
+
+// TestSprotoParityHardening verifies lsproto.c alignment:
+// - metamethod-respecting array encoding (__index proxies such as sharetable/datasheet)
+// - __newindex dispatch when decoding into a caller-provided table
+// - int64 overflow rejection on float64 values (plain and decimal integer)
+// - sproto.core.dumpproto output format
+// - ENCODE_MAXSIZE (16 MiB) enforcement
+// - saveproto/loadproto strict slot index validation
+func TestSprotoParityHardening(t *testing.T) {
+	customFS := fstest.MapFS{
+		"service/sp_parity.lua": &fstest.MapFile{Data: []byte(`
+local spacenet = require "spacenet"
+local sproto = require "sproto"
+local core = require "sproto.core"
+local sprotoparser = require "sprotoparser"
+
+spacenet.start(function()
+	local binSchema = sprotoparser.parse [[
+.Item {
+	id 0 : integer
+	name 1 : string
+}
+.Payload {
+	ints 0 : *integer
+	dbls 1 : *double
+	bools 2 : *boolean
+	strs 3 : *string
+	items 4 : *Item
+	big 5 : integer
+	dec 6 : integer(2)
+	blob 7 : string
+}
+echo 1 {
+	request Payload
+	response nil
+}
+]]
+	local sp = sproto.new(binSchema)
+
+	-- 1. dumpproto writes schema summary to node Output
+	core.dumpproto(sp.__cobj)
+
+	-- 2. Array encoding through empty proxy tables with __index metamethod
+	local function roProxy(t)
+		return setmetatable({}, {
+			__index = function(_, k) return t[k] end,
+		})
+	end
+	local proxyInput = roProxy({
+		ints = roProxy({ 10, -20, 5000000000 }),
+		dbls = roProxy({ 1.5, 2.5 }),
+		bools = roProxy({ true, false, true }),
+		strs = roProxy({ "alpha", "beta" }),
+		items = roProxy({
+			roProxy({ id = 1, name = "sword" }),
+			roProxy({ id = 2, name = "shield" }),
+		}),
+		big = 42,
+		dec = 12.34,
+	})
+	local enc = sp:encode("Payload", proxyInput)
+	local dec = sp:decode("Payload", enc)
+	assert(dec.ints[1] == 10 and dec.ints[2] == -20 and dec.ints[3] == 5000000000, "proxy int array mismatch")
+	assert(dec.dbls[1] == 1.5 and dec.dbls[2] == 2.5, "proxy double array mismatch")
+	assert(dec.bools[1] == true and dec.bools[2] == false and dec.bools[3] == true, "proxy bool array mismatch")
+	assert(dec.strs[1] == "alpha" and dec.strs[2] == "beta", "proxy string array mismatch")
+	assert(dec.items[1].name == "sword" and dec.items[2].id == 2, "proxy struct array mismatch")
+	assert(dec.big == 42 and math.abs(dec.dec - 12.34) < 0.001, "proxy scalar mismatch")
+
+	-- 3. Decode into caller-supplied table with __newindex metamethod
+	local recorded = {}
+	local sink = setmetatable({}, {
+		__newindex = function(_, k, v)
+			recorded[k] = v
+		end,
+	})
+	local tp = core.querytype(sp.__cobj, "Payload")
+	local outTbl, nread = core.decode(tp, enc, sink)
+	assert(outTbl == sink and nread == #enc)
+	assert(recorded.big == 42 and recorded.strs[2] == "beta" and recorded.items[1].name == "sword", "__newindex did not intercept decode")
+
+	-- 4. Float-to-int64 overflow must error cleanly (both plain and decimal)
+	local okHuge = pcall(function() sp:encode("Payload", { big = 1e20 }) end)
+	assert(not okHuge, "1e20 must fail integer encode")
+	local okNegHuge = pcall(function() sp:encode("Payload", { big = -1e20 }) end)
+	assert(not okNegHuge, "-1e20 must fail integer encode")
+	local okDecOverflow = pcall(function() sp:encode("Payload", { dec = 1e20 }) end)
+	assert(not okDecOverflow, "1e20 must fail decimal encode")
+
+	-- 5. ENCODE_MAXSIZE (16 MiB) enforced on encode, pack, and unpack
+	local huge = string.rep("A", 16 * 1024 * 1024 + 64)
+	local okHugeEnc = pcall(function() sp:encode("Payload", { blob = huge }) end)
+	assert(not okHugeEnc, "encode > 16 MiB must fail")
+	local okHugePack = pcall(sproto.pack, huge)
+	assert(not okHugePack, "pack > 16 MiB must fail")
+	-- 2 MiB + 16 zero bytes unpacks to > 16 MiB
+	local zeroBomb = string.rep("\0", 2 * 1024 * 1024 + 16)
+	local okHugeUnpack = pcall(sproto.unpack, zeroBomb)
+	assert(not okHugeUnpack, "unpack > 16 MiB must fail")
+
+	-- 6. saveproto / loadproto reject non-integer slot indices
+	local okBadSave = pcall(core.saveproto, sp.__cobj, "notanint")
+	assert(not okBadSave, "saveproto non-int slot must fail")
+	local okBadLoad = pcall(core.loadproto, 1.5)
+	assert(not okBadLoad, "loadproto non-int slot must fail")
+
+	spacenet.error("SPROTO_PARITY_OK")
+	spacenet.exit()
+end)
+`)},
+	}
+
+	logs := &syncBuf{}
+	out := &syncBuf{}
+	node, err := spacenet.New(
+		spacenet.WithThreads(2),
+		spacenet.WithLogOutput(logs),
+		spacenet.WithOutput(out),
+		spacenet.WithContrib(sproto.New()),
+		spacenet.WithFS(customFS),
+		spacenet.WithStart("sp_parity"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.Close()
+	if err := node.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitLog(t, logs, "SPROTO_PARITY_OK")
+	dumpOut := out.String()
+	for _, want := range []string{"=== 2 types ===", "Payload", "\tints (0) *integer", "=== 1 protocol ===", "echo (1) request:Payload response nil"} {
+		if !strings.Contains(dumpOut, want) {
+			t.Fatalf("dumpproto output missing %q:\n%s", want, dumpOut)
+		}
+	}
+}

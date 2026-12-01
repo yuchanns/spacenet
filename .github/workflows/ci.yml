@@ -84,7 +84,7 @@ jobs:
       - name: Test core with -race
         if: runner.os != 'Windows'
         shell: bash
-        run: go test -race -count=1 -timeout 5m ./...
+        run: go test -race -count=1 -timeout 10m ./...
 
   contrib:
     needs: plan
@@ -159,6 +159,15 @@ jobs:
       - name: Test cmd/spacenet
         shell: bash
         run: go test -count=1 -timeout 5m ./cmd/spacenet/...
+
+      - name: Test cmd/spacenet without JIT (-tags moeluanojit)
+        shell: bash
+        run: go test -tags moeluanojit -count=1 -timeout 5m ./cmd/spacenet/...
+
+      - name: Test cmd/spacenet with -race
+        if: runner.os != 'Windows'
+        shell: bash
+        run: go test -race -count=1 -timeout 5m ./cmd/spacenet/...
 
   ci:
     needs: [plan, verify-sync, core, contrib, cmd]

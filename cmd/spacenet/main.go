@@ -104,6 +104,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	stopSIGHUP := startLogReopenHandler(node)
+	defer stopSIGHUP()
+
 	done := make(chan struct{})
 	var abortWG sync.WaitGroup
 	abortWG.Add(1)

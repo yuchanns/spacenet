@@ -1,14 +1,15 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"math"
+	stdruntime "runtime"
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/yuchanns/moelua"
 	"github.com/yuchanns/moelua/vm"
@@ -18,7 +19,32 @@ const (
 	memWarningReportStart = 32 * 1024 * 1024 // 32 MiB, matching service_snlua.c
 	ansiRed               = "\x1B[31m"
 	ansiNormal            = "\x1B[0m"
+
+	regCodeCacheModeKey   = "_spacenet_codecache_mode"
+	regDebugSetupvalueKey = "_spacenet_debug_setupvalue"
+	regDebugGetInfoKey    = "_spacenet_debug_getinfo"
 )
+
+var (
+	wrapFactoryOnce  sync.Once
+	wrapFactoryChunk *moelua.Chunk
+	wrapFactoryErr   error
+)
+
+func getWrapFactoryChunk() (*moelua.Chunk, error) {
+	wrapFactoryOnce.Do(func() {
+		wrapFactoryChunk, wrapFactoryErr = moelua.Compile("=spacenet.profile.wrap", `
+local make_co, auxwrap = ...
+return function(f)
+	local co = make_co(f)
+	return function(...)
+		return auxwrap(co, ...)
+	end
+end
+`)
+	})
+	return wrapFactoryChunk, wrapFactoryErr
+}
 
 // ActorFromState retrieves the *Actor bound to a MoeLua State via LUA_REGISTRYINDEX["spacenet_context"].
 func ActorFromState(s *moelua.State) (*Actor, error) {
@@ -51,18 +77,34 @@ type snluaService struct {
 	cbFn     *moelua.Handle
 	tbFn     *moelua.Handle
 	forward  bool
+	warnOn   bool
 
 	memReport int64
 
 	// profile stores per-coroutine timing tables on this actor's Lua State.
-	profStart  *moelua.Handle
-	profTotal  *moelua.Handle
-	profActive int
+	profStart        *moelua.Handle
+	profTotal        *moelua.Handle
+	profThreadLocked bool // true iff current Dispatch/Init slice holds LockOSThread for Lua profile timing
+}
+
+func (l *snluaService) lockProfileThread() {
+	if !l.profThreadLocked {
+		stdruntime.LockOSThread()
+		l.profThreadLocked = true
+	}
+}
+
+func (l *snluaService) unlockProfileThread() {
+	if l.profThreadLocked {
+		l.profThreadLocked = false
+		stdruntime.UnlockOSThread()
+	}
 }
 
 func newSnluaService() ServiceHandler {
 	return &snluaService{
 		memReport: memWarningReportStart,
+		warnOn:    true,
 	}
 }
 
@@ -81,6 +123,18 @@ func (n *Node) buildLuaTemplate(pluginPreloads map[string]moelua.GoFunc) (*moelu
 	}
 
 	return moelua.NewTemplate(func(s *moelua.State) error {
+		// Stash genuine debug builtins in the private Registry before any user
+		// script can mutate or remove _G.debug.
+		if reg := s.Registry(); reg != nil {
+			if dbg := s.TableOf(s.GetGlobal("debug")); dbg != nil {
+				if fn := dbg.GetString("setupvalue"); !fn.IsNil() {
+					_ = reg.SetString(regDebugSetupvalueKey, fn)
+				}
+				if fn := dbg.GetString("getinfo"); !fn.IsNil() {
+					_ = reg.SetString(regDebugGetInfoKey, fn)
+				}
+			}
+		}
 		n.InstallVFSLoaders(s)
 		return nil
 	}, opts...)
@@ -126,46 +180,77 @@ func (n *Node) installVFSLoaders(s *moelua.State, bypassCache bool) {
 	}
 }
 
+func codeCacheModeOf(s *moelua.State) CodeCacheMode {
+	if reg := s.Registry(); reg != nil {
+		if v := reg.GetString(regCodeCacheModeKey); v.IsInt() {
+			m := CodeCacheMode(v.Int())
+			if m >= CodeCacheOFF && m <= CodeCacheON {
+				return m
+			}
+		}
+	}
+	return CodeCacheON
+}
+
+func setCodeCacheModeOf(s *moelua.State, m CodeCacheMode) {
+	if reg := s.Registry(); reg != nil {
+		_ = reg.SetString(regCodeCacheModeKey, moelua.Int(int64(m)))
+	}
+}
+
+// fastStringArg converts a Lua string or number to an owned Go string matching
+// Lua 5.5's lua_tolstring formatting. Copying via strings.Clone enforces the
+// MoeLua Arena lifetime boundary so callers may safely retain the result across
+// Lua GC or State.Close (e.g. Node.SetEnv, HandleRegistry.NameHandle, CodeCache).
+func fastStringArg(raw *vm.State, v moelua.Value) (string, bool) {
+	if v.IsString() {
+		return strings.Clone(raw.AsString(v).Str()), true
+	}
+	if v.IsInt() {
+		return strconv.FormatInt(v.Int(), 10), true
+	}
+	if v.IsFloat() {
+		return vm.FormatFloat(v.Float()), true
+	}
+	return "", false
+}
+
 func (n *Node) luaSearchPath(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
-	return n.luaSearchPathImpl(s, args, false)
+	return n.luaSearchPathImpl(s, args)
 }
 
 func (n *Node) luaSearchPathUncached(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
-	return n.luaSearchPathImpl(s, args, true)
+	return n.luaSearchPathImpl(s, args)
 }
 
-func (n *Node) luaSearchPathImpl(s *moelua.State, args []moelua.Value, bypassCache bool) ([]moelua.Value, error) {
+func (n *Node) luaSearchPathImpl(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 	if len(args) < 2 {
 		return nil, errors.New("bad argument to 'searchpath' (string expected)")
 	}
-	name, ok := s.ToString(args[0])
+	raw := s.Raw()
+	name, ok := fastStringArg(raw, args[0])
 	if !ok {
 		return nil, errors.New("bad argument #1 to 'searchpath' (string expected)")
 	}
-	pathStr, ok := s.ToString(args[1])
+	pathStr, ok := fastStringArg(raw, args[1])
 	if !ok {
 		return nil, errors.New("bad argument #2 to 'searchpath' (string expected)")
 	}
 	sep := "."
 	if len(args) >= 3 && !args[2].IsNil() {
-		sep, ok = s.ToString(args[2])
+		sep, ok = fastStringArg(raw, args[2])
 		if !ok {
 			return nil, errors.New("bad argument #3 to 'searchpath' (string expected)")
 		}
 	}
 	rep := "/"
 	if len(args) >= 4 && !args[3].IsNil() {
-		rep, ok = s.ToString(args[3])
+		rep, ok = fastStringArg(raw, args[3])
 		if !ok {
 			return nil, errors.New("bad argument #4 to 'searchpath' (string expected)")
 		}
 	}
-	var found, errMsg string
-	if bypassCache {
-		found, errMsg = n.vfs.SearchPath(name, pathStr, sep, rep)
-	} else {
-		found, errMsg = n.cache.SearchPath(name, pathStr, sep, rep)
-	}
+	found, errMsg := n.vfs.SearchPath(name, pathStr, sep, rep)
 	if found == "" {
 		return []moelua.Value{moelua.Nil(), s.String(errMsg)}, nil
 	}
@@ -184,13 +269,14 @@ func (n *Node) luaLoadFileImpl(s *moelua.State, args []moelua.Value, bypassCache
 	if len(args) == 0 || args[0].IsNil() {
 		return []moelua.Value{moelua.Nil(), s.String("loadfile without filename is not supported")}, nil
 	}
-	filename, ok := s.ToString(args[0])
+	raw := s.Raw()
+	filename, ok := fastStringArg(raw, args[0])
 	if !ok {
 		return nil, errors.New("bad argument #1 to 'loadfile' (string expected)")
 	}
 	mode := "bt"
 	if len(args) >= 2 && !args[1].IsNil() {
-		mode, ok = s.ToString(args[1])
+		mode, ok = fastStringArg(raw, args[1])
 		if !ok {
 			return nil, errors.New("bad argument #2 to 'loadfile' (string expected)")
 		}
@@ -203,26 +289,10 @@ func (n *Node) luaLoadFileImpl(s *moelua.State, args []moelua.Value, bypassCache
 
 	var ch *moelua.Chunk
 	var err error
-	if mode == "bt" {
-		if bypassCache {
-			ch, err = n.vfs.LoadChunkUncached(filename)
-		} else {
-			ch, err = n.cache.LoadChunk(filename)
-		}
+	if bypassCache {
+		ch, err = n.vfs.LoadChunkUncachedMode(filename, mode)
 	} else {
-		data, resolved, rerr := n.vfs.ReadFile(filename)
-		if rerr != nil {
-			err = rerr
-		} else {
-			isBin := len(data) >= 4 && data[0] == 0x1b && data[1] == 'L' && data[2] == 'u' && data[3] == 'a'
-			if isBin && !strings.ContainsRune(mode, 'b') {
-				err = fmt.Errorf("attempt to load a binary chunk (mode is '%s')", mode)
-			} else if !isBin && !strings.ContainsRune(mode, 't') {
-				err = fmt.Errorf("attempt to load a text chunk (mode is '%s')", mode)
-			} else {
-				ch, err = compileChunkBytes("@"+resolved, data)
-			}
-		}
+		ch, err = n.cache.LoadChunk(filename, mode, codeCacheModeOf(s))
 	}
 	if err != nil {
 		return []moelua.Value{moelua.Nil(), s.String(err.Error())}, nil
@@ -232,16 +302,25 @@ func (n *Node) luaLoadFileImpl(s *moelua.State, args []moelua.Value, bypassCache
 		return []moelua.Value{moelua.Nil(), s.String(err.Error())}, nil
 	}
 	if hasEnv {
-		// Pin fn across s.Call(debug.setupvalue, ...) so post-call GC steps
-		// cannot sweep fn or its ArenaProto before luaLoadFile returns it.
-		raw := s.Raw()
-		fnRef := raw.Ref(fn)
-		defer raw.Unref(fnRef)
-		dbg := s.TableOf(s.GetGlobal("debug"))
-		if dbg != nil {
-			if setup := dbg.GetString("setupvalue"); !setup.IsNil() {
-				_, _ = s.Call(setup, fn, moelua.Int(1), envVal)
+		mark := raw.PinTempMark()
+		defer raw.UnpinTemp(mark)
+		raw.PinTemp(fn)
+		raw.PinTemp(envVal)
+
+		var setupFn moelua.Value
+		if reg := s.Registry(); reg != nil {
+			setupFn = reg.GetString(regDebugSetupvalueKey)
+		}
+		if setupFn.IsNil() {
+			if dbg := s.TableOf(s.GetGlobal("debug")); dbg != nil {
+				setupFn = dbg.GetString("setupvalue")
 			}
+		}
+		if setupFn.IsNil() {
+			return nil, errors.New("spacenet: internal debug.setupvalue unavailable for loadfile env")
+		}
+		if _, err := s.Call(setupFn, fn, moelua.Int(1), envVal); err != nil {
+			return nil, err
 		}
 	}
 	return []moelua.Value{fn}, nil
@@ -263,7 +342,7 @@ func (n *Node) luaDoFileImpl(s *moelua.State, args []moelua.Value, bypassCache b
 	if len(res) == 0 || res[0].IsNil() {
 		msg := "dofile failed"
 		if len(res) > 1 {
-			if str, ok := s.ToString(res[1]); ok {
+			if str, ok := fastStringArg(s.Raw(), res[1]); ok {
 				msg = str
 			}
 		}
@@ -284,7 +363,8 @@ func (n *Node) luaSearcherImpl(s *moelua.State, args []moelua.Value, bypassCache
 	if len(args) < 1 {
 		return nil, errors.New("bad argument #1 to searcher (string expected)")
 	}
-	modName, ok := s.ToString(args[0])
+	raw := s.Raw()
+	modName, ok := fastStringArg(raw, args[0])
 	if !ok {
 		return nil, errors.New("bad argument #1 to searcher (string expected)")
 	}
@@ -292,25 +372,20 @@ func (n *Node) luaSearcherImpl(s *moelua.State, args []moelua.Value, bypassCache
 	if pkg == nil {
 		return []moelua.Value{s.String("\n\tno 'package' table")}, nil
 	}
-	pathStr, ok := s.ToString(pkg.GetString("path"))
+	pathStr, ok := fastStringArg(raw, pkg.GetString("path"))
 	if !ok {
-		return []moelua.Value{s.String("\n\t'package.path' must be a string")}, nil
+		return nil, errors.New("'package.path' must be a string")
 	}
-	var filename, errMsg string
-	if bypassCache {
-		filename, errMsg = n.vfs.SearchPath(modName, pathStr, ".", "/")
-	} else {
-		filename, errMsg = n.cache.SearchPath(modName, pathStr, ".", "/")
-	}
+	filename, errMsg := n.vfs.SearchPath(modName, pathStr, ".", "/")
 	if filename == "" {
 		return []moelua.Value{s.String(errMsg)}, nil
 	}
 	var ch *moelua.Chunk
 	var err error
 	if bypassCache {
-		ch, err = n.vfs.LoadChunkUncached(filename)
+		ch, err = n.vfs.LoadChunkUncachedMode(filename, "bt")
 	} else {
-		ch, err = n.cache.LoadChunk(filename)
+		ch, err = n.cache.LoadChunk(filename, "bt", codeCacheModeOf(s))
 	}
 	if err != nil {
 		return nil, fmt.Errorf("error loading module '%s' from file '%s':\n\t%v", modName, filename, err)
@@ -323,13 +398,18 @@ func (n *Node) luaSearcherImpl(s *moelua.State, args []moelua.Value, bypassCache
 }
 
 func (l *snluaService) Init(actor *Actor, param string) error {
+	defer l.unlockProfileThread()
 	l.actor = actor
+	l.warnOn = true
 	n := actor.node
 
 	opts := []moelua.Option{
 		moelua.WithNoEnv(),
 		moelua.WithContext(actor.killCtx),
 		moelua.WithErrorOutput(&actorWarnWriter{actor: actor}),
+	}
+	if n.cfg.Output != nil {
+		opts = append(opts, moelua.WithOutput(n.cfg.Output))
 	}
 	if n.cfg.JIT {
 		opts = append(opts, moelua.WithJIT())
@@ -347,17 +427,22 @@ func (l *snluaService) Init(actor *Actor, param string) error {
 	_ = reg.SetString("spacenet_context", s.NewUserdata(actor))
 	_ = reg.SetString("spacenet_snlua", s.NewUserdata(l))
 
+	// Override global warn() with Skynet's exact multi-part warnf state machine
+	// (matching service_snlua.c:391-437) so message content like "\n" or
+	// "Lua warning: " is never confused with framing boundaries.
+	s.RegisterFunc("warn", l.luaWarn)
+
 	// Pin traceback helper once.
-	tbFn := s.NewFunc("spacenet.traceback", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+	tbFn := s.NewFunc1("spacenet.traceback", func(st *moelua.State, args []moelua.Value) (moelua.Value, error) {
 		msg := "(no error message)"
 		if len(args) > 0 && !args[0].IsNil() {
-			if str, ok := st.ToString(args[0]); ok {
+			if str, ok := fastStringArg(st.Raw(), args[0]); ok {
 				msg = str
 			} else if str, err := st.Raw().ToStringValue(args[0]); err == nil {
 				msg = str
 			}
 		}
-		return []moelua.Value{st.String(st.Traceback(nil, msg, 1))}, nil
+		return st.String(st.Traceback(nil, msg, 1)), nil
 	})
 	l.tbFn = s.Pin(tbFn)
 
@@ -391,6 +476,51 @@ func (l *snluaService) Init(actor *Actor, param string) error {
 	return nil
 }
 
+func (l *snluaService) luaWarn(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+	if len(args) == 0 {
+		return nil, errors.New("bad argument #1 to 'warn' (string expected, got no value)")
+	}
+	raw := st.Raw()
+	parts := make([]string, len(args))
+	for i, a := range args {
+		s, ok := fastStringArg(raw, a)
+		if !ok {
+			return nil, fmt.Errorf("bad argument #%d to 'warn' (string expected, got %s)", i+1, a.TypeName())
+		}
+		parts[i] = s
+	}
+	// Single-part control messages starting with '@' (matching service_snlua.c:391-403).
+	if len(parts) == 1 && args[0].IsString() && strings.HasPrefix(parts[0], "@") {
+		switch parts[0] {
+		case "@off":
+			l.warnOn = false
+			raw.SetWarnings(false)
+		case "@on":
+			l.warnOn = true
+			raw.SetWarnings(true)
+		}
+		return nil, nil
+	}
+	if !l.warnOn {
+		return nil, nil
+	}
+	if len(parts) == 1 {
+		l.actor.node.Error(l.actor.handle, "Lua warning: %s", parts[0])
+		return nil, nil
+	}
+	for i, part := range parts {
+		switch {
+		case i == 0:
+			l.actor.node.Error(l.actor.handle, "Lua warning< %s", part)
+		case i == len(parts)-1:
+			l.actor.node.Error(l.actor.handle, "Lua warning> %s", part)
+		default:
+			l.actor.node.Error(l.actor.handle, "Lua warning+ %s", part)
+		}
+	}
+	return nil, nil
+}
+
 func (l *snluaService) launch(args string) {
 	s := l.state
 	n := l.actor.node
@@ -412,7 +542,7 @@ func (l *snluaService) launch(args string) {
 	}
 
 	loaderPath := optEnv("lualoader", "./lualib/loader.lua")
-	ch, err := n.cache.LoadChunk(loaderPath)
+	ch, err := n.cache.LoadChunk(loaderPath, "bt", codeCacheModeOf(s))
 	if err != nil {
 		n.Error(l.actor.handle, "Can't load %s : %v", loaderPath, err)
 		l.reportLauncherError()
@@ -461,6 +591,7 @@ func (l *snluaService) reportLauncherError() {
 }
 
 func (l *snluaService) Dispatch(actor *Actor, msg *Message) error {
+	defer l.unlockProfileThread()
 	if !l.launched {
 		l.launched = true
 		l.launch(string(msg.Data))
@@ -473,7 +604,6 @@ func (l *snluaService) Dispatch(actor *Actor, msg *Message) error {
 
 	var tok uint64
 	sz := len(msg.Data)
-	usedBorrow := false
 
 	if msg.OwnedToken != 0 {
 		tok = msg.OwnedToken
@@ -489,7 +619,6 @@ func (l *snluaService) Dispatch(actor *Actor, msg *Message) error {
 			}
 		} else {
 			tok = actor.borrow.Bind(actor.handle, msg.Data, msg.Payload)
-			usedBorrow = true
 			defer actor.borrow.Clear()
 		}
 	}
@@ -510,7 +639,6 @@ func (l *snluaService) Dispatch(actor *Actor, msg *Message) error {
 		moelua.Int(int64(msg.Session)),
 		moelua.Int(int64(msg.Source)),
 	)
-	_ = usedBorrow
 
 	if uerr != nil || !ok {
 		if !errors.Is(uerr, context.Canceled) {
@@ -543,10 +671,10 @@ func (l *snluaService) Signal(actor *Actor, sig int) {
 	case 0:
 		actor.sig0Flag.Store(true)
 	case 1:
-		if l.state != nil {
-			used := l.state.MemoryUsage()
-			actor.node.Error(actor.handle, "Current Memory %.3fK", float64(used)/1024.0)
-		}
+		// Read the atomic memory snapshot published by the actor's own worker
+		// (never read l.state.MemoryUsage() cross-goroutine).
+		used := actor.MemoryUsage()
+		actor.node.Error(actor.handle, "Current Memory %.3fK", float64(used)/1024.0)
 	}
 }
 
@@ -580,7 +708,7 @@ func formatProtectedError(s *moelua.State, errVal moelua.Value, uerr error) stri
 	if uerr != nil {
 		return uerr.Error()
 	}
-	if str, ok := s.ToString(errVal); ok {
+	if str, ok := fastStringArg(s.Raw(), errVal); ok {
 		return str
 	}
 	return s.FormatValue(errVal)
@@ -611,26 +739,29 @@ func (n *Node) preloadCodeCache(s *moelua.State, _ []moelua.Value) ([]moelua.Val
 		n.cache.Clear()
 		return nil, nil
 	}))
+	// Per-service codecache.mode stored in Lua State Registry (matching lauxlib.c:1314-1339).
+	// Calling mode() returns current mode string; calling mode(newMode) updates this
+	// service's mode and returns 0 values.
 	_ = tbl.SetString("mode", s.NewFunc("codecache.mode", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
-		var mode string
-		if len(args) > 0 && !args[0].IsNil() {
-			var ok bool
-			mode, ok = st.ToString(args[0])
-			if !ok {
-				return nil, errors.New("bad argument #1 to 'mode' (string expected)")
-			}
+		if len(args) == 0 || args[0].IsNil() {
+			return []moelua.Value{st.String(codeCacheModeOf(st).String())}, nil
 		}
-		res, err := n.cache.Mode(mode)
+		modeStr, ok := fastStringArg(st.Raw(), args[0])
+		if !ok {
+			return nil, errors.New("bad argument #1 to 'mode' (string expected)")
+		}
+		m, err := ParseCodeCacheMode(modeStr)
 		if err != nil {
 			return nil, err
 		}
-		return []moelua.Value{st.String(res)}, nil
+		setCodeCacheModeOf(st, m)
+		return nil, nil
 	}))
 	_ = tbl.SetString("loadfile", s.NewFunc("codecache.loadfile", n.luaLoadFile))
 	return []moelua.Value{tbl.Value()}, nil
 }
 
-// ---------- skynet.profile ----------
+// ---------- spacenet.profile ----------
 
 func (n *Node) preloadProfile(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 	l, err := snluaFromState(s)
@@ -657,8 +788,24 @@ func (n *Node) preloadProfile(s *moelua.State, _ []moelua.Value) ([]moelua.Value
 	origClose := coroTbl.GetString("close")
 	origStatus := coroTbl.GetString("status")
 
+	// Use real OS thread CPU time in seconds (matching service_snlua.c:100-131).
 	profNow := func() float64 {
-		return float64(n.timer.HPC()) / 1e9
+		ns := threadCPUTimeNS()
+		sec := (ns / 1e9) & 0xffff
+		rem := ns % 1e9
+		return float64(sec) + float64(rem)/1e9
+	}
+	profDiff := func(start float64) float64 {
+		now := profNow()
+		if now < start {
+			// Handle 16-bit second wraparound matching service_snlua.c:124-130.
+			d := now + 0x10000 - start
+			if d > 0x8000 {
+				return 0
+			}
+			return d
+		}
+		return now - start
 	}
 
 	getThreadArg := func(st *moelua.State, args []moelua.Value) (moelua.Value, error) {
@@ -675,13 +822,9 @@ func (n *Node) preloadProfile(s *moelua.State, _ []moelua.Value) ([]moelua.Value
 		return res[0], nil
 	}
 
-	recordProfilePause := func(raw *vm.State, coVal moelua.Value) {
-		stTbl := raw.AsTable(l.profStart.Value())
+	recordProfilePause := func(raw *vm.State, stTbl *vm.Table, coVal moelua.Value) {
 		if sv := stTbl.RawGet(raw, coVal); sv.IsNumber() {
-			diff := profNow() - sv.Float()
-			if diff < 0 {
-				diff = 0
-			}
+			diff := profDiff(sv.Float())
 			totTbl := raw.AsTable(l.profTotal.Value())
 			prev := 0.0
 			if tv := totTbl.RawGet(raw, coVal); tv.IsNumber() {
@@ -691,30 +834,19 @@ func (n *Node) preloadProfile(s *moelua.State, _ []moelua.Value) ([]moelua.Value
 		}
 	}
 
-	timingResume := func(st *moelua.State, coVal moelua.Value, callArgs []moelua.Value) ([]moelua.Value, error) {
+	// timingResumeSlice takes args where args[0] is the target coroutine thread,
+	// avoiding any slice allocation on both resume and wrap hot paths.
+	timingResumeSlice := func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 		raw := st.Raw()
-		if l.profActive == 0 {
-			resumeArgs := make([]moelua.Value, 1+len(callArgs))
-			resumeArgs[0] = coVal
-			copy(resumeArgs[1:], callArgs)
-			res, err := raw.Call(origResume, resumeArgs...)
-			if l.profActive > 0 {
-				recordProfilePause(raw, coVal)
-			}
-			return res, err
-		}
+		coVal := args[0]
 		stTbl := raw.AsTable(l.profStart.Value())
 		if !stTbl.RawGet(raw, coVal).IsNil() {
+			l.lockProfileThread()
 			_ = stTbl.RawSet(raw, coVal, moelua.Float(profNow()))
 		}
-
-		resumeArgs := make([]moelua.Value, 1+len(callArgs))
-		resumeArgs[0] = coVal
-		copy(resumeArgs[1:], callArgs)
-		res, err := raw.Call(origResume, resumeArgs...)
-
-		if l.profActive > 0 {
-			recordProfilePause(raw, coVal)
+		res, err := raw.Call(origResume, args...)
+		if !stTbl.RawGet(raw, coVal).IsNil() {
+			recordProfilePause(raw, stTbl, coVal)
 		}
 		return res, err
 	}
@@ -730,9 +862,9 @@ func (n *Node) preloadProfile(s *moelua.State, _ []moelua.Value) ([]moelua.Value
 		if !stTbl.RawGet(raw, coVal).IsNil() {
 			return nil, fmt.Errorf("Thread %s start profile more than once", st.FormatValue(coVal))
 		}
+		l.lockProfileThread()
 		_ = totTbl.RawSet(raw, coVal, moelua.Float(0))
 		_ = stTbl.RawSet(raw, coVal, moelua.Float(profNow()))
-		l.profActive++
 		return nil, nil
 	}
 
@@ -748,19 +880,13 @@ func (n *Node) preloadProfile(s *moelua.State, _ []moelua.Value) ([]moelua.Value
 		if sv.IsNil() {
 			return nil, errors.New("Call profile.start() before profile.stop()")
 		}
-		diff := profNow() - sv.Float()
-		if diff < 0 {
-			diff = 0
-		}
+		diff := profDiff(sv.Float())
 		total := 0.0
 		if tv := totTbl.RawGet(raw, coVal); tv.IsNumber() {
 			total = tv.Float()
 		}
 		_ = stTbl.RawSet(raw, coVal, moelua.Nil())
 		_ = totTbl.RawSet(raw, coVal, moelua.Nil())
-		if l.profActive > 0 {
-			l.profActive--
-		}
 		return []moelua.Value{moelua.Float(total + diff)}, nil
 	}
 
@@ -768,64 +894,73 @@ func (n *Node) preloadProfile(s *moelua.State, _ []moelua.Value) ([]moelua.Value
 		if len(args) == 0 || !args[0].IsThread() {
 			return nil, errors.New("bad argument #1 to 'resume' (thread expected)")
 		}
-		if l.profActive == 0 {
-			raw := st.Raw()
-			res, err := raw.Call(origResume, args...)
-			if l.profActive > 0 {
-				recordProfilePause(raw, args[0])
-			}
-			return res, err
-		}
-		return timingResume(st, args[0], args[1:])
+		return timingResumeSlice(st, args)
 	}
 
-	lwrap := func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+	// Build Lua-closure-backed coroutine.wrap so the wrapped coroutine is held as
+	// a GC-managed Lua upvalue (matching service_snlua.c:luaB_cowrap) with ZERO
+	// st.Pin leak.
+	makeCoFn := s.NewFunc1("profile.wrap.create", func(st *moelua.State, args []moelua.Value) (moelua.Value, error) {
 		if len(args) == 0 || !args[0].IsFunction() {
-			return nil, errors.New("bad argument #1 to 'wrap' (function expected)")
+			return moelua.Nil(), errors.New("bad argument #1 to 'wrap' (function expected)")
 		}
 		coRes, err := st.Call(origCreate, args[0])
 		if err != nil || len(coRes) == 0 {
+			return moelua.Nil(), err
+		}
+		return coRes[0], nil
+	})
+	auxWrapFn := s.NewFunc("profile.wrap.aux", func(wst *moelua.State, wargs []moelua.Value) ([]moelua.Value, error) {
+		coVal := wargs[0]
+		res, err := timingResumeSlice(wst, wargs)
+		if err != nil {
 			return nil, err
 		}
-		coVal := coRes[0]
-		coHandle := st.Pin(coVal)
-		wrapper := st.NewFunc("coroutine.wrap", func(wst *moelua.State, wargs []moelua.Value) ([]moelua.Value, error) {
-			res, err := timingResume(wst, coHandle.Value(), wargs)
-			if err != nil {
-				return nil, err
+		if len(res) == 0 {
+			return nil, nil
+		}
+		if res[0].IsFalsy() {
+			errObj := moelua.Nil()
+			if len(res) > 1 {
+				errObj = res[1]
 			}
-			if len(res) == 0 {
-				return nil, nil
+			raw := wst.Raw()
+			mark := raw.PinTempMark()
+			defer raw.UnpinTemp(mark)
+			raw.PinTemp(errObj)
+			// Close errored coroutine and propagate error (matching luaB_auxwrap).
+			if stRes, serr := wst.Call(origStatus, coVal); serr == nil && len(stRes) > 0 {
+				if ss, ok := fastStringArg(raw, stRes[0]); ok && ss == "dead" {
+					_, _ = wst.Call(origClose, coVal)
+				}
 			}
-			if res[0].IsFalsy() {
-				errObj := moelua.Nil()
-				if len(res) > 1 {
-					errObj = res[1]
-				}
-				raw := wst.Raw()
-				errRef := raw.Ref(errObj)
-				defer raw.Unref(errRef)
-				// Close errored coroutine and propagate error (matching luaB_auxwrap).
-				if stRes, serr := wst.Call(origStatus, coHandle.Value()); serr == nil && len(stRes) > 0 {
-					if ss, ok := wst.ToString(stRes[0]); ok && ss == "dead" {
-						_, _ = wst.Call(origClose, coHandle.Value())
-					}
-				}
-				if str, ok := wst.ToString(errObj); ok {
-					return nil, errors.New(str)
-				}
-				return nil, &vm.LuaError{Val: errObj}
+			if str, ok := fastStringArg(raw, errObj); ok {
+				return nil, errors.New(str)
 			}
-			return res[1:], nil
-		})
-		return []moelua.Value{wrapper}, nil
+			return nil, &vm.LuaError{Val: errObj}
+		}
+		return res[1:], nil
+	})
+
+	wfChunk, err := getWrapFactoryChunk()
+	if err != nil {
+		return nil, err
 	}
+	wfLoader, err := s.Load(wfChunk)
+	if err != nil {
+		return nil, err
+	}
+	wfRes, err := s.Call(wfLoader, makeCoFn, auxWrapFn)
+	if err != nil || len(wfRes) == 0 {
+		return nil, fmt.Errorf("spacenet: init profile.wrap: %w", err)
+	}
+	lwrapVal := wfRes[0]
 
 	mod := s.NewTable(0, 4)
 	_ = mod.SetString("start", s.NewFunc("profile.start", lstart))
 	_ = mod.SetString("stop", s.NewFunc("profile.stop", lstop))
 	_ = mod.SetString("resume", s.NewFunc("profile.resume", lresume))
-	_ = mod.SetString("wrap", s.NewFunc("profile.wrap", lwrap))
+	_ = mod.SetString("wrap", lwrapVal)
 	return []moelua.Value{mod.Value()}, nil
 }
 
@@ -844,11 +979,14 @@ func (n *Node) preloadCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, e
 	setFn := func(name string, fn moelua.GoFunc) {
 		_ = tbl.SetString(name, s.NewFunc("spacenet.core."+name, fn))
 	}
+	setFn1 := func(name string, fn moelua.GoFunc1) {
+		_ = tbl.SetString(name, s.NewFunc1("spacenet.core."+name, fn))
+	}
 	setFn("send", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 		return n.sendLuaMessage(st, actor, args, 0, 1)
 	})
-	setFn("genid", func(_ *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
-		return []moelua.Value{moelua.Int(int64(actor.NewSession()))}, nil
+	setFn1("genid", func(_ *moelua.State, _ []moelua.Value) (moelua.Value, error) {
+		return moelua.Int(int64(actor.NewSession())), nil
 	})
 	setFn("redirect", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 		if len(args) < 2 {
@@ -889,10 +1027,10 @@ func (n *Node) preloadCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, e
 	setFn("unpackn", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 		return n.coreUnpackN(st, actor, args)
 	})
-	setFn("packstring", n.corePackString)
+	setFn1("packstring", n.corePackString1)
 	setFn("trash", n.coreTrash)
-	setFn("now", n.coreNow)
-	setFn("hpc", n.coreHPC)
+	setFn1("now", n.coreNow1)
+	setFn1("hpc", n.coreHPC1)
 	return []moelua.Value{tbl.Value()}, nil
 }
 
@@ -913,13 +1051,14 @@ func (n *Node) coreCommand(s *moelua.State, actor *Actor, args []moelua.Value) (
 	if len(args) < 1 {
 		return nil, errors.New("bad argument #1 to 'command' (string expected)")
 	}
-	cmd, ok := s.ToString(args[0])
+	raw := s.Raw()
+	cmd, ok := fastStringArg(raw, args[0])
 	if !ok {
 		return nil, errors.New("bad argument #1 to 'command' (string expected)")
 	}
 	var param string
 	if len(args) >= 2 && !args[1].IsNil() {
-		param, ok = s.ToString(args[1])
+		param, ok = fastStringArg(raw, args[1])
 		if !ok {
 			return nil, errors.New("bad argument #2 to 'command' (string expected)")
 		}
@@ -935,13 +1074,14 @@ func (n *Node) coreAddressCommand(s *moelua.State, actor *Actor, args []moelua.V
 	if len(args) < 1 {
 		return nil, errors.New("bad argument #1 to 'addresscommand' (string expected)")
 	}
-	cmd, ok := s.ToString(args[0])
+	raw := s.Raw()
+	cmd, ok := fastStringArg(raw, args[0])
 	if !ok {
 		return nil, errors.New("bad argument #1 to 'addresscommand' (string expected)")
 	}
 	var param string
 	if len(args) >= 2 && !args[1].IsNil() {
-		param, ok = s.ToString(args[1])
+		param, ok = fastStringArg(raw, args[1])
 		if !ok {
 			return nil, errors.New("bad argument #2 to 'addresscommand' (string expected)")
 		}
@@ -961,22 +1101,21 @@ func (n *Node) coreIntCommand(s *moelua.State, actor *Actor, args []moelua.Value
 	if len(args) < 1 {
 		return nil, errors.New("bad argument #1 to 'intcommand' (string expected)")
 	}
-	cmd, ok := s.ToString(args[0])
+	raw := s.Raw()
+	cmd, ok := fastStringArg(raw, args[0])
 	if !ok {
 		return nil, errors.New("bad argument #1 to 'intcommand' (string expected)")
 	}
 	var param string
 	if len(args) >= 2 && !args[1].IsNil() {
 		if args[1].IsNumber() {
-			var iv int64
-			if args[1].IsInt() {
-				iv = args[1].Int()
-			} else {
-				iv = int64(args[1].Float())
+			iv, ok := toIntArg(args[1])
+			if !ok {
+				return nil, errors.New("bad argument #2 to 'intcommand' (number has no integer representation)")
 			}
 			param = strconv.FormatInt(int64(int32(iv)), 10)
 		} else {
-			param, ok = s.ToString(args[1])
+			param, ok = fastStringArg(raw, args[1])
 			if !ok {
 				return nil, errors.New("bad argument #2 to 'intcommand' (string or number expected)")
 			}
@@ -1001,7 +1140,7 @@ func toIntArg(v moelua.Value) (int64, bool) {
 	}
 	if v.IsFloat() {
 		f := v.Float()
-		if !math.IsNaN(f) && !math.IsInf(f, 0) && f == math.Trunc(f) {
+		if !math.IsNaN(f) && !math.IsInf(f, 0) && f == math.Trunc(f) && f >= -9223372036854775808.0 && f < 9223372036854775808.0 {
 			return int64(f), true
 		}
 	}
@@ -1013,6 +1152,7 @@ func (n *Node) sendLuaMessage(s *moelua.State, actor *Actor, args []moelua.Value
 		return nil, errors.New("too few arguments to send")
 	}
 
+	raw := s.Raw()
 	var dest uint32
 	var destStr string
 	if args[0].IsNumber() {
@@ -1022,10 +1162,15 @@ func (n *Node) sendLuaMessage(s *moelua.State, actor *Actor, args []moelua.Value
 			return nil, errors.New("Invalid service address 0")
 		}
 	} else {
-		var ok bool
-		destStr, ok = s.ToString(args[0])
+		str, ok := fastStringArg(raw, args[0])
 		if !ok {
 			return nil, fmt.Errorf("dest address type (%s) must be a string or number.", args[0].TypeName())
+		}
+		// Match lua-skynet.c:248 lua_tointeger coercion for numeric strings (e.g. "8").
+		if iv, err := strconv.ParseInt(strings.TrimSpace(str), 0, 64); err == nil && iv != 0 {
+			dest = uint32(iv)
+		} else {
+			destStr = str
 		}
 	}
 
@@ -1047,11 +1192,13 @@ func (n *Node) sendLuaMessage(s *moelua.State, actor *Actor, args []moelua.Value
 
 	msgArg := args[idxType+2]
 	var data []byte
+	var typedPayload any
 	switch {
 	case msgArg.IsString():
-		str, _ := s.ToString(msgArg)
+		str := raw.AsString(msgArg).Str()
 		if len(str) > 0 {
 			data = []byte(str)
+			msgType |= PTypeTagDontCopy // already freshly copied into owned []byte
 		}
 	case msgArg.IsLightUD():
 		if len(args) <= idxType+3 {
@@ -1075,11 +1222,18 @@ func (n *Node) sendLuaMessage(s *moelua.State, actor *Actor, args []moelua.Value
 						data = buf
 					}
 				}
+			case KindSocketEvt:
+				if evt, ok := n.objs.Take[any](KindSocketEvt, tok); ok {
+					typedPayload = evt
+				}
 			case KindDispatchSlot:
-				if borrowed, _, ok := actor.borrow.Read(tok); ok {
-					cp := make([]byte, min(int(szVal), len(borrowed)))
-					copy(cp, borrowed)
-					data = cp
+				if borrowed, payload, ok := actor.borrow.Read(tok); ok {
+					if len(borrowed) > 0 {
+						cp := make([]byte, min(int(szVal), len(borrowed)))
+						copy(cp, borrowed)
+						data = cp
+					}
+					typedPayload = payload
 				}
 			}
 		}
@@ -1089,9 +1243,9 @@ func (n *Node) sendLuaMessage(s *moelua.State, actor *Actor, args []moelua.Value
 
 	var ret int32
 	if destStr != "" {
-		ret = n.SendName(actor, source, destStr, msgType, session, data)
+		ret = n.SendNameWithPayload(actor, source, destStr, msgType, session, data, typedPayload)
 	} else {
-		ret = n.Send(actor, source, dest, msgType, session, data)
+		ret = n.SendWithPayload(actor, source, dest, msgType, session, data, typedPayload)
 	}
 	if ret < 0 {
 		if ret == -2 {
@@ -1137,8 +1291,7 @@ func (n *Node) coreHarbor(s *moelua.State, args []moelua.Value) ([]moelua.Value,
 
 func (n *Node) resolveMsgSlice(s *moelua.State, actor *Actor, v moelua.Value, sz int) ([]byte, error) {
 	if v.IsString() {
-		str, _ := s.ToString(v)
-		return []byte(str), nil
+		return []byte(s.Raw().AsString(v).Str()), nil
 	}
 	if v.IsLightUD() {
 		tok, _ := ExtractToken(v)
@@ -1203,32 +1356,42 @@ func (n *Node) corePack(s *moelua.State, args []moelua.Value) ([]moelua.Value, e
 	return []moelua.Value{LightUDToken(tok), moelua.Int(int64(len(buf)))}, nil
 }
 
-func (n *Node) corePackString(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+func (n *Node) corePackString1(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	buf, err := PackLuaValues(s, args)
 	if err != nil {
-		return nil, err
+		return moelua.Nil(), err
 	}
-	strVal, err := s.TryString(string(buf))
-	if err != nil {
-		return nil, err
-	}
-	return []moelua.Value{strVal}, nil
+	return s.TryString(string(buf))
 }
 
 func (n *Node) coreUnpack(s *moelua.State, actor *Actor, args []moelua.Value) ([]moelua.Value, error) {
 	if len(args) == 0 || args[0].IsNil() {
 		return nil, nil
 	}
-	sz := -1
-	if args[0].IsLightUD() {
-		if len(args) < 2 {
-			return nil, errors.New("bad argument #2 to 'unpack' (number expected)")
+	if args[0].IsString() {
+		str := s.Raw().AsString(args[0]).Str()
+		if len(str) == 0 {
+			return nil, nil
 		}
-		v, ok := toIntArg(args[1])
-		if !ok || v < 0 {
-			return nil, errors.New("bad argument #2 to 'unpack' (non-negative integer expected)")
-		}
-		sz = int(v)
+		return UnpackLuaValues(s, []byte(str))
+	}
+	if len(args) < 2 {
+		return nil, errors.New("bad argument #2 to 'unpack' (number expected)")
+	}
+	v, ok := toIntArg(args[1])
+	if !ok || v < 0 {
+		return nil, errors.New("bad argument #2 to 'unpack' (non-negative integer expected)")
+	}
+	sz := int(v)
+	if sz == 0 {
+		return nil, nil
+	}
+	if !args[0].IsLightUD() {
+		return nil, errors.New("deserialize null pointer")
+	}
+	tok, _ := ExtractToken(args[0])
+	if tok == 0 {
+		return nil, errors.New("deserialize null pointer")
 	}
 	data, err := n.resolveMsgSlice(s, actor, args[0], sz)
 	if err != nil {
@@ -1239,21 +1402,27 @@ func (n *Node) coreUnpack(s *moelua.State, actor *Actor, args []moelua.Value) ([
 
 func (n *Node) coreUnpackN(s *moelua.State, actor *Actor, args []moelua.Value) ([]moelua.Value, error) {
 	if len(args) == 0 || args[0].IsNil() {
-		return nil, errors.New("unpackn requires buffer argument")
+		return nil, errors.New("deserialize null pointer")
 	}
 	var data []byte
 	var offIdx int
 	if args[0].IsString() {
-		str, _ := s.ToString(args[0])
-		data = []byte(str)
+		data = []byte(s.Raw().AsString(args[0]).Str())
 		offIdx = 1
-	} else if args[0].IsLightUD() {
-		if len(args) < 4 {
-			return nil, errors.New("unpackn(msg, sz, offset, limit) requires 4 arguments")
+	} else {
+		if len(args) < 2 {
+			return nil, errors.New("bad argument #2 to 'unpackn' (number expected)")
 		}
 		sz, ok := toIntArg(args[1])
 		if !ok || sz < 0 {
 			return nil, errors.New("invalid size for unpackn")
+		}
+		if !args[0].IsLightUD() {
+			return nil, errors.New("deserialize null pointer")
+		}
+		tok, _ := ExtractToken(args[0])
+		if tok == 0 {
+			return nil, errors.New("deserialize null pointer")
 		}
 		var err error
 		data, err = n.resolveMsgSlice(s, actor, args[0], int(sz))
@@ -1261,19 +1430,21 @@ func (n *Node) coreUnpackN(s *moelua.State, actor *Actor, args []moelua.Value) (
 			return nil, err
 		}
 		offIdx = 2
-	} else {
-		return nil, fmt.Errorf("bad argument #1 to 'unpackn' (string or lightuserdata expected, got %s)", args[0].TypeName())
 	}
-	if len(args) <= offIdx+1 {
-		return nil, errors.New("unpackn requires offset and count")
+	if len(args) <= offIdx {
+		return nil, errors.New("unpackn requires offset")
 	}
 	offset, ok := toIntArg(args[offIdx])
 	if !ok {
 		return nil, errors.New("invalid offset for unpackn")
 	}
-	limit, ok := toIntArg(args[offIdx+1])
-	if !ok {
-		return nil, errors.New("invalid limit for unpackn")
+	// Match lua-seri.c:637: limit defaults to -1 (unpack until end) when omitted or nil.
+	limit := int64(-1)
+	if len(args) > offIdx+1 && !args[offIdx+1].IsNil() {
+		limit, ok = toIntArg(args[offIdx+1])
+		if !ok {
+			return nil, errors.New("invalid limit for unpackn")
+		}
 	}
 	nextOff, vals, err := UnpackLuaValuesN(s, data, int(offset), int(limit))
 	if err != nil {
@@ -1301,7 +1472,13 @@ func (n *Node) coreTrash(s *moelua.State, args []moelua.Value) ([]moelua.Value, 
 		}
 		tok, _ := ExtractToken(args[0])
 		if tok != 0 {
-			n.msgs.Free(tok)
+			kind, _, _ := SplitToken(tok)
+			switch kind {
+			case KindMsgBuf:
+				n.msgs.Free(tok)
+			case KindSocketEvt:
+				n.objs.Delete(KindSocketEvt, tok)
+			}
 		}
 		return nil, nil
 	default:
@@ -1309,114 +1486,141 @@ func (n *Node) coreTrash(s *moelua.State, args []moelua.Value) ([]moelua.Value, 
 	}
 }
 
-func (n *Node) coreNow(_ *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
-	return []moelua.Value{moelua.Int(int64(n.timer.Now()))}, nil
+func (n *Node) coreNow1(_ *moelua.State, _ []moelua.Value) (moelua.Value, error) {
+	return moelua.Int(int64(n.timer.Now())), nil
 }
 
-func (n *Node) coreHPC(_ *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
-	return []moelua.Value{moelua.Int(n.timer.HPC())}, nil
+func (n *Node) coreHPC1(_ *moelua.State, _ []moelua.Value) (moelua.Value, error) {
+	return moelua.Int(n.timer.HPC()), nil
 }
 
+// coreTrace matches lualib-src/lua-skynet.c:ltrace (lines 445-496) using the
+// stashed genuine debug.getinfo(co, level, "Sl") builtin so Windows drive-letter
+// paths and '@' source prefixes are preserved accurately.
 func (n *Node) coreTrace(s *moelua.State, actor *Actor, args []moelua.Value) ([]moelua.Value, error) {
 	if len(args) < 2 {
 		return nil, errors.New("trace requires tag and userstring")
 	}
-	tag, ok := s.ToString(args[0])
+	raw := s.Raw()
+	tag, ok := fastStringArg(raw, args[0])
 	if !ok {
 		return nil, errors.New("bad argument #1 to 'trace' (string expected)")
 	}
-	user, ok := s.ToString(args[1])
+	user, ok := fastStringArg(raw, args[1])
 	if !ok {
 		return nil, errors.New("bad argument #2 to 'trace' (string expected)")
 	}
-	hpc := n.timer.HPC()
 	if len(args) >= 3 && !args[2].IsNil() {
-		var th *moelua.Thread
+		var coVal moelua.Value
+		hasCo := false
 		level := 1
 		if args[2].IsThread() {
-			th = s.ThreadOf(args[2])
+			coVal = args[2]
+			hasCo = true
 			if len(args) >= 4 && !args[3].IsNil() {
-				if lv, ok := toIntArg(args[3]); ok {
-					level = int(lv)
+				lv, ok := toIntArg(args[3])
+				if !ok {
+					return nil, errors.New("bad argument #4 to 'trace' (number expected)")
 				}
+				level = int(lv)
 			}
-		} else if lv, ok := toIntArg(args[2]); ok {
+		} else {
+			lv, ok := toIntArg(args[2])
+			if !ok {
+				return nil, errors.New("bad argument #3 to 'trace' (number expected)")
+			}
 			level = int(lv)
 		}
-		tb := s.Traceback(th, "", level)
-		var locs []string
-		for _, line := range strings.Split(tb, "\n") {
-			line = strings.TrimSpace(line)
-			if line == "" || line == "stack traceback:" || strings.HasPrefix(line, "[C]:") {
-				continue
+
+		var getInfoFn moelua.Value
+		if reg := s.Registry(); reg != nil {
+			getInfoFn = reg.GetString(regDebugGetInfoKey)
+		}
+		if getInfoFn.IsNil() {
+			if dbg := s.TableOf(s.GetGlobal("debug")); dbg != nil {
+				getInfoFn = dbg.GetString("getinfo")
 			}
-			// Extract file:line prefix.
-			parts := strings.SplitN(line, ":", 3)
-			if len(parts) >= 2 {
-				if _, err := strconv.Atoi(parts[1]); err == nil {
-					locs = append(locs, parts[0]+":"+parts[1])
-					if len(locs) == 3 {
-						break
+		}
+
+		var locs [3]string
+		count := 0
+		if !getInfoFn.IsNil() {
+			whatVal := s.String("Sl")
+			mark := raw.PinTempMark()
+			defer raw.UnpinTemp(mark)
+			raw.PinTemp(whatVal)
+			if hasCo {
+				raw.PinTemp(coVal)
+			}
+			for count < len(locs) {
+				var res []moelua.Value
+				var err error
+				if hasCo {
+					res, err = s.Call(getInfoFn, coVal, moelua.Int(int64(level)), whatVal)
+				} else {
+					res, err = s.Call(getInfoFn, moelua.Int(int64(level)), whatVal)
+				}
+				if err != nil || len(res) == 0 || !res[0].IsTable() {
+					break
+				}
+				level++
+				infoTbl := s.TableOf(res[0])
+				lineVal := infoTbl.GetString("currentline")
+				if lineVal.IsInt() && lineVal.Int() >= 0 {
+					src := "?"
+					if sv := infoTbl.GetString("source"); sv.IsString() {
+						src = raw.AsString(sv).Str()
 					}
+					locs[count] = fmt.Sprintf("%s:%d", src, lineVal.Int())
+					count++
 				}
 			}
 		}
-		if len(locs) > 0 {
-			n.Error(actor.handle, "<TRACE %s> %d %s : %s", tag, hpc, user, strings.Join(locs, " "))
-			return nil, nil
+
+		hpc := n.timer.HPC()
+		switch count {
+		case 1:
+			n.Error(actor.handle, "<TRACE %s> %d %s : %s", tag, hpc, user, locs[0])
+		case 2:
+			n.Error(actor.handle, "<TRACE %s> %d %s : %s %s", tag, hpc, user, locs[0], locs[1])
+		case 3:
+			n.Error(actor.handle, "<TRACE %s> %d %s : %s %s %s", tag, hpc, user, locs[0], locs[1], locs[2])
+		default:
+			n.Error(actor.handle, "<TRACE %s> %d %s", tag, hpc, user)
 		}
+		return nil, nil
 	}
-	n.Error(actor.handle, "<TRACE %s> %d %s", tag, hpc, user)
+	n.Error(actor.handle, "<TRACE %s> %d %s", tag, n.timer.HPC(), user)
 	return nil, nil
 }
 
-// actorWarnWriter translates MoeLua's warn() / emitWarning() writes into
-// Skynet's exact skynet_error warning format (matching service_snlua.c:415-437).
+// actorWarnWriter translates VM-internal emitWarning / emitWarningParts output
+// (such as errors raised inside __gc finalizers) into Skynet's logger format.
+// User Lua warn() calls go directly through snluaService.luaWarn without byte sniffing.
 type actorWarnWriter struct {
 	mu    sync.Mutex
 	actor *Actor
-	parts []string
+	buf   bytes.Buffer
 }
 
 func (w *actorWarnWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	s := string(p)
-	// Fast path: single-call emitWarning("Lua warning: ...\n") from __gc errors.
-	if len(w.parts) == 0 && strings.HasPrefix(s, "Lua warning: ") && strings.HasSuffix(s, "\n") {
-		msg := strings.TrimSuffix(strings.TrimPrefix(s, "Lua warning: "), "\n")
-		w.actor.node.Error(w.actor.handle, "Lua warning: %s", msg)
-		return len(p), nil
-	}
-	if s == "Lua warning: " {
-		w.parts = w.parts[:0]
-		return len(p), nil
-	}
-	if s == "\n" {
-		switch len(w.parts) {
-		case 0:
-			w.actor.node.Error(w.actor.handle, "Lua warning: ")
-		case 1:
-			w.actor.node.Error(w.actor.handle, "Lua warning: %s", w.parts[0])
-		default:
-			for i, part := range w.parts {
-				switch i {
-				case 0:
-					w.actor.node.Error(w.actor.handle, "Lua warning< %s", part)
-				case len(w.parts) - 1:
-					w.actor.node.Error(w.actor.handle, "Lua warning> %s", part)
-				default:
-					w.actor.node.Error(w.actor.handle, "Lua warning+ %s", part)
-				}
-			}
+	w.buf.Write(p)
+	for {
+		data := w.buf.Bytes()
+		idx := bytes.IndexByte(data, '\n')
+		if idx < 0 {
+			break
 		}
-		w.parts = w.parts[:0]
-		return len(p), nil
+		line := string(data[:idx])
+		w.buf.Next(idx + 1)
+		if msg, ok := strings.CutPrefix(line, "Lua warning: "); ok {
+			w.actor.node.Error(w.actor.handle, "Lua warning: %s", msg)
+		} else {
+			w.actor.node.Error(w.actor.handle, "Lua warning: %s", line)
+		}
 	}
-	w.parts = append(w.parts, s)
 	return len(p), nil
 }
-
-// unused import guard for time
-var _ = time.Nanosecond

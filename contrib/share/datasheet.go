@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"sync"
+	"sync/atomic"
 
 	"github.com/yuchanns/moelua"
 	"github.com/yuchanns/spacenet/runtime"
@@ -30,64 +30,55 @@ const (
 )
 
 type dsDoc struct {
-	mu   sync.Mutex
-	refs int64
+	refs atomic.Int64
 	tok  uint64
 	node *runtime.Node
-	data []byte
+	data []byte // immutable once created; cleared only after refs reaches 0
 }
 
 func newDSDoc(node *runtime.Node, data []byte) *dsDoc {
 	d := &dsDoc{
-		refs: 1,
 		node: node,
 		data: data,
 	}
-	d.mu.Lock()
+	d.refs.Store(1)
 	d.tok = node.Objs().Put(runtime.KindDatasheetDoc, d)
-	d.mu.Unlock()
 	return d
 }
 
-func (d *dsDoc) token() uint64 {
-	d.mu.Lock()
-	tok := d.tok
-	d.mu.Unlock()
-	return tok
-}
+func (d *dsDoc) token() uint64 { return d.tok }
 
 func (d *dsDoc) bytes() []byte {
-	d.mu.Lock()
-	data := d.data
-	d.mu.Unlock()
-	return data
+	if d.refs.Load() <= 0 {
+		return nil
+	}
+	return d.data
 }
 
 func (d *dsDoc) retain() bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.refs <= 0 {
-		return false
+	for {
+		cur := d.refs.Load()
+		if cur <= 0 {
+			return false
+		}
+		if d.refs.CompareAndSwap(cur, cur+1) {
+			return true
+		}
 	}
-	d.refs++
-	return true
 }
 
 func (d *dsDoc) release() {
-	d.mu.Lock()
-	if d.refs <= 0 {
-		d.mu.Unlock()
-		return
-	}
-	d.refs--
-	dead := d.refs == 0
-	tok := d.tok
-	if dead {
-		d.data = nil
-	}
-	d.mu.Unlock()
-	if dead && tok != 0 {
-		d.node.Objs().Delete(runtime.KindDatasheetDoc, tok)
+	for {
+		cur := d.refs.Load()
+		if cur <= 0 {
+			return
+		}
+		if d.refs.CompareAndSwap(cur, cur-1) {
+			if cur == 1 && d.tok != 0 {
+				d.node.Objs().Delete(runtime.KindDatasheetDoc, d.tok)
+			}
+			return
+		}
 	}
 }
 
@@ -318,6 +309,9 @@ func preloadDatasheetCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, er
 			}
 		}
 
+		rawSt := st.Raw()
+		mark := rawSt.PinTempMark()
+		defer rawSt.UnpinTemp(mark)
 		for i := 0; i < arr; i++ {
 			typ := doc[typesStart+i]
 			raw := binary.LittleEndian.Uint32(doc[valsPos : valsPos+4])
@@ -326,7 +320,10 @@ func preloadDatasheetCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, er
 			if err != nil {
 				return err
 			}
-			if err := tbl.SetInt(int64(i+1), val); err != nil {
+			rawSt.PinTemp(val)
+			err = tbl.SetInt(int64(i+1), val)
+			rawSt.UnpinTemp(mark)
+			if err != nil {
 				return err
 			}
 		}
@@ -339,7 +336,10 @@ func preloadDatasheetCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, er
 			if err != nil {
 				return err
 			}
-			if err := tbl.SetString(kStr, val); err != nil {
+			rawSt.PinTemp(val)
+			err = tbl.SetString(kStr, val)
+			rawSt.UnpinTemp(mark)
+			if err != nil {
 				return err
 			}
 		}
