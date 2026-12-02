@@ -64,6 +64,8 @@ local unresponse = {}
 
 local wakeup_queue = {}
 local sleep_session = {}
+local timer_session = {}
+local canceled_session = {}
 
 local watching_session = {}
 local error_queue = {}
@@ -136,6 +138,9 @@ do ---- avoid session rewind conflict
 	local function auxtimeout_checkconflict(timeout)
 		local session = cintcommand("TIMEOUT", timeout)
 		checkconflict(session)
+		if session then
+			timer_session[session] = true
+		end
 		return session
 	end
 
@@ -156,9 +161,12 @@ do ---- avoid session rewind conflict
 
 	local function auxtimeout_checkrewind(timeout)
 		local session = cintcommand("TIMEOUT", timeout)
-		if session and session > dangerzone_low and session <= dangerzone_up then
-			-- enter dangerzone
-			set_checkconflict(session)
+		if session then
+			timer_session[session] = true
+			if session > dangerzone_low and session <= dangerzone_up then
+				-- enter dangerzone
+				set_checkconflict(session)
+			end
 		end
 		return session
 	end
@@ -295,8 +303,14 @@ do ---- request/select
 			self._request = 0
 		end
 		if self._timeout then
-			session_id_coroutine[self._timeout] = "BREAK"
+			local s = self._timeout
 			self._timeout = nil
+			if timer_session[s] and c.intcommand("CANCEL_TIMEOUT", s) == 1 then
+				timer_session[s] = nil
+				session_id_coroutine[s] = nil
+			else
+				session_id_coroutine[s] = "BREAK"
+			end
 		end
 	end
 
@@ -419,7 +433,12 @@ local function dispatch_wakeup()
 				local co = session_id_coroutine[session]
 				local tag = session_coroutine_tracetag[co]
 				if tag then c.trace(tag, "resume") end
-				session_id_coroutine[session] = "BREAK"
+				if canceled_session[session] then
+					canceled_session[session] = nil
+					session_id_coroutine[session] = nil
+				else
+					session_id_coroutine[session] = "BREAK"
+				end
 				return suspend(co, coroutine_resume(co, false, "BREAK", nil, session))
 			end
 		else
@@ -585,7 +604,15 @@ function skynet.killthread(thread)
 	if watching_session[session] then
 		session_id_coroutine[session] = "BREAK"
 		watching_session[session] = nil
+	elseif timer_session[session] then
+		if c.intcommand("CANCEL_TIMEOUT", session) == 1 then
+			timer_session[session] = nil
+			session_id_coroutine[session] = nil
+		else
+			session_id_coroutine[session] = "BREAK"
+		end
 	else
+		canceled_session[session] = nil
 		session_id_coroutine[session] = nil
 	end
 	for k,v in pairs(sleep_session) do
@@ -844,7 +871,12 @@ function skynet.retpack(...)
 end
 
 function skynet.wakeup(token)
-	if sleep_session[token] then
+	local session = sleep_session[token]
+	if session then
+		if timer_session[session] and c.intcommand("CANCEL_TIMEOUT", session) == 1 then
+			timer_session[session] = nil
+			canceled_session[session] = true
+		end
 		tinsert(wakeup_queue, token)
 		return true
 	end
@@ -903,6 +935,7 @@ local trace_source = {}
 local function raw_dispatch_message(prototype, msg, sz, session, source)
 	-- skynet.PTYPE_RESPONSE = 1, read skynet.h
 	if prototype == 1 then
+		timer_session[session] = nil
 		local co = session_id_coroutine[session]
 		if co == "BREAK" then
 			session_id_coroutine[session] = nil

@@ -135,6 +135,9 @@ func (a *Actor) destroy() {
 	if a.handler != nil {
 		a.handler.Close(a)
 	}
+	if a.node != nil && a.node.timer != nil {
+		a.node.timer.CancelActor(a.handle)
+	}
 	a.queue.MarkRelease(a.node.globalQ)
 	a.queue.DrainIfReleased(nil, func(m Message) {
 		a.node.dropMessage(a.handle, m)
@@ -955,6 +958,16 @@ func (n *Node) Command(actor *Actor, cmd, param string) (string, bool) {
 		session := actor.NewSession()
 		n.timer.Timeout(actor.handle, session, ti)
 		return strconv.Itoa(int(session)), true
+
+	case "CANCEL_TIMEOUT":
+		sess, err := strconv.ParseInt(strings.TrimSpace(param), 10, 32)
+		if err != nil || sess <= 0 {
+			return "0", true
+		}
+		if n.timer.CancelTimeout(actor.handle, int32(sess)) {
+			return "1", true
+		}
+		return "0", true
 
 	case "REG":
 		if param == "" {

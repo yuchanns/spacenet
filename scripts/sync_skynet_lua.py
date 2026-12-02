@@ -84,6 +84,38 @@ PATCHES: dict[str, list[tuple[str, str]]] = {
     "lualib/skynet.lua": [
         ("\tPTYPE_QUEUE = 8,\t-- used in deprecated mqueue, use skynet.queue instead\n", ""),
         ("\tPTYPE_SNAX = 11,\n", ""),
+        (
+            "local wakeup_queue = {}\nlocal sleep_session = {}\n",
+            "local wakeup_queue = {}\nlocal sleep_session = {}\nlocal timer_session = {}\nlocal canceled_session = {}\n",
+        ),
+        (
+            "\tlocal function auxtimeout_checkconflict(timeout)\n\t\tlocal session = cintcommand(\"TIMEOUT\", timeout)\n\t\tcheckconflict(session)\n\t\treturn session\n\tend",
+            "\tlocal function auxtimeout_checkconflict(timeout)\n\t\tlocal session = cintcommand(\"TIMEOUT\", timeout)\n\t\tcheckconflict(session)\n\t\tif session then\n\t\t\ttimer_session[session] = true\n\t\tend\n\t\treturn session\n\tend",
+        ),
+        (
+            "\tlocal function auxtimeout_checkrewind(timeout)\n\t\tlocal session = cintcommand(\"TIMEOUT\", timeout)\n\t\tif session and session > dangerzone_low and session <= dangerzone_up then\n\t\t\t-- enter dangerzone\n\t\t\tset_checkconflict(session)\n\t\tend\n\t\treturn session\n\tend",
+            "\tlocal function auxtimeout_checkrewind(timeout)\n\t\tlocal session = cintcommand(\"TIMEOUT\", timeout)\n\t\tif session then\n\t\t\ttimer_session[session] = true\n\t\t\tif session > dangerzone_low and session <= dangerzone_up then\n\t\t\t\t-- enter dangerzone\n\t\t\t\tset_checkconflict(session)\n\t\t\tend\n\t\tend\n\t\treturn session\n\tend",
+        ),
+        (
+            "\t\tif self._timeout then\n\t\t\tsession_id_coroutine[self._timeout] = \"BREAK\"\n\t\t\tself._timeout = nil\n\t\tend",
+            "\t\tif self._timeout then\n\t\t\tlocal s = self._timeout\n\t\t\tself._timeout = nil\n\t\t\tif timer_session[s] and c.intcommand(\"CANCEL_TIMEOUT\", s) == 1 then\n\t\t\t\ttimer_session[s] = nil\n\t\t\t\tsession_id_coroutine[s] = nil\n\t\t\telse\n\t\t\t\tsession_id_coroutine[s] = \"BREAK\"\n\t\t\tend\n\t\tend",
+        ),
+        (
+            "\t\t\t\tsession_id_coroutine[session] = \"BREAK\"\n\t\t\t\treturn suspend(co, coroutine_resume(co, false, \"BREAK\", nil, session))",
+            "\t\t\t\tif canceled_session[session] then\n\t\t\t\t\tcanceled_session[session] = nil\n\t\t\t\t\tsession_id_coroutine[session] = nil\n\t\t\t\telse\n\t\t\t\t\tsession_id_coroutine[session] = \"BREAK\"\n\t\t\t\tend\n\t\t\t\treturn suspend(co, coroutine_resume(co, false, \"BREAK\", nil, session))",
+        ),
+        (
+            "\tif watching_session[session] then\n\t\tsession_id_coroutine[session] = \"BREAK\"\n\t\twatching_session[session] = nil\n\telse\n\t\tsession_id_coroutine[session] = nil\n\tend",
+            "\tif watching_session[session] then\n\t\tsession_id_coroutine[session] = \"BREAK\"\n\t\twatching_session[session] = nil\n\telseif timer_session[session] then\n\t\tif c.intcommand(\"CANCEL_TIMEOUT\", session) == 1 then\n\t\t\ttimer_session[session] = nil\n\t\t\tsession_id_coroutine[session] = nil\n\t\telse\n\t\t\tsession_id_coroutine[session] = \"BREAK\"\n\t\tend\n\telse\n\t\tcanceled_session[session] = nil\n\t\tsession_id_coroutine[session] = nil\n\tend",
+        ),
+        (
+            "function skynet.wakeup(token)\n\tif sleep_session[token] then\n\t\ttinsert(wakeup_queue, token)\n\t\treturn true\n\tend\nend",
+            "function skynet.wakeup(token)\n\tlocal session = sleep_session[token]\n\tif session then\n\t\tif timer_session[session] and c.intcommand(\"CANCEL_TIMEOUT\", session) == 1 then\n\t\t\ttimer_session[session] = nil\n\t\t\tcanceled_session[session] = true\n\t\tend\n\t\ttinsert(wakeup_queue, token)\n\t\treturn true\n\tend\nend",
+        ),
+        (
+            "\tif prototype == 1 then\n\t\tlocal co = session_id_coroutine[session]",
+            "\tif prototype == 1 then\n\t\ttimer_session[session] = nil\n\t\tlocal co = session_id_coroutine[session]",
+        ),
     ],
     "service/service_mgr.lua": [
         ('local snax = require "spacenet.snax"\n', ""),

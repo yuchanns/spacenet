@@ -126,14 +126,15 @@ type TimerManager struct {
 	current   atomic.Uint64 // monotonic centiseconds starting at startCS (skynet_now)
 	pending   atomic.Int64
 
-	mu           sync.Mutex
-	near         [timeNear]timerList
-	t            [4][timeLevel]timerList
-	wheelTime    uint32
-	currentPoint uint64
-	pendingCount int64
-	updating     bool
-	closed       bool
+	mu            sync.Mutex
+	near          [timeNear]timerList
+	t             [4][timeLevel]timerList
+	actorSessions map[uint32]map[int32]*timerNode
+	wheelTime     uint32
+	currentPoint  uint64
+	pendingCount  int64
+	updating      bool
+	closed        bool
 
 	nodePool sync.Pool
 	wake     chan struct{}
@@ -276,6 +277,17 @@ func (tm *TimerManager) timerShiftLocked() {
 	}
 }
 
+func (tm *TimerManager) detachSessionLocked(n *timerNode) {
+	if bySession := tm.actorSessions[n.handle]; bySession != nil {
+		if bySession[n.session] == n {
+			delete(bySession, n.session)
+			if len(bySession) == 0 {
+				delete(tm.actorSessions, n.handle)
+			}
+		}
+	}
+}
+
 func (tm *TimerManager) dispatchList(cur *timerNode) {
 	for cur != nil {
 		next := cur.next
@@ -288,6 +300,7 @@ func (tm *TimerManager) dispatchList(cur *timerNode) {
 			cur.fn = nil
 			cur.handle = 0
 			cur.session = 0
+			cur.pooled = false
 			tm.nodePool.Put(cur)
 		} else {
 			cur.fn = nil
@@ -308,6 +321,9 @@ func (tm *TimerManager) timerExecuteLocked() {
 		for n := cur; n != nil; n = n.next {
 			n.list = nil
 			n.prev = nil
+			if n.fn == nil {
+				tm.detachSessionLocked(n)
+			}
 			tm.pendingCount--
 		}
 		tm.pending.Store(tm.pendingCount)
@@ -371,23 +387,120 @@ func (tm *TimerManager) Timeout(handle uint32, session int32, ti int) {
 	node.fn = nil
 	node.pooled = true
 
+	var replaced *timerNode
 	tm.mu.Lock()
 	if tm.closed {
 		tm.mu.Unlock()
+		node.handle = 0
+		node.session = 0
+		node.pooled = false
 		tm.nodePool.Put(node)
 		return
 	}
 	tm.catchUpIdleLocked()
 	node.expire = tm.wheelTime + uint32(ti)
+	if tm.actorSessions == nil {
+		tm.actorSessions = make(map[uint32]map[int32]*timerNode)
+	}
+	bySession := tm.actorSessions[handle]
+	if bySession == nil {
+		bySession = make(map[int32]*timerNode)
+		tm.actorSessions[handle] = bySession
+	} else if old, exists := bySession[session]; exists && old.list != nil {
+		old.list.unlink(old)
+		tm.pendingCount--
+		if old.pooled {
+			replaced = old
+		}
+	}
+	bySession[session] = node
 	tm.addNodeLocked(node)
 	tm.pendingCount++
 	tm.pending.Store(tm.pendingCount)
 	needWake := tm.pendingCount == 1
 	tm.mu.Unlock()
 
+	if replaced != nil {
+		replaced.handle = 0
+		replaced.session = 0
+		replaced.fn = nil
+		replaced.pooled = false
+		tm.nodePool.Put(replaced)
+	}
 	if needWake {
 		tm.signalWake()
 	}
+}
+
+// CancelTimeout removes a pending session timer created by Timeout in O(1) time.
+// It returns true if the timer was still linked in the wheel and canceled before
+// firing (guaranteeing no PTYPE_RESPONSE will be delivered for session), or false
+// if it had already fired, was scheduled with ti <= 0, or was already canceled.
+func (tm *TimerManager) CancelTimeout(handle uint32, session int32) bool {
+	tm.mu.Lock()
+	bySession := tm.actorSessions[handle]
+	if bySession == nil {
+		tm.mu.Unlock()
+		return false
+	}
+	n := bySession[session]
+	if n == nil {
+		tm.mu.Unlock()
+		return false
+	}
+	delete(bySession, session)
+	if len(bySession) == 0 {
+		delete(tm.actorSessions, handle)
+	}
+	if n.list == nil {
+		tm.mu.Unlock()
+		return false
+	}
+	n.list.unlink(n)
+	tm.pendingCount--
+	tm.pending.Store(tm.pendingCount)
+	pooled := n.pooled
+	tm.mu.Unlock()
+	if pooled {
+		n.handle = 0
+		n.session = 0
+		n.fn = nil
+		n.pooled = false
+		tm.nodePool.Put(n)
+	}
+	return true
+}
+
+// CancelActor removes all pending session timers belonging to handle in O(k) time,
+// returning the number of timers canceled.
+func (tm *TimerManager) CancelActor(handle uint32) int {
+	tm.mu.Lock()
+	bySession := tm.actorSessions[handle]
+	if len(bySession) == 0 {
+		tm.mu.Unlock()
+		return 0
+	}
+	delete(tm.actorSessions, handle)
+	canceled := make([]*timerNode, 0, len(bySession))
+	for _, n := range bySession {
+		if n.list != nil {
+			n.list.unlink(n)
+			tm.pendingCount--
+			canceled = append(canceled, n)
+		}
+	}
+	tm.pending.Store(tm.pendingCount)
+	tm.mu.Unlock()
+	for _, n := range canceled {
+		if n.pooled {
+			n.handle = 0
+			n.session = 0
+			n.fn = nil
+			n.pooled = false
+			tm.nodePool.Put(n)
+		}
+	}
+	return len(canceled)
 }
 
 // AfterTicks schedules fn to execute on the timing wheel after ticks centiseconds (10ms each).
@@ -663,6 +776,7 @@ func (tm *TimerManager) Close() {
 			clearSlot(&tm.t[i][j])
 		}
 	}
+	tm.actorSessions = nil
 	tm.pendingCount = 0
 	tm.pending.Store(0)
 	tm.mu.Unlock()
