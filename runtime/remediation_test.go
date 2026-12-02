@@ -821,6 +821,218 @@ func TestHandleRegistryWraparoundSkipsReservedAndOccupied(t *testing.T) {
 	}
 }
 
+func TestRemediationLuaTimeoutCancelAndActorExit(t *testing.T) {
+	// 1. Direct TimerManager CancelTimeout / CancelActor unit checks.
+	fired := make(chan int32, 8)
+	tm := NewTimerManager(func(_ uint32, session int32) {
+		fired <- session
+	})
+	defer tm.Close()
+
+	tm.Timeout(1, 101, 500)
+	tm.Timeout(1, 102, 500)
+	tm.Timeout(2, 201, 500)
+	if got := tm.Pending(); got != 3 {
+		t.Fatalf("expected 3 pending timers, got %d", got)
+	}
+	if !tm.CancelTimeout(1, 101) {
+		t.Fatal("CancelTimeout returned false for pending timer")
+	}
+	if tm.CancelTimeout(1, 101) {
+		t.Fatal("second CancelTimeout returned true")
+	}
+	if got := tm.Pending(); got != 2 {
+		t.Fatalf("expected 2 pending timers after CancelTimeout, got %d", got)
+	}
+	if n := tm.CancelActor(1); n != 1 {
+		t.Fatalf("CancelActor(1) = %d, want 1", n)
+	}
+	if got := tm.Pending(); got != 1 {
+		t.Fatalf("expected 1 pending timer remaining for actor 2, got %d", got)
+	}
+	if n := tm.CancelActor(2); n != 1 {
+		t.Fatalf("CancelActor(2) = %d, want 1", n)
+	}
+	if got := tm.Pending(); got != 0 {
+		t.Fatalf("expected 0 pending timers, got %d", got)
+	}
+	// ti <= 0 fires immediately and is not cancelable.
+	tm.Timeout(1, 103, 0)
+	select {
+	case s := <-fired:
+		if s != 103 {
+			t.Fatalf("unexpected fired session %d", s)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("ti=0 timer did not fire")
+	}
+	if tm.CancelTimeout(1, 103) {
+		t.Fatal("CancelTimeout returned true for ti=0 timer")
+	}
+
+	// 2. End-to-end Lua wakeup, request:close, killthread, race, and actor exit.
+	var logMu sync.Mutex
+	var logBuf bytes.Buffer
+	fsys := fstest.MapFS{
+		"service/probe.lua": {Data: []byte(`
+local skynet = require "spacenet"
+require "spacenet.manager"
+
+skynet.start(function()
+	skynet.dispatch("lua", function(_, _, cmd, ...)
+		if cmd == "sleep_wakeup" then
+			local tok = {}
+			local res
+			skynet.fork(function()
+				res = skynet.sleep(500, tok)
+			end)
+			skynet.sleep(1)
+			skynet.wakeup(tok)
+			skynet.sleep(0)
+			skynet.retpack(res, skynet.task())
+		elseif cmd == "sleep0_wakeup" then
+			local tok = {}
+			local res
+			skynet.fork(function()
+				res = skynet.sleep(0, tok)
+			end)
+			skynet.fork(function()
+				skynet.wakeup(tok)
+			end)
+			skynet.sleep(2)
+			skynet.retpack(res, skynet.task())
+		elseif cmd == "request_close" then
+			local req = skynet.request()
+			req:add { skynet.self(), "lua", "ping" }
+			for _, resp in req:select(500) do
+				req:close()
+				break
+			end
+			skynet.retpack(skynet.task())
+		elseif cmd == "kill_timeout" then
+			local ran = false
+			local co = skynet.timeout(500, function() ran = true end)
+			skynet.killthread(co)
+			skynet.retpack(ran, skynet.task())
+		elseif cmd == "race_wakeup" then
+			for i = 1, 30 do
+				local tok = {}
+				skynet.fork(function()
+					skynet.sleep(1, tok)
+				end)
+				skynet.sleep(1)
+				skynet.wakeup(tok)
+			end
+			skynet.sleep(3)
+			skynet.retpack(skynet.task())
+		elseif cmd == "ping" then
+			skynet.retpack("pong")
+		elseif cmd == "spawn_leaker" then
+			local h = skynet.launch("snlua", "leaker")
+			skynet.retpack(h)
+		end
+	end)
+	skynet.register(".probe")
+end)
+`)},
+		"service/leaker.lua": {Data: []byte(`
+local skynet = require "spacenet"
+skynet.start(function()
+	skynet.timeout(500, function() end)
+	skynet.sleep(1)
+	skynet.exit()
+end)
+`)},
+	}
+
+	node, err := NewNode(Config{
+		Threads:     4,
+		FS:          []fs.FS{fsys},
+		DisableOSFS: true,
+		LogOutput:   &syncTestWriter{mu: &logMu, buf: &logBuf},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.Close()
+	if _, err := node.Launch("snlua", "probe"); err != nil {
+		t.Fatal(err)
+	}
+
+	call := func(args ...any) []any {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			res, err := node.CallLua(ctx, ".probe", args...)
+			cancel()
+			if err == nil {
+				return res
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("call %v failed: %v", args, err)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+
+	res := call("sleep_wakeup")
+	if len(res) != 2 || res[0] != "BREAK" || res[1] != int64(0) {
+		t.Fatalf("sleep_wakeup = %v, want [BREAK 0]", res)
+	}
+	if got := node.Timer().Pending(); got != 0 {
+		t.Fatalf("Pending after sleep_wakeup = %d, want 0", got)
+	}
+
+	res = call("sleep0_wakeup")
+	if len(res) != 2 || res[0] != "BREAK" || res[1] != int64(0) {
+		t.Fatalf("sleep0_wakeup = %v, want [BREAK 0]", res)
+	}
+	if got := node.Timer().Pending(); got != 0 {
+		t.Fatalf("Pending after sleep0_wakeup = %d, want 0", got)
+	}
+
+	res = call("request_close")
+	if len(res) != 1 || res[0] != int64(0) {
+		t.Fatalf("request_close = %v, want [0]", res)
+	}
+	if got := node.Timer().Pending(); got != 0 {
+		t.Fatalf("Pending after request_close = %d, want 0", got)
+	}
+
+	res = call("kill_timeout")
+	if len(res) != 2 || res[0] != false || res[1] != int64(0) {
+		t.Fatalf("kill_timeout = %v, want [false 0]", res)
+	}
+	if got := node.Timer().Pending(); got != 0 {
+		t.Fatalf("Pending after kill_timeout = %d, want 0", got)
+	}
+
+	res = call("race_wakeup")
+	if len(res) != 1 || res[0] != int64(0) {
+		t.Fatalf("race_wakeup = %v, want [0]", res)
+	}
+	if got := node.Timer().Pending(); got != 0 {
+		t.Fatalf("Pending after race_wakeup = %d, want 0", got)
+	}
+
+	call("spawn_leaker")
+	deadline := time.Now().Add(3 * time.Second)
+	for node.Timer().Pending() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("Pending after leaker exit = %d, want 0", node.Timer().Pending())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	logMu.Lock()
+	logs := logBuf.String()
+	logMu.Unlock()
+	if strings.Contains(logs, "Unknown session") || strings.Contains(logs, "lua call") {
+		t.Fatalf("unexpected error in logs:\n%s", logs)
+	}
+}
+
 type syncTestWriter struct {
 	mu  *sync.Mutex
 	buf *bytes.Buffer
