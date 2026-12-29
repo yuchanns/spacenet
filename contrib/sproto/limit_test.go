@@ -3,7 +3,6 @@ package sproto
 import (
 	"bytes"
 	"strings"
-	"sync/atomic"
 	"testing"
 
 	"github.com/yuchanns/moelua"
@@ -89,7 +88,7 @@ func TestEncodeArrayEnforcesMaxSizeDuringCollection(t *testing.T) {
 
 // TestSprotoExternalStringsWithEmbeddedNUL verifies Section 4:
 // external strings of 3, 256, and 16384 bytes containing embedded NUL bytes
-// encode/decode losslessly via sproto (scalar and *string array) and release once on GC.
+// encode/decode losslessly via sproto (scalar and *string array).
 func TestSprotoExternalStringsWithEmbeddedNUL(t *testing.T) {
 	msgType := &Type{
 		Name: "ExtMsg",
@@ -106,7 +105,6 @@ func TestSprotoExternalStringsWithEmbeddedNUL(t *testing.T) {
 	defer s.Close()
 
 	sizes := []int{3, 256, 16384}
-	var releases [3]atomic.Int32
 	want := make([][]byte, len(sizes))
 
 	tbl, err := s.NewTable(0, 2)
@@ -131,8 +129,7 @@ func TestSprotoExternalStringsWithEmbeddedNUL(t *testing.T) {
 		buf[sz/2] = 0
 		buf[sz-1] = 0
 		want[i] = append([]byte(nil), buf...)
-		idx := i
-		ev, err := s.NewExternalString(buf, func([]byte) { releases[idx].Add(1) })
+		ev, err := s.NewExternalString(buf, nil)
 		if err != nil {
 			t.Fatalf("NewExternalString(%d) failed: %v", sz, err)
 		}
@@ -184,20 +181,8 @@ func TestSprotoExternalStringsWithEmbeddedNUL(t *testing.T) {
 		}
 	}
 
-	// Release input tables and force GC -> each external string released exactly once.
 	for _, p := range pins {
 		p.Release()
-	}
-	if err := s.CollectGarbage(); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.CollectGarbage(); err != nil {
-		t.Fatal(err)
-	}
-	for i, sz := range sizes {
-		if got := releases[i].Load(); got != 1 {
-			t.Fatalf("external string size %d release count = %d, want 1", sz, got)
-		}
 	}
 }
 

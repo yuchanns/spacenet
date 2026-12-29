@@ -69,7 +69,9 @@ local cluster = require "spacenet.cluster"
 spacenet.start(function()
 	local pushed = nil
 	spacenet.dispatch("lua", function(session, source, cmd, arg)
-		if cmd == "echo" then
+		if cmd == nil then
+			spacenet.retpack("zero-arg-ok")
+		elseif cmd == "echo" then
 			spacenet.retpack("A:" .. arg)
 		elseif cmd == "push_msg" then
 			pushed = arg
@@ -130,6 +132,8 @@ spacenet.start(function()
 	local proxy = cluster.proxy("db", "@echo_svc")
 	local r4 = spacenet.call(proxy, "lua", "echo", "via-proxy")
 	assert(r4 == "A:via-proxy", "unexpected proxy: " .. tostring(r4))
+	local r4d = cluster.call("db", "@echo_svc")
+	assert(r4d == "zero-arg-ok", "unexpected 0-arg call: " .. tostring(r4d))
 
 	-- Remote error propagation
 	local okErr = pcall(cluster.call, "db", "@echo_svc", "fail")
@@ -217,6 +221,9 @@ spacenet.start(function()
 	assert(core.concat({ -1 }) == nil)
 	assert(core.concat({ 0x7fffffff, "abc" }) == nil)
 	assert(core.concat({ 2, "abcd" }) == nil)
+
+	-- Explicit nil pointer (NULL, 0) must still be rejected by packrequest (lua-cluster.c:172).
+	assert(not pcall(core.packrequest, "@dst", 1, nil, 0), "packrequest(nil, 0) must fail")
 
 	-- Invalid session in packrequest frees buffer (matching lua-cluster.c:180).
 	local m1, s1 = spacenet.pack("x")

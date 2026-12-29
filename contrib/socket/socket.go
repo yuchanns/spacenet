@@ -1166,6 +1166,12 @@ func (m *manager) lListen(s *moelua.State, args []moelua.Value) ([]moelua.Value,
 	if err != nil {
 		return nil, err
 	}
+	// Validate optional 3rd argument backlog matching lua-socket.c:507
+	// (luaL_optinteger(L, 3, BACKLOG)). Go's net.Listen delegates the kernel
+	// listen queue length to the OS default.
+	if _, err := s.OptInteger(args, 3, 32); err != nil {
+		return nil, err
+	}
 	if host == "" {
 		host = "0.0.0.0"
 	}
@@ -1776,6 +1782,9 @@ func (m *manager) lUDPListen(s *moelua.State, args []moelua.Value) ([]moelua.Val
 	if err != nil {
 		return nil, err
 	}
+	if port == 0 {
+		return nil, errors.New("udp listen host failed")
+	}
 	pc, err := net.ListenPacket("udp", net.JoinHostPort(host, strconv.Itoa(port)))
 	if err != nil {
 		return nil, fmt.Errorf("udp listen host failed: %w", err)
@@ -1810,7 +1819,7 @@ func (m *manager) lUDPSend(s *moelua.State, args []moelua.Value) ([]moelua.Value
 	}
 	target, err := decodeUDPAddr([]byte(addrStr))
 	if err != nil {
-		return nil, err
+		return []moelua.Value{moelua.Bool(false)}, nil
 	}
 	e := m.get(id)
 	if e == nil || e.kind != kindUDP {
