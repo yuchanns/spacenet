@@ -12,15 +12,3 @@ use (
 	./contrib/sproto
 	./contrib/tls
 )
-
-replace (
-	github.com/yuchanns/spacenet v0.0.0 => .
-	github.com/yuchanns/spacenet/contrib/all v0.0.0 => ./contrib/all
-	github.com/yuchanns/spacenet/contrib/cluster v0.0.0 => ./contrib/cluster
-	github.com/yuchanns/spacenet/contrib/crypt v0.0.0 => ./contrib/crypt
-	github.com/yuchanns/spacenet/contrib/http v0.0.0 => ./contrib/http
-	github.com/yuchanns/spacenet/contrib/share v0.0.0 => ./contrib/share
-	github.com/yuchanns/spacenet/contrib/socket v0.0.0 => ./contrib/socket
-	github.com/yuchanns/spacenet/contrib/sproto v0.0.0 => ./contrib/sproto
-	github.com/yuchanns/spacenet/contrib/tls v0.0.0 => ./contrib/tls
-)
