@@ -5,10 +5,9 @@ import (
 	"sync/atomic"
 
 	"github.com/yuchanns/moelua"
-	"github.com/yuchanns/moelua/vm"
 )
 
-// TokenKind identifies the subsystem owning a 64-bit LightUDTokenValue:
+// TokenKind identifies the subsystem owning a 64-bit light userdata token:
 //
 //	[8-bit Kind][24-bit Generation][32-bit Slot]
 type TokenKind uint8
@@ -21,8 +20,16 @@ const (
 	KindMulticastPkg TokenKind = 0x04
 	KindShareMatrix  TokenKind = 0x05
 	KindDatasheetDoc TokenKind = 0x06
+	KindMulticastBuf TokenKind = 0x07
 	KindSprotoObj    TokenKind = 0x08
 )
+
+// ReadOnlyBytes is implemented by ObjRegistry objects (such as KindMulticastBuf)
+// that expose a read-only borrowed byte slice to readers without permitting
+// ownership transfer or caller-initiated free.
+type ReadOnlyBytes interface {
+	ReadOnlyBytes() []byte
+}
 
 func MakeToken(kind TokenKind, gen uint32, slot uint32) uint64 {
 	return (uint64(kind) << 56) | (uint64(gen&0xffffff) << 32) | uint64(slot)
@@ -38,7 +45,7 @@ func SplitToken(tok uint64) (kind TokenKind, gen uint32, slot uint32) {
 // LightUDToken wraps a 64-bit tagged token in a MoeLua lightuserdata Value.
 // LightUDToken(0) is truthy in Lua, matching C lua_pushlightuserdata(L, NULL).
 func LightUDToken(tok uint64) moelua.Value {
-	return vm.LightUDTokenValue(tok)
+	return moelua.LightUserdata(tok)
 }
 
 // TokenCarrier is implemented by full-userdata host values that wrap a
@@ -50,10 +57,7 @@ type TokenCarrier interface {
 
 // ExtractToken extracts the 64-bit token from a Lua lightuserdata Value.
 func ExtractToken(v moelua.Value) (uint64, bool) {
-	if !v.IsLightUD() {
-		return 0, false
-	}
-	return uint64(v.LightUDAddr()), true
+	return v.LightUDToken()
 }
 
 const (
@@ -364,7 +368,7 @@ func (r *ObjRegistry) Delete(expectedKind TokenKind, tok uint64) bool {
 	return true
 }
 
-// Count returns the number of live entries of the given TokenKind.
+// Count returns the total number of live entries of the given TokenKind.
 func (r *ObjRegistry) Count(kind TokenKind) int {
 	n := 0
 	for i := range r.shards {
@@ -378,6 +382,15 @@ func (r *ObjRegistry) Count(kind TokenKind) int {
 		sh.mu.RUnlock()
 	}
 	return n
+}
+
+// BorrowReadOnly retrieves the read-only borrowed byte slice for a KindMulticastBuf token.
+func (r *ObjRegistry) BorrowReadOnly(tok uint64) ([]byte, bool) {
+	ro, ok := r.Get[ReadOnlyBytes](KindMulticastBuf, tok)
+	if !ok || ro == nil {
+		return nil, false
+	}
+	return ro.ReadOnlyBytes(), true
 }
 
 // DispatchBorrow holds per-actor transient borrow state active ONLY during a

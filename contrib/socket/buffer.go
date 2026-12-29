@@ -9,184 +9,361 @@ import (
 	"github.com/yuchanns/spacenet/runtime"
 )
 
-const metaSocketBuffer = "spacenet_socket_buffer"
+const (
+	metaSocketBuffer = "spacenet_socket_buffer"
+	metaBufferPool   = "buffer_pool"
+	largePageNode    = 12 // 2^12 == 4096 nodes max chunk, matching lua-socket.c:26
+	poolSizeWarning  = 32 // matching lua-socket.c:27
+)
 
-// socketBuffer is a pure-Go chunk buffer implementing Skynet's
-// socketdriver.buffer / push / pop / readall / clear / readline semantics.
+// bufferNode mirrors lualib-src/lua-socket.c's struct buffer_node stored inside
+// pool chunk userdatas (pool[2..n]). Each node carries its (chunkID, chunkSlot,
+// nodeIdx) identity so pool[1] stores a unique lightuserdata free-head token
+// across independent pool tables while restoring the exact head within a pool.
+type bufferNode struct {
+	msg       []byte
+	sz        int
+	next      *bufferNode
+	chunkID   uint32
+	chunkSlot uint16
+	nodeIdx   uint16
+}
+
+func (n *bufferNode) poolToken() uint64 {
+	return (uint64(n.chunkID) << 32) | (uint64(n.chunkSlot) << 16) | uint64(n.nodeIdx)
+}
+
+type bufferPoolChunk struct {
+	id    uint32
+	nodes []bufferNode
+}
+
+// socketBuffer mirrors lualib-src/lua-socket.c's struct socket_buffer.
+// Free nodes are shared via the caller-supplied Lua pool table (pool[1] free head
+// lightuserdata + pool[2..n] buffer_pool chunk userdatas).
 type socketBuffer struct {
-	chunks [][]byte
-	head   int
+	head   *bufferNode
+	tail   *bufferNode
 	offset int
 	size   int
 }
 
-func (sb *socketBuffer) push(data []byte) int {
-	if len(data) > 0 {
-		sb.chunks = append(sb.chunks, data)
-		sb.size += len(data)
+func decodePoolNode(s *moelua.State, pool *moelua.Table, v moelua.Value) *bufferNode {
+	if v.IsNil() {
+		return nil
 	}
-	return sb.size
+	tok, ok := runtime.ExtractToken(v)
+	if !ok || tok == 0 {
+		return nil
+	}
+	chunkID := uint32(tok >> 32)
+	chunkSlot := int64((tok >> 16) & 0xffff)
+	nodeIdx := int(tok & 0xffff)
+	if chunkID == 0 || chunkSlot < 2 {
+		return nil
+	}
+	chunkVal := pool.GetInt(chunkSlot)
+	chunk, ok := s.UserdataData[*bufferPoolChunk](chunkVal)
+	if !ok || chunk == nil || chunk.id != chunkID || nodeIdx < 0 || nodeIdx >= len(chunk.nodes) {
+		return nil
+	}
+	return &chunk.nodes[nodeIdx]
 }
 
-func (sb *socketBuffer) clear() {
-	sb.chunks = nil
-	sb.head = 0
+func ensureBufferPoolMeta(s *moelua.State) (*moelua.Table, error) {
+	raw := s.Raw()
+	mark := raw.PinTempMark()
+	defer raw.UnpinTemp(mark)
+
+	mt, created, err := s.NewMetatable(metaBufferPool)
+	if err != nil {
+		return nil, err
+	}
+	if err := raw.PinTemp(mt.Value()); err != nil {
+		if created {
+			if reg := s.Registry(); reg != nil {
+				_ = reg.SetString(metaBufferPool, moelua.Nil())
+			}
+		}
+		return nil, err
+	}
+	if created {
+		gcFn, err := s.NewFunc("buffer_pool.__gc", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+			if len(args) == 0 {
+				return nil, nil
+			}
+			chunk, ok := st.UserdataData[*bufferPoolChunk](args[0])
+			if ok && chunk != nil {
+				for i := range chunk.nodes {
+					chunk.nodes[i].msg = nil
+					chunk.nodes[i].sz = 0
+					chunk.nodes[i].next = nil
+				}
+			}
+			return nil, nil
+		})
+		if err != nil {
+			if reg := s.Registry(); reg != nil {
+				_ = reg.SetString(metaBufferPool, moelua.Nil())
+			}
+			return nil, err
+		}
+		if err := mt.SetString("__gc", gcFn); err != nil {
+			if reg := s.Registry(); reg != nil {
+				_ = reg.SetString(metaBufferPool, moelua.Nil())
+			}
+			return nil, err
+		}
+	}
+	return mt, nil
+}
+
+// popFreeNode pops one free *bufferNode from pool[1], growing pool with a new
+// buffer_pool chunk userdata at pool[tsz+1] (sizes 16, 32, 64, ..., 4096) when
+// empty, matching lua-socket.c:117-138.
+func (m *manager) popFreeNode(s *moelua.State, pool *moelua.Table) (*bufferNode, error) {
+	freeNode := decodePoolNode(s, pool, pool.GetInt(1))
+	if freeNode == nil {
+		raw := s.Raw()
+		mark := raw.PinTempMark()
+		defer raw.UnpinTemp(mark)
+		if err := raw.PinTemp(pool.Value()); err != nil {
+			return nil, err
+		}
+
+		tsz := int(pool.Len())
+		if tsz == 0 {
+			tsz = 1
+		}
+		if tsz+1 > 0xffff {
+			return nil, errors.New("socket pool chunk limit exceeded")
+		}
+		size := 8
+		if tsz <= largePageNode-3 {
+			size <<= tsz
+		} else {
+			size <<= largePageNode - 3
+		}
+		mt, err := ensureBufferPoolMeta(s)
+		if err != nil {
+			return nil, err
+		}
+		if err := raw.PinTemp(mt.Value()); err != nil {
+			return nil, err
+		}
+
+		slot := uint16(tsz + 1)
+		chunkID := m.nextPoolChunkID()
+		chunk := &bufferPoolChunk{
+			id:    chunkID,
+			nodes: make([]bufferNode, size),
+		}
+		for i := 0; i < size; i++ {
+			chunk.nodes[i].chunkID = chunkID
+			chunk.nodes[i].chunkSlot = slot
+			chunk.nodes[i].nodeIdx = uint16(i)
+			if i+1 < size {
+				chunk.nodes[i].next = &chunk.nodes[i+1]
+			}
+		}
+		ud, err := s.NewUserdataWithMeta(chunk, mt)
+		if err != nil {
+			return nil, err
+		}
+		if err := raw.PinTemp(ud); err != nil {
+			return nil, err
+		}
+		if err := pool.SetInt(int64(slot), ud); err != nil {
+			return nil, err
+		}
+		if tsz > poolSizeWarning && m.node != nil {
+			m.node.Error(0, "Too many socket pool (%d)", tsz)
+		}
+		freeNode = &chunk.nodes[0]
+	}
+
+	var nextTok uint64
+	if freeNode.next != nil {
+		nextTok = freeNode.next.poolToken()
+	}
+	if err := pool.SetInt(1, runtime.LightUDToken(nextTok)); err != nil {
+		return nil, err
+	}
+	freeNode.next = nil
+	return freeNode, nil
+}
+
+// returnFreeNode detaches sb.head and pushes it onto the head of pool[1],
+// matching lua-socket.c:158-174.
+func returnFreeNode(s *moelua.State, pool *moelua.Table, sb *socketBuffer) error {
+	node := sb.head
+	if node == nil {
+		return nil
+	}
+	prevHead := decodePoolNode(s, pool, pool.GetInt(1))
+	if err := pool.SetInt(1, runtime.LightUDToken(node.poolToken())); err != nil {
+		return err
+	}
+	sb.offset = 0
+	sb.head = node.next
+	if sb.head == nil {
+		sb.tail = nil
+	}
+	node.msg = nil
+	node.sz = 0
+	node.next = prevHead
+	return nil
+}
+
+func (sb *socketBuffer) clear(s *moelua.State, pool *moelua.Table) error {
+	for sb.head != nil {
+		if err := returnFreeNode(s, pool, sb); err != nil {
+			return err
+		}
+	}
 	sb.offset = 0
 	sb.size = 0
+	return nil
 }
 
-func (sb *socketBuffer) popFrontChunk() {
-	sb.chunks[sb.head] = nil
-	sb.head++
-	sb.offset = 0
-	if sb.head >= len(sb.chunks) {
-		sb.chunks = sb.chunks[:0]
-		sb.head = 0
-	} else if sb.head >= 64 && sb.head*2 >= len(sb.chunks) {
-		n := copy(sb.chunks, sb.chunks[sb.head:])
-		clear(sb.chunks[n:])
-		sb.chunks = sb.chunks[:n]
-		sb.head = 0
-	}
-}
-
-func (sb *socketBuffer) popBytes(sz int, skip int) []byte {
-	if sz <= 0 || sb.size < sz {
+// peekBytes returns the next (sz - skip) bytes without mutating sb so that an
+// OOM error while creating the Lua string leaves sb completely intact.
+func (sb *socketBuffer) peekBytes(sz int, skip int) []byte {
+	if sz <= 0 || sb.size < sz || sb.head == nil {
 		return nil
 	}
 	want := sz - skip
-	if want < 0 {
-		want = 0
+	if want <= 0 {
+		return nil
 	}
-	// Fast path: single chunk covers the entire pop without extra allocation.
-	if sb.head < len(sb.chunks) {
-		cur := sb.chunks[sb.head]
-		avail := len(cur) - sb.offset
-		if avail >= sz {
-			res := cur[sb.offset : sb.offset+want]
-			sb.offset += sz
-			if sb.offset == len(cur) {
-				sb.popFrontChunk()
-			}
-			sb.size -= sz
-			return res
-		}
+	cur := sb.head
+	avail := cur.sz - sb.offset
+	if avail >= sz {
+		return cur.msg[sb.offset : sb.offset+want]
 	}
-
 	out := make([]byte, 0, want)
-	rem := sz
-	for rem > 0 && sb.head < len(sb.chunks) {
-		cur := sb.chunks[sb.head]
-		avail := len(cur) - sb.offset
-		if avail >= rem {
-			take := rem
-			if len(out) < want {
-				copyN := min(take, want-len(out))
-				out = append(out, cur[sb.offset:sb.offset+copyN]...)
-			}
-			sb.offset += take
-			if sb.offset == len(cur) {
-				sb.popFrontChunk()
-			}
-			rem = 0
-		} else {
-			if len(out) < want {
-				copyN := min(avail, want-len(out))
-				out = append(out, cur[sb.offset:sb.offset+copyN]...)
-			}
-			sb.popFrontChunk()
-			rem -= avail
+	off := sb.offset
+	rem := want
+	for rem > 0 && cur != nil {
+		chunk := cur.msg[off:cur.sz]
+		if len(chunk) >= rem {
+			out = append(out, chunk[:rem]...)
+			break
 		}
+		out = append(out, chunk...)
+		rem -= len(chunk)
+		cur = cur.next
+		off = 0
 	}
-	sb.size -= sz
 	return out
 }
 
-func (sb *socketBuffer) readAll() []byte {
-	if sb.size == 0 {
-		return nil
-	}
-	// Single-chunk fast path.
-	if sb.head+1 == len(sb.chunks) {
-		out := sb.chunks[sb.head][sb.offset:]
-		sb.clear()
-		return out
-	}
-	out := make([]byte, 0, sb.size)
-	for i := sb.head; i < len(sb.chunks); i++ {
-		if i == sb.head {
-			out = append(out, sb.chunks[i][sb.offset:]...)
-		} else {
-			out = append(out, sb.chunks[i]...)
+// consumeBytes advances sb by sz bytes and returns exhausted nodes to pool[1]
+// in exact FIFO order (matching lua-socket.c:pop_lstring + return_free_node).
+func (sb *socketBuffer) consumeBytes(s *moelua.State, pool *moelua.Table, sz int) error {
+	rem := sz
+	for rem > 0 && sb.head != nil {
+		avail := sb.head.sz - sb.offset
+		if avail > rem {
+			sb.offset += rem
+			rem = 0
+			break
+		}
+		rem -= avail
+		if err := returnFreeNode(s, pool, sb); err != nil {
+			return err
 		}
 	}
-	sb.clear()
+	sb.size -= sz
+	return nil
+}
+
+// peekAll returns all unread bytes without mutating sb.
+func (sb *socketBuffer) peekAll() []byte {
+	if sb.size == 0 || sb.head == nil {
+		return nil
+	}
+	if sb.head.next == nil {
+		return sb.head.msg[sb.offset:sb.head.sz]
+	}
+	out := make([]byte, 0, sb.size)
+	for cur, off := sb.head, sb.offset; cur != nil; cur, off = cur.next, 0 {
+		out = append(out, cur.msg[off:cur.sz]...)
+	}
 	return out
 }
 
 func (sb *socketBuffer) findSep(sep []byte) int {
-	seplen := len(sep)
-	if seplen == 0 {
-		// Match lua-socket.c:lreadline: empty separator matches at offset 0.
-		return 0
-	}
-	if sb.size < seplen || sb.head >= len(sb.chunks) {
+	if sb.head == nil {
+		// Match lua-socket.c:345: empty buffer returns nil even for empty sep.
 		return -1
 	}
-	// Fast path: single chunk.
-	if sb.head+1 == len(sb.chunks) {
-		return bytes.Index(sb.chunks[sb.head][sb.offset:], sep)
+	seplen := len(sep)
+	if seplen == 0 {
+		return 0
 	}
-	// Cross-chunk scan without copying.
-	ci := sb.head
+	if sb.size < seplen {
+		return -1
+	}
+	if sb.head.next == nil {
+		return bytes.Index(sb.head.msg[sb.offset:sb.head.sz], sep)
+	}
+	cur := sb.head
 	off := sb.offset
 	maxPos := sb.size - seplen
-	for pos := 0; pos <= maxPos; pos++ {
-		if sb.matchAt(ci, off, sep) {
+	for pos := 0; pos <= maxPos && cur != nil; pos++ {
+		for cur != nil && off >= cur.sz {
+			cur = cur.next
+			off = 0
+		}
+		if cur == nil {
+			break
+		}
+		if matchAtNode(cur, off, sep) {
 			return pos
 		}
 		off++
-		if off >= len(sb.chunks[ci]) {
-			ci++
+		for cur != nil && off >= cur.sz {
+			cur = cur.next
 			off = 0
 		}
 	}
 	return -1
 }
 
-func (sb *socketBuffer) matchAt(ci, off int, sep []byte) bool {
+func matchAtNode(cur *bufferNode, off int, sep []byte) bool {
 	rem := sep
 	for len(rem) > 0 {
-		if ci >= len(sb.chunks) {
+		if cur == nil {
 			return false
 		}
-		avail := sb.chunks[ci][off:]
+		avail := cur.msg[off:cur.sz]
 		if len(avail) >= len(rem) {
 			return bytes.Equal(avail[:len(rem)], rem)
 		}
-		if !bytes.Equal(avail, rem[:len(avail)]) {
+		if len(avail) > 0 && !bytes.Equal(avail, rem[:len(avail)]) {
 			return false
 		}
 		rem = rem[len(avail):]
-		ci++
+		cur = cur.next
 		off = 0
 	}
 	return true
 }
 
 func checkSocketBuffer(s *moelua.State, args []moelua.Value) (*socketBuffer, error) {
-	if len(args) == 0 || !args[0].IsUserdata() {
-		return nil, errors.New("need buffer object at param 1")
-	}
-	buf, ok := s.CheckUserdata[*socketBuffer](args[0], metaSocketBuffer)
-	if !ok {
+	buf, err := s.CheckUserdata[*socketBuffer](args, 1, metaSocketBuffer)
+	if err != nil || buf == nil {
 		return nil, errors.New("need buffer object at param 1")
 	}
 	return buf, nil
 }
 
 func (m *manager) lNewBuffer(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
-	mt, _ := s.NewMetatable(metaSocketBuffer)
+	mt, _, err := s.NewMetatable(metaSocketBuffer)
+	if err != nil {
+		return nil, err
+	}
 	ud, err := s.NewUserdataWithMeta(&socketBuffer{}, mt)
 	if err != nil {
 		return nil, err
@@ -199,30 +376,62 @@ func (m *manager) lPushBuffer(s *moelua.State, args []moelua.Value) ([]moelua.Va
 	if err != nil {
 		return nil, err
 	}
-	if len(args) < 4 {
-		return nil, errors.New("push requires (buffer, pool, msg, size)")
+	if _, err := s.CheckType(args, 2, moelua.TypeTable); err != nil {
+		return nil, err
 	}
-	if !args[1].IsTable() {
-		return nil, errors.New("bad argument #2 to 'push' (table expected)")
+	if len(args) < 3 {
+		return nil, errors.New("need message block at param 3")
 	}
 	tok, ok := runtime.ExtractToken(args[2])
 	if !ok || tok == 0 {
 		return nil, errors.New("need message block at param 3")
 	}
-	szVal, ok := checkInt(args[3])
-	if !ok || szVal < 0 {
-		return nil, errors.New("bad argument #4 to 'push' (non-negative integer expected)")
+	szVal, err := s.CheckInteger(args, 4)
+	if err != nil {
+		return nil, err
+	}
+	if szVal < 0 {
+		return nil, s.ArgError(4, "non-negative integer expected")
 	}
 	sz := int(szVal)
+	borrowed, ok := m.node.Msgs().Borrow(tok)
+	if !ok {
+		return nil, errors.New("invalid or freed message block at param 3")
+	}
+	if sz > len(borrowed) {
+		return nil, s.ArgError(4, "message size exceeds buffer length")
+	}
+
+	pool := s.TableOf(args[1])
+	node, err := m.popFreeNode(s, pool)
+	if err != nil {
+		return nil, err
+	}
 	data, ok := m.node.Msgs().Take(tok)
 	if !ok {
+		// Return node back to pool[1] if token was concurrently consumed.
+		prevHead := decodePoolNode(s, pool, pool.GetInt(1))
+		node.next = prevHead
+		_ = pool.SetInt(1, runtime.LightUDToken(node.poolToken()))
 		return nil, errors.New("invalid or freed message block at param 3")
 	}
 	if sz < len(data) {
 		data = data[:sz]
 	}
-	total := sb.push(data)
-	return []moelua.Value{moelua.Int(int64(total))}, nil
+
+	// Always enqueue the node (including sz == 0), matching lua-socket.c:139-150.
+	node.msg = data
+	node.sz = sz
+	node.next = nil
+	if sb.head == nil {
+		sb.head = node
+		sb.tail = node
+	} else {
+		sb.tail.next = node
+		sb.tail = node
+	}
+	sb.size += sz
+	return []moelua.Value{moelua.Int(int64(sb.size))}, nil
 }
 
 func (m *manager) lPopBuffer(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
@@ -230,19 +439,30 @@ func (m *manager) lPopBuffer(s *moelua.State, args []moelua.Value) ([]moelua.Val
 	if err != nil {
 		return nil, err
 	}
-	if len(args) < 3 || !args[1].IsTable() {
-		return nil, errors.New("pop requires (buffer, pool, sz)")
+	if _, err := s.CheckType(args, 2, moelua.TypeTable); err != nil {
+		return nil, err
 	}
-	szVal, ok := checkInt(args[2])
-	if !ok || szVal < 0 {
-		return nil, errors.New("bad argument #3 to 'pop' (non-negative integer expected)")
+	szVal, err := s.CheckInteger(args, 3)
+	if err != nil {
+		return nil, err
+	}
+	if szVal < 0 {
+		return nil, s.ArgError(3, "non-negative integer expected")
 	}
 	sz := int(szVal)
 	if sb.size < sz || sz == 0 {
 		return []moelua.Value{moelua.Nil(), moelua.Int(int64(sb.size))}, nil
 	}
-	out := sb.popBytes(sz, 0)
-	return []moelua.Value{s.String(string(out)), moelua.Int(int64(sb.size))}, nil
+	out := sb.peekBytes(sz, 0)
+	sv, err := s.NewString(string(out))
+	if err != nil {
+		return nil, err
+	}
+	pool := s.TableOf(args[1])
+	if err := sb.consumeBytes(s, pool, sz); err != nil {
+		return nil, err
+	}
+	return []moelua.Value{sv, moelua.Int(int64(sb.size))}, nil
 }
 
 func (m *manager) lClearBuffer(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
@@ -253,7 +473,12 @@ func (m *manager) lClearBuffer(s *moelua.State, args []moelua.Value) ([]moelua.V
 	if err != nil {
 		return nil, err
 	}
-	sb.clear()
+	if _, err := s.CheckType(args, 2, moelua.TypeTable); err != nil {
+		return nil, err
+	}
+	if err := sb.clear(s, s.TableOf(args[1])); err != nil {
+		return nil, err
+	}
 	return nil, nil
 }
 
@@ -262,16 +487,60 @@ func (m *manager) lReadAll(s *moelua.State, args []moelua.Value) ([]moelua.Value
 	if err != nil {
 		return nil, err
 	}
-	out := sb.readAll()
-	return []moelua.Value{s.String(string(out))}, nil
+	if _, err := s.CheckType(args, 2, moelua.TypeTable); err != nil {
+		return nil, err
+	}
+	out := sb.peekAll()
+	sv, err := s.NewString(string(out))
+	if err != nil {
+		return nil, err
+	}
+	if err := sb.clear(s, s.TableOf(args[1])); err != nil {
+		return nil, err
+	}
+	return []moelua.Value{sv}, nil
 }
 
-func (m *manager) lDrop(_ *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
-	if len(args) < 2 {
-		return nil, errors.New("drop requires (msg, sz)")
+func (m *manager) lDrop(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+	szVal, err := s.CheckInteger(args, 2)
+	if err != nil {
+		return nil, err
 	}
-	if tok, ok := runtime.ExtractToken(args[0]); ok && tok != 0 {
-		m.node.Msgs().Free(tok)
+	if szVal < 0 {
+		return nil, s.ArgError(2, "non-negative integer expected")
+	}
+	if len(args) == 0 || args[0].IsNil() {
+		if szVal > 0 {
+			return nil, s.ArgError(1, "null message buffer with non-zero size")
+		}
+		return nil, nil
+	}
+	if !args[0].IsLightUD() {
+		return nil, s.ArgError(1, "lightuserdata expected")
+	}
+	tok, ok := runtime.ExtractToken(args[0])
+	if !ok {
+		return nil, s.ArgError(1, "invalid lightuserdata token")
+	}
+	if tok == 0 {
+		if szVal > 0 {
+			return nil, s.ArgError(1, "null message buffer with non-zero size")
+		}
+		return nil, nil
+	}
+	kind, _, _ := runtime.SplitToken(tok)
+	if kind != runtime.KindMsgBuf {
+		return nil, s.ArgError(1, "invalid lightuserdata token")
+	}
+	buf, ok := m.node.Msgs().Borrow(tok)
+	if !ok {
+		return nil, s.ArgError(1, "invalid or freed message buffer")
+	}
+	if szVal > int64(len(buf)) {
+		return nil, s.ArgError(2, "message size exceeds buffer length")
+	}
+	if !m.node.Msgs().Free(tok) {
+		return nil, s.ArgError(1, "invalid or freed message buffer")
 	}
 	return nil, nil
 }
@@ -281,13 +550,10 @@ func (m *manager) lReadLine(s *moelua.State, args []moelua.Value) ([]moelua.Valu
 	if err != nil {
 		return nil, err
 	}
-	if len(args) < 3 {
-		return nil, errors.New("readline requires (buffer, pool_or_nil, sep)")
-	}
-	checkOnly := !args[1].IsTable()
-	sep, ok := s.ToString(args[2])
-	if !ok {
-		return nil, errors.New("bad argument #3 to 'readline' (string expected)")
+	checkOnly := len(args) < 2 || !args[1].IsTable()
+	sep, err := s.CheckString(args, 3)
+	if err != nil {
+		return nil, err
 	}
 	pos := sb.findSep([]byte(sep))
 	if pos < 0 {
@@ -296,32 +562,46 @@ func (m *manager) lReadLine(s *moelua.State, args []moelua.Value) ([]moelua.Valu
 	if checkOnly {
 		return []moelua.Value{moelua.Bool(true)}, nil
 	}
+	pool := s.TableOf(args[1])
 	if len(sep) == 0 {
-		return []moelua.Value{s.String("")}, nil
+		// Match lua-socket.c:177-188, 354: pop_lstring(L, sb, 0, 0) pushes ""
+		// and returns the head node to pool when head has 0 unread bytes left.
+		sv, err := s.NewString("")
+		if err != nil {
+			return nil, err
+		}
+		if sb.head != nil && sb.head.sz-sb.offset == 0 {
+			if err := returnFreeNode(s, pool, sb); err != nil {
+				return nil, err
+			}
+		}
+		return []moelua.Value{sv}, nil
 	}
-	out := sb.popBytes(pos+len(sep), len(sep))
-	return []moelua.Value{s.String(string(out))}, nil
+	total := pos + len(sep)
+	out := sb.peekBytes(total, len(sep))
+	sv, err := s.NewString(string(out))
+	if err != nil {
+		return nil, err
+	}
+	if err := sb.consumeBytes(s, pool, total); err != nil {
+		return nil, err
+	}
+	return []moelua.Value{sv}, nil
 }
 
 func (m *manager) lStr2P(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
-	if len(args) < 1 {
-		return nil, errors.New("bad argument #1 to 'str2p' (string expected)")
-	}
-	str, ok := s.ToString(args[0])
-	if !ok {
-		return nil, errors.New("bad argument #1 to 'str2p' (string expected)")
+	str, err := s.CheckString(args, 1)
+	if err != nil {
+		return nil, err
 	}
 	tok := m.node.Msgs().AllocCopy([]byte(str))
 	return []moelua.Value{runtime.LightUDToken(tok), moelua.Int(int64(len(str)))}, nil
 }
 
 func (m *manager) lHeader(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
-	if len(args) < 1 {
-		return nil, errors.New("bad argument #1 to 'header' (string expected)")
-	}
-	str, ok := s.ToString(args[0])
-	if !ok {
-		return nil, errors.New("bad argument #1 to 'header' (string expected)")
+	str, err := s.CheckString(args, 1)
+	if err != nil {
+		return nil, err
 	}
 	if len(str) < 1 || len(str) > 4 {
 		return nil, fmt.Errorf("Invalid read %s", str)

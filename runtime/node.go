@@ -143,6 +143,9 @@ func (a *Actor) destroy() {
 		a.node.dropMessage(a.handle, m)
 	})
 	if !a.reserved {
+		a.node.liveMu.Lock()
+		delete(a.node.liveActors, a)
+		a.node.liveMu.Unlock()
 		a.node.decActiveActors()
 	}
 }
@@ -249,6 +252,8 @@ type Node struct {
 	profileDef  bool
 
 	activeActors atomic.Int64
+	liveMu       sync.Mutex
+	liveActors   map[*Actor]struct{}
 	zeroMu       sync.Mutex
 	zeroCh       chan struct{}
 	zeroClosed   bool
@@ -264,16 +269,48 @@ type Node struct {
 	closeCh    chan struct{}
 }
 
+const maxSkynetThreads = 1024
+
+// parseDecimalPrefixInt matches C strtol(str, NULL, 10) used by Skynet's optint
+// and cmd_timeout (skynet_main.c:20-30, skynet_server.c:394-400): skip leading
+// ASCII whitespace, accept an optional sign followed by base-10 digits (stopping
+// at NUL or any non-digit), and return 0 when no digits are present (clamping
+// overflow to int64 bounds).
+func parseDecimalPrefixInt(s string) int {
+	s = strings.TrimLeft(s, " \t\n\v\f\r")
+	if len(s) == 0 {
+		return 0
+	}
+	i := 0
+	if s[0] == '+' || s[0] == '-' {
+		i = 1
+	}
+	startDigits := i
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	if i == startDigits {
+		return 0
+	}
+	v, err := strconv.ParseInt(s[:i], 10, 64)
+	if err != nil && !errors.Is(err, strconv.ErrRange) {
+		return 0
+	}
+	return int(v)
+}
+
+func defaultWorkerThreads() int {
+	n := stdruntime.GOMAXPROCS(0)
+	if n < 4 {
+		return 4
+	}
+	return n
+}
+
 // NewNode constructs and starts a spacenet Node (logger, timer, worker pool,
 // monitor, and opt-in plugins) without launching bootstrap yet. Call Start or
 // Launch to start services.
 func NewNode(cfg Config) (*Node, error) {
-	if cfg.Threads <= 0 {
-		cfg.Threads = stdruntime.GOMAXPROCS(0)
-		if cfg.Threads < 4 {
-			cfg.Threads = 4
-		}
-	}
 	if cfg.MonitorInterval <= 0 {
 		cfg.MonitorInterval = 5 * time.Second
 	}
@@ -302,42 +339,61 @@ func NewNode(cfg Config) (*Node, error) {
 	for k, v := range cfg.Env {
 		envMap[k] = v
 	}
-	if cfg.ThreadsSet || envMap["thread"] == "" {
+
+	// Resolve thread & harbor matching Skynet optint (skynet_main.c:20-30, 160-167):
+	// explicit WithThreads / WithHarbor override env and write canonical text;
+	// otherwise env values are parsed as base-10 prefixes while keeping original
+	// GETENV text intact (e.g. "2.0", "007", " 2").
+	if tStr, ok := envMap["thread"]; ok && !cfg.ThreadsSet {
+		th := parseDecimalPrefixInt(tStr)
+		if th < 1 || th > maxSkynetThreads {
+			return nil, fmt.Errorf("Invalid thread %d , should be in [1,%d]", th, maxSkynetThreads)
+		}
+		cfg.Threads = th
+	} else {
+		if cfg.Threads <= 0 {
+			cfg.Threads = defaultWorkerThreads()
+		}
 		envMap["thread"] = strconv.Itoa(cfg.Threads)
 	}
-	if cfg.HarborSet || envMap["harbor"] == "" {
+
+	if hStr, ok := envMap["harbor"]; ok && !cfg.HarborSet {
+		cfg.Harbor = uint8(parseDecimalPrefixInt(hStr))
+	} else {
 		envMap["harbor"] = strconv.Itoa(int(cfg.Harbor))
 	}
+
 	if cfg.BootstrapSet || envMap["bootstrap"] == "" {
 		envMap["bootstrap"] = cfg.Bootstrap
 	}
+	// Match Skynet optboolean("profile", 1) (skynet_main.c:32-40, 171):
+	// unset defaults to "true" (enabled); explicit values enable only exact "true".
 	profileDef := true
 	if v, ok := envMap["profile"]; ok {
-		if v == "false" || v == "0" {
-			profileDef = false
-		}
+		profileDef = trimCString(v) == "true"
 	} else {
 		envMap["profile"] = "true"
 	}
 
 	n := &Node{
-		cfg:        cfg,
-		handles:    NewHandleRegistry(cfg.Harbor),
-		globalQ:    NewGlobalQueue(),
-		msgs:       NewMsgRegistry(),
-		objs:       NewObjRegistry(),
-		vfs:        vfs,
-		cache:      cache,
-		env:        envMap,
+		cfg:          cfg,
+		handles:      NewHandleRegistry(cfg.Harbor),
+		globalQ:      NewGlobalQueue(),
+		msgs:         NewMsgRegistry(),
+		objs:         NewObjRegistry(),
+		vfs:          vfs,
+		cache:        cache,
+		env:          envMap,
 		services:     make(map[string]ServiceFactory),
 		ext:          make(map[string]any),
 		dropHandlers: make(map[uint8]func(*Message)),
 		logOutput:    cfg.LogOutput,
-		profileDef: profileDef,
-		zeroCh:     make(chan struct{}),
-		stopMonCh:  make(chan struct{}),
-		monDoneCh:  make(chan struct{}),
-		closeCh:    make(chan struct{}),
+		profileDef:   profileDef,
+		liveActors:   make(map[*Actor]struct{}),
+		zeroCh:       make(chan struct{}),
+		stopMonCh:    make(chan struct{}),
+		monDoneCh:    make(chan struct{}),
+		closeCh:      make(chan struct{}),
 	}
 
 	n.services["logger"] = newLoggerService
@@ -428,7 +484,7 @@ func (n *Node) Output() io.Writer {
 	}
 	return os.Stdout
 }
-func (n *Node) ActiveActors() int64      { return n.activeActors.Load() }
+func (n *Node) ActiveActors() int64 { return n.activeActors.Load() }
 
 // MemoryInfo returns the last recorded Lua VM memory usage (in bytes) for every
 // live actor in the Node that has reported memory usage.
@@ -568,9 +624,8 @@ func (n *Node) Wait(ctx context.Context) error {
 }
 
 // Abort retires all non-reserved actors, looping until no actors spawned during
-// teardown remain (matching skynet_handle_retireall).
+// teardown remain (matching skynet_handle_retireall). It does not send SIG0.
 func (n *Node) Abort() {
-	closing := n.closed.Load()
 	for {
 		actors := n.handles.RetireAll(false)
 		if len(actors) == 0 {
@@ -578,9 +633,6 @@ func (n *Node) Abort() {
 		}
 		for _, a := range actors {
 			a.retired.Store(true)
-			if closing {
-				a.sig0Flag.Store(true)
-			}
 			a.killCancel()
 			a.Release()
 		}
@@ -607,6 +659,16 @@ func (n *Node) Close() error {
 
 		// Retire all non-reserved actors and cancel their contexts.
 		n.Abort()
+
+		// Deliver a single SIG0 interrupt to every still-live non-reserved actor,
+		// including actors already retired by a prior Abort() call whose Lua VM or
+		// sharetable.matrix child VM is still executing in a worker goroutine.
+		n.liveMu.Lock()
+		for a := range n.liveActors {
+			a.sig0Flag.Store(true)
+			a.killCancel()
+		}
+		n.liveMu.Unlock()
 
 		// Close contribs in reverse dependency order so sockets/IO unblock.
 		for i := len(n.contribClosers) - 1; i >= 0; i-- {
@@ -681,6 +743,7 @@ func (n *Node) launchInternal(serviceName, param string, reserved bool) (uint32,
 		killCancel: killCancel,
 	}
 	actor.ref.Store(2) // 1 for HandleRegistry + 1 for this launch call
+	actor.cpuStartNS.Store(-1)
 	actor.profile.Store(n.profileDef)
 
 	n.lifeMu.RLock()
@@ -693,6 +756,9 @@ func (n *Node) launchInternal(serviceName, param string, reserved bool) (uint32,
 	actor.queue = NewMailbox(handle)
 	if !reserved {
 		n.incActiveActors()
+		n.liveMu.Lock()
+		n.liveActors[actor] = struct{}{}
+		n.liveMu.Unlock()
 	}
 	n.lifeMu.RUnlock()
 
@@ -951,10 +1017,7 @@ func (n *Node) SendNameWithPayload(ctx *Actor, source uint32, addr string, msgTy
 func (n *Node) Command(actor *Actor, cmd, param string) (string, bool) {
 	switch cmd {
 	case "TIMEOUT":
-		ti, err := strconv.Atoi(strings.TrimSpace(param))
-		if err != nil {
-			return "", false
-		}
+		ti := int(int32(parseDecimalPrefixInt(param)))
 		session := actor.NewSession()
 		n.timer.Timeout(actor.handle, session, ti)
 		return strconv.Itoa(int(session)), true
@@ -1084,7 +1147,7 @@ func (n *Node) Command(actor *Actor, cmd, param string) (string, bool) {
 		case "time":
 			if actor.profile.Load() {
 				start := actor.cpuStartNS.Load()
-				if start > 0 {
+				if start >= 0 {
 					diff := threadCPUTimeNS() - start
 					if diff < 0 {
 						diff = 0
@@ -1244,7 +1307,7 @@ func (n *Node) dispatchQueue(mon *workerMonitor, q *Mailbox, weight int) *Mailbo
 			if cost > 0 {
 				actor.cpuCostNS.Add(cost)
 			}
-			actor.cpuStartNS.Store(0)
+			actor.cpuStartNS.Store(-1)
 		} else {
 			_ = actor.handler.Dispatch(actor, &msg)
 		}
@@ -1373,6 +1436,7 @@ func (n *Node) getBridgeActor() (*Actor, *goBridgeService, error) {
 		killCancel: killCancel,
 	}
 	actor.ref.Store(2) // 1 for HandleRegistry + 1 for n.bridgeActor
+	actor.cpuStartNS.Store(-1)
 	handle := n.handles.Register(actor)
 	actor.queue = NewMailbox(handle)
 	actor.initDone.Store(true)

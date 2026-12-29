@@ -117,6 +117,16 @@ func (q *netpackQueue) pushMore(fd int, buf []byte) {
 	}
 }
 
+const (
+	npUpvalData    = 1
+	npUpvalMore    = 2
+	npUpvalError   = 3
+	npUpvalOpen    = 4
+	npUpvalClose   = 5
+	npUpvalWarning = 6
+	npUpvalInit    = 7
+)
+
 func preloadNetpack(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 	actor, err := runtime.ActorFromState(s)
 	if err != nil {
@@ -124,13 +134,27 @@ func preloadNetpack(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 	}
 	node := actor.Node()
 
-	tbl := s.NewTable(0, 6)
-	_ = tbl.SetString("pop", s.NewFunc("netpack.pop", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+	raw := s.Raw()
+	mark := raw.PinTempMark()
+	defer raw.UnpinTemp(mark)
+
+	tbl, err := s.NewTable(0, 6)
+	if err != nil {
+		return nil, err
+	}
+	if err := raw.PinTemp(tbl.Value()); err != nil {
+		return nil, err
+	}
+
+	popFn, err := s.NewFunc("netpack.pop", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 		if len(args) == 0 || args[0].IsNil() {
 			return nil, nil
 		}
-		q, ok := st.CheckUserdata[*netpackQueue](args[0], metaNetpackQueue)
-		if !ok {
+		q, ok, err := st.TestUserdata[*netpackQueue](args[0], metaNetpackQueue)
+		if err != nil {
+			return nil, err
+		}
+		if !ok || q == nil {
 			return nil, nil
 		}
 		item, ok := q.pop()
@@ -143,54 +167,98 @@ func preloadNetpack(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 			runtime.LightUDToken(tok),
 			moelua.Int(int64(len(item.data))),
 		}, nil
-	}))
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := tbl.SetString("pop", popFn); err != nil {
+		return nil, err
+	}
 
-	_ = tbl.SetString("clear", s.NewFunc("netpack.clear", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+	clearFn, err := s.NewFunc("netpack.clear", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 		if len(args) == 0 || args[0].IsNil() {
 			return nil, nil
 		}
-		if q, ok := st.CheckUserdata[*netpackQueue](args[0], metaNetpackQueue); ok {
+		q, ok, err := st.TestUserdata[*netpackQueue](args[0], metaNetpackQueue)
+		if err != nil {
+			return nil, err
+		}
+		if ok && q != nil {
 			q.clear()
 		}
 		return nil, nil
-	}))
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := tbl.SetString("clear", clearFn); err != nil {
+		return nil, err
+	}
 
-	_ = tbl.SetString("pack", s.NewFunc("netpack.pack", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+	packFn, err := s.NewFunc("netpack.pack", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 		if len(args) == 0 {
 			return nil, errors.New("netpack.pack requires payload")
 		}
 		var data []byte
 		if args[0].IsLightUD() {
-			if len(args) < 2 {
-				return nil, errors.New("netpack.pack(msg, sz) requires size")
+			szVal, err := st.CheckInteger(args, 2)
+			if err != nil {
+				return nil, err
 			}
-			szVal, ok := checkInt(args[1])
-			if !ok || szVal < 0 {
-				return nil, errors.New("bad argument #2 to 'pack' (non-negative integer expected)")
+			if szVal < 0 {
+				return nil, st.ArgError(2, "non-negative integer expected")
 			}
 			sz := int(szVal)
-			tok, _ := runtime.ExtractToken(args[0])
-			if tok != 0 {
-				if b, ok := node.Msgs().Borrow(tok); ok {
-					if sz <= len(b) {
-						data = b[:sz]
-					} else {
-						data = b
+			tok, ok := runtime.ExtractToken(args[0])
+			if !ok {
+				return nil, errors.New("invalid lightuserdata buffer")
+			}
+			if tok == 0 {
+				if sz > 0 {
+					return nil, st.ArgError(1, "null lightuserdata buffer with non-zero size")
+				}
+			} else {
+				kind, _, _ := runtime.SplitToken(tok)
+				switch kind {
+				case runtime.KindMsgBuf:
+					b, ok := node.Msgs().Borrow(tok)
+					if !ok {
+						return nil, st.ArgError(1, "invalid or freed message buffer")
 					}
-				} else if a, aerr := runtime.ActorFromState(st); aerr == nil {
-					if b, _, ok := a.Borrow().Read(tok); ok {
-						if sz <= len(b) {
-							data = b[:sz]
-						} else {
-							data = b
-						}
+					if sz > len(b) {
+						return nil, st.ArgError(2, "size exceeds buffer length")
 					}
+					data = b[:sz]
+				case runtime.KindDispatchSlot:
+					a, aerr := runtime.ActorFromState(st)
+					if aerr != nil {
+						return nil, aerr
+					}
+					b, _, ok := a.Borrow().Read(tok)
+					if !ok {
+						return nil, st.ArgError(1, "invalid or expired dispatch buffer")
+					}
+					if sz > len(b) {
+						return nil, st.ArgError(2, "size exceeds buffer length")
+					}
+					data = b[:sz]
+				case runtime.KindMulticastBuf:
+					b, ok := node.Objs().BorrowReadOnly(tok)
+					if !ok {
+						return nil, st.ArgError(1, "invalid or freed multicast buffer")
+					}
+					if sz > len(b) {
+						return nil, st.ArgError(2, "size exceeds buffer length")
+					}
+					data = b[:sz]
+				default:
+					return nil, st.ArgError(1, "invalid lightuserdata token")
 				}
 			}
 		} else {
-			str, ok := st.ToString(args[0])
-			if !ok {
-				return nil, errors.New("bad argument #1 to 'pack' (string or lightuserdata expected)")
+			str, err := st.CheckString(args, 1)
+			if err != nil {
+				return nil, err
 			}
 			data = []byte(str)
 		}
@@ -202,42 +270,122 @@ func preloadNetpack(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 		copy(buf[2:], data)
 		tok := node.Msgs().Alloc(buf)
 		return []moelua.Value{runtime.LightUDToken(tok), moelua.Int(int64(len(buf)))}, nil
-	}))
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := tbl.SetString("pack", packFn); err != nil {
+		return nil, err
+	}
 
 	// CRITICAL Skynet contract: netpack.tostring(msg, sz) FREES msg (unlike skynet.tostring).
-	_ = tbl.SetString("tostring", s.NewFunc("netpack.tostring", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
-		if len(args) < 2 {
-			return nil, errors.New("netpack.tostring requires (msg, sz)")
+	tostringFn, err := s.NewFunc("netpack.tostring", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+		szVal, err := st.CheckInteger(args, 2)
+		if err != nil {
+			return nil, err
 		}
-		szVal, ok := checkInt(args[1])
-		if !ok || szVal < 0 {
-			return nil, errors.New("bad argument #2 to 'tostring' (non-negative integer expected)")
+		if szVal < 0 {
+			return nil, st.ArgError(2, "non-negative integer expected")
 		}
 		sz := int(szVal)
+		if len(args) == 0 || args[0].IsNil() {
+			if sz > 0 {
+				return nil, st.ArgError(1, "null lightuserdata buffer with non-zero size")
+			}
+			sv, serr := st.NewString("")
+			if serr != nil {
+				return nil, serr
+			}
+			return []moelua.Value{sv}, nil
+		}
+		if !args[0].IsLightUD() {
+			if sz > 0 {
+				return nil, st.ArgError(1, "lightuserdata expected")
+			}
+			sv, serr := st.NewString("")
+			if serr != nil {
+				return nil, serr
+			}
+			return []moelua.Value{sv}, nil
+		}
 		tok, ok := runtime.ExtractToken(args[0])
-		if !ok || tok == 0 {
-			return []moelua.Value{st.String("")}, nil
+		if !ok {
+			return nil, st.ArgError(1, "invalid lightuserdata token")
 		}
-		if data, ok := node.Msgs().Take(tok); ok {
-			if sz <= len(data) {
-				data = data[:sz]
+		if tok == 0 {
+			if sz > 0 {
+				return nil, st.ArgError(1, "null lightuserdata buffer with non-zero size")
 			}
-			return []moelua.Value{st.String(string(data))}, nil
-		}
-		if a, aerr := runtime.ActorFromState(st); aerr == nil {
-			if data, _, ok := a.Borrow().Read(tok); ok {
-				if sz <= len(data) {
-					data = data[:sz]
-				}
-				return []moelua.Value{st.String(string(data))}, nil
+			sv, serr := st.NewString("")
+			if serr != nil {
+				return nil, serr
 			}
+			return []moelua.Value{sv}, nil
 		}
-		return []moelua.Value{st.String("")}, nil
-	}))
+		kind, _, _ := runtime.SplitToken(tok)
+		switch kind {
+		case runtime.KindMsgBuf:
+			data, ok := node.Msgs().Borrow(tok)
+			if !ok {
+				return nil, st.ArgError(1, "invalid or freed message buffer")
+			}
+			if sz > len(data) {
+				return nil, st.ArgError(2, "size exceeds buffer length")
+			}
+			sv, serr := st.NewString(string(data[:sz]))
+			if serr != nil {
+				return nil, serr
+			}
+			node.Msgs().Free(tok)
+			return []moelua.Value{sv}, nil
+		case runtime.KindDispatchSlot:
+			a, aerr := runtime.ActorFromState(st)
+			if aerr != nil {
+				return nil, aerr
+			}
+			data, _, ok := a.Borrow().Read(tok)
+			if !ok {
+				return nil, st.ArgError(1, "invalid or expired dispatch buffer")
+			}
+			if sz > len(data) {
+				return nil, st.ArgError(2, "size exceeds buffer length")
+			}
+			sv, serr := st.NewString(string(data[:sz]))
+			if serr != nil {
+				return nil, serr
+			}
+			return []moelua.Value{sv}, nil
+		default:
+			return nil, st.ArgError(1, "invalid lightuserdata token")
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := tbl.SetString("tostring", tostringFn); err != nil {
+		return nil, err
+	}
 
-	_ = tbl.SetString("filter", s.NewFunc("netpack.filter", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
-		if len(args) < 3 {
+	// Pre-allocate the 7 event type strings as explicit upvalues matching lua-netpack.c:484-492.
+	typeNames := []string{"data", "more", "error", "open", "close", "warning", "init"}
+	typeVals := make([]moelua.Value, len(typeNames))
+	for i, name := range typeNames {
+		v, serr := s.NewString(name)
+		if serr != nil {
+			return nil, serr
+		}
+		if err := raw.PinTemp(v); err != nil {
+			return nil, err
+		}
+		typeVals[i] = v
+	}
+
+	filterFn, err := s.NewFunc("netpack.filter", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+		if len(args) < 2 {
 			return nil, errors.New("netpack.filter requires (queue, msg, sz)")
+		}
+		if _, err := st.CheckInteger(args, 3); err != nil {
+			return nil, err
 		}
 		a, err := runtime.ActorFromState(st)
 		if err != nil {
@@ -248,21 +396,40 @@ func preloadNetpack(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 			return nil, err
 		}
 
+		stRaw := st.Raw()
+		fmark := stRaw.PinTempMark()
+		defer stRaw.UnpinTemp(fmark)
+
 		qVal := args[0]
 		var q *netpackQueue
 		if !qVal.IsNil() {
-			if existing, ok := st.CheckUserdata[*netpackQueue](qVal, metaNetpackQueue); ok {
+			existing, ok, uerr := st.TestUserdata[*netpackQueue](qVal, metaNetpackQueue)
+			if uerr != nil {
+				return nil, uerr
+			}
+			if ok {
 				q = existing
 			}
 		}
-		ensureQueue := func() *netpackQueue {
+		ensureQueue := func() (*netpackQueue, error) {
 			if q != nil {
-				return q
+				return q, nil
 			}
-			q = newNetpackQueue()
-			mt, _ := st.NewMetatable(metaNetpackQueue)
-			qVal, _ = st.NewUserdataWithMeta(q, mt)
-			return q
+			nq := newNetpackQueue()
+			mt, _, merr := st.NewMetatable(metaNetpackQueue)
+			if merr != nil {
+				return nil, merr
+			}
+			ud, uerr := st.NewUserdataWithMeta(nq, mt)
+			if uerr != nil {
+				return nil, uerr
+			}
+			if perr := stRaw.PinTemp(ud); perr != nil {
+				return nil, perr
+			}
+			q = nq
+			qVal = ud
+			return q, nil
 		}
 
 		switch ev.Type {
@@ -290,28 +457,41 @@ func preloadNetpack(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 				if len(buf) < need {
 					copy(uc.buf[uc.read:], buf)
 					uc.read += len(buf)
-					ensureQueue().uncomplete[fd] = uc
+					nq, qerr := ensureQueue()
+					if qerr != nil {
+						return nil, qerr
+					}
+					nq.uncomplete[fd] = uc
 					return []moelua.Value{qVal}, nil
 				}
 				copy(uc.buf[uc.read:], buf[:need])
 				buf = buf[need:]
 				if len(buf) == 0 {
+					dataTag, _ := st.Upvalue(npUpvalData)
 					tok := node.Msgs().Alloc(uc.buf)
 					return []moelua.Value{
 						qVal,
-						st.String("data"),
+						dataTag,
 						moelua.Int(int64(fd)),
 						runtime.LightUDToken(tok),
 						moelua.Int(int64(len(uc.buf))),
 					}, nil
 				}
-				nq := ensureQueue()
+				nq, qerr := ensureQueue()
+				if qerr != nil {
+					return nil, qerr
+				}
 				nq.pushOwned(fd, uc.buf)
 				nq.pushMore(fd, buf)
-				return []moelua.Value{qVal, st.String("more")}, nil
+				moreTag, _ := st.Upvalue(npUpvalMore)
+				return []moelua.Value{qVal, moreTag}, nil
 			}
 			if len(buf) == 1 {
-				ensureQueue().uncomplete[fd] = &netpackUncomplete{
+				nq, qerr := ensureQueue()
+				if qerr != nil {
+					return nil, qerr
+				}
+				nq.uncomplete[fd] = &netpackUncomplete{
 					fd:     fd,
 					read:   -1,
 					header: buf[0],
@@ -321,57 +501,87 @@ func preloadNetpack(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 			packSize := int(binary.BigEndian.Uint16(buf[:2]))
 			buf = buf[2:]
 			if len(buf) < packSize {
+				nq, qerr := ensureQueue()
+				if qerr != nil {
+					return nil, qerr
+				}
 				uc := &netpackUncomplete{
 					fd:   fd,
 					read: len(buf),
 					buf:  make([]byte, packSize),
 				}
 				copy(uc.buf, buf)
-				ensureQueue().uncomplete[fd] = uc
+				nq.uncomplete[fd] = uc
 				return []moelua.Value{qVal}, nil
 			}
 			if len(buf) == packSize {
-				// Single exact packet: ev.Data is already an owned per-event slice,
-				// so slice directly without an extra allocation/copy.
+				dataTag, _ := st.Upvalue(npUpvalData)
 				tok := node.Msgs().Alloc(buf)
 				return []moelua.Value{
 					qVal,
-					st.String("data"),
+					dataTag,
 					moelua.Int(int64(fd)),
 					runtime.LightUDToken(tok),
 					moelua.Int(int64(packSize)),
 				}, nil
 			}
-			nq := ensureQueue()
+			nq, qerr := ensureQueue()
+			if qerr != nil {
+				return nil, qerr
+			}
 			nq.push(fd, buf[:packSize])
 			nq.pushMore(fd, buf[packSize:])
-			return []moelua.Value{qVal, st.String("more")}, nil
+			moreTag, _ := st.Upvalue(npUpvalMore)
+			return []moelua.Value{qVal, moreTag}, nil
 
 		case SocketTypeConnect:
-			return []moelua.Value{qVal, st.String("init"), moelua.Int(int64(ev.ID)), st.String(ev.Text), moelua.Int(int64(ev.UD))}, nil
+			initTag, _ := st.Upvalue(npUpvalInit)
+			tv, serr := st.NewString(ev.Text)
+			if serr != nil {
+				return nil, serr
+			}
+			return []moelua.Value{qVal, initTag, moelua.Int(int64(ev.ID)), tv, moelua.Int(int64(ev.UD))}, nil
 
 		case SocketTypeClose:
 			if q != nil {
 				delete(q.uncomplete, ev.ID)
 			}
-			return []moelua.Value{qVal, st.String("close"), moelua.Int(int64(ev.ID))}, nil
+			closeTag, _ := st.Upvalue(npUpvalClose)
+			return []moelua.Value{qVal, closeTag, moelua.Int(int64(ev.ID))}, nil
 
 		case SocketTypeAccept:
-			return []moelua.Value{qVal, st.String("open"), moelua.Int(int64(ev.UD)), st.String(ev.Text)}, nil
+			openTag, _ := st.Upvalue(npUpvalOpen)
+			tv, serr := st.NewString(ev.Text)
+			if serr != nil {
+				return nil, serr
+			}
+			return []moelua.Value{qVal, openTag, moelua.Int(int64(ev.UD)), tv}, nil
 
 		case SocketTypeError:
 			if q != nil {
 				delete(q.uncomplete, ev.ID)
 			}
-			return []moelua.Value{qVal, st.String("error"), moelua.Int(int64(ev.ID)), st.String(ev.Text)}, nil
+			errTag, _ := st.Upvalue(npUpvalError)
+			tv, serr := st.NewString(ev.Text)
+			if serr != nil {
+				return nil, serr
+			}
+			return []moelua.Value{qVal, errTag, moelua.Int(int64(ev.ID)), tv}, nil
 
 		case SocketTypeWarning:
-			return []moelua.Value{qVal, st.String("warning"), moelua.Int(int64(ev.ID)), moelua.Int(int64(ev.UD))}, nil
+			warnTag, _ := st.Upvalue(npUpvalWarning)
+			return []moelua.Value{qVal, warnTag, moelua.Int(int64(ev.ID)), moelua.Int(int64(ev.UD))}, nil
 
 		default:
 			return []moelua.Value{qVal}, nil
 		}
-	}))
+	}, typeVals...)
+	if err != nil {
+		return nil, err
+	}
+	if err := tbl.SetString("filter", filterFn); err != nil {
+		return nil, err
+	}
 
 	return []moelua.Value{tbl.Value()}, nil
 }

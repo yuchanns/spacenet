@@ -737,28 +737,45 @@ func encodeProtoDef(pr *astProto, allTypes map[string]indexedType) ([]byte, erro
 }
 
 func preloadSprotoParser(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
-	tbl := s.NewTable(0, 2)
-	_ = tbl.SetString("parse", s.NewFunc("sprotoparser.parse", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
-		if len(args) < 1 {
-			return nil, fmt.Errorf("bad argument #1 to 'parse' (string expected)")
+	raw := s.Raw()
+	mark := raw.PinTempMark()
+	defer raw.UnpinTemp(mark)
+
+	tbl, err := s.NewTable(0, 2)
+	if err != nil {
+		return nil, err
+	}
+	if err := raw.PinTemp(tbl.Value()); err != nil {
+		return nil, err
+	}
+
+	parseFn, err := s.NewFunc("sprotoparser.parse", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+		text, err := st.CheckString(args, 1)
+		if err != nil {
+			return nil, err
 		}
-		text, ok := st.ToString(args[0])
-		if !ok {
-			return nil, fmt.Errorf("bad argument #1 to 'parse' (string expected)")
-		}
-		name := "=text"
-		if len(args) >= 2 && !args[1].IsNil() {
-			if n, ok := st.ToString(args[1]); ok {
-				name = n
-			}
+		name, err := st.OptString(args, 2, "=text")
+		if err != nil {
+			return nil, err
 		}
 		bin, err := Parse(text, name)
 		if err != nil {
 			return nil, err
 		}
-		return []moelua.Value{st.String(string(bin))}, nil
-	}))
-	_ = tbl.SetString("dump", s.NewFunc("sprotoparser.dump", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+		sv, err := st.NewString(string(bin))
+		if err != nil {
+			return nil, err
+		}
+		return []moelua.Value{sv}, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := tbl.SetString("parse", parseFn); err != nil {
+		return nil, err
+	}
+
+	dumpFn, err := s.NewFunc("sprotoparser.dump", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 		if len(args) < 1 {
 			return nil, nil
 		}
@@ -782,6 +799,12 @@ func preloadSprotoParser(s *moelua.State, _ []moelua.Value) ([]moelua.Value, err
 			fmt.Println(line.String())
 		}
 		return nil, nil
-	}))
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := tbl.SetString("dump", dumpFn); err != nil {
+		return nil, err
+	}
 	return []moelua.Value{tbl.Value()}, nil
 }

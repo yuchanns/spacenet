@@ -72,7 +72,10 @@ func (b *syncBuffer) String() string {
 }
 
 func jitSupported() bool {
-	s := moelua.New(moelua.WithJIT())
+	s, err := moelua.New(moelua.WithJIT())
+	if err != nil {
+		return false
+	}
 	defer s.Close()
 	return s.JITEnabled()
 }

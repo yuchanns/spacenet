@@ -134,6 +134,15 @@ spacenet.start(function()
 	local enc2 = server:write("ACK:TLS13")
 	assert(client:read(enc2) == "ACK:TLS13")
 
+	-- Match ltls.c lua_tolstring: numbers passed to write/set_ext_host_name coerce to strings
+	-- rather than being silently dropped; nil write drains cleanly.
+	local encNum = client:write(123)
+	local encStr = client:write("123")
+	assert(#encNum > 0 and #encStr > 0, "numeric write must produce encrypted bytes")
+	assert(server:read(encNum) .. server:read(encStr) == "123123", "numeric + string write mismatch")
+	assert(client:write(nil) == "", "nil write should drain empty string")
+	assert(client:set_ext_host_name(12345) == 1)
+
 	-- Corrupt record followed by trailing bytes must return an error promptly
 	-- rather than blocking forever waiting for bio.inBuf to drain.
 	local badRecord = "\x17\x03\x03\x00\x05BAD!!TRAILING_UNREAD_BYTES"
@@ -313,5 +322,86 @@ end)
 	}
 	if strings.Contains(logs.String(), "lua call [") {
 		t.Fatalf("tls cipher test errored:\n%s", logs.String())
+	}
+}
+
+// TestTLSSessionUserValueRetainsCtxAndGuards verifies Section 6:
+// - tlsSession userdata stores ssl_ctx in uservalue slot 1 (matching ltls.c:366)
+// - dropping external ctx reference + 2x GC preserves exact ctx identity via getuservalue/rawequal
+// - releasing session allows ctx collection; invalid method and double close behave cleanly
+func TestTLSSessionUserValueRetainsCtxAndGuards(t *testing.T) {
+	customFS := fstest.MapFS{
+		"service/tls_uv_test.lua": &fstest.MapFile{Data: []byte(`
+local spacenet = require "spacenet"
+local ltls = require "ltls.c"
+
+spacenet.start(function()
+	local weak = setmetatable({}, { __mode = "v" })
+	local sess
+	do
+		local ctx = ltls.newctx()
+		weak.ctx = ctx
+		sess = ltls.newtls("client", ctx, "localhost")
+		-- Verify uservalue 1 identity matches ctx before dropping local ref.
+		local uv1, ok1 = debug.getuservalue(sess, 1)
+		assert(ok1 and rawequal(uv1, ctx), "session uservalue 1 must match ctx")
+		-- Out-of-range uservalue slot 2 must not exist (ltls.c allocates 1 slot).
+		local _, ok2 = debug.getuservalue(sess, 2)
+		assert(not ok2, "session must have exactly 1 uservalue slot")
+		-- ssl_ctx itself has 0 uservalue slots.
+		local _, okCtxUV = debug.getuservalue(ctx, 1)
+		assert(not okCtxUV, "ssl_ctx must have 0 uservalue slots")
+	end
+
+	-- External ctx is now unreachable except via sess's uservalue slot 1.
+	collectgarbage("collect")
+	collectgarbage("collect")
+	assert(weak.ctx ~= nil, "ssl_ctx was collected while tls session still held it in uservalue 1")
+	local uvAfterGC = debug.getuservalue(sess, 1)
+	assert(rawequal(uvAfterGC, weak.ctx), "session uservalue 1 identity changed after GC")
+
+	-- Close re-entry is idempotent and invalid method errors cleanly.
+	sess:close()
+	sess:close()
+	local okBadMethod = pcall(ltls.newtls, "invalid_mode", weak.ctx)
+	assert(not okBadMethod, "invalid newtls method must error")
+
+	-- Dropping sess releases the final strong reference to ctx.
+	sess = nil
+	uvAfterGC = nil
+	collectgarbage("collect")
+	collectgarbage("collect")
+	assert(weak.ctx == nil, "ssl_ctx was not collected after releasing tls session")
+
+	spacenet.error("TLS_UV_OK")
+	spacenet.exit()
+end)
+`)},
+	}
+
+	logs := &syncBuf{}
+	node, err := spacenet.New(
+		spacenet.WithThreads(2),
+		spacenet.WithLogOutput(logs),
+		spacenet.WithContrib(tlsContrib.New()),
+		spacenet.WithFS(customFS),
+		spacenet.WithStart("tls_uv_test"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.Close()
+	if err := node.Start(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) && !strings.Contains(logs.String(), "TLS_UV_OK") {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !strings.Contains(logs.String(), "TLS_UV_OK") {
+		t.Fatalf("timeout waiting for TLS_UV_OK\nlogs:\n%s", logs.String())
+	}
+	if strings.Contains(logs.String(), "lua call [") {
+		t.Fatalf("tls uservalue test errored:\n%s", logs.String())
 	}
 }

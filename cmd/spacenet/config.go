@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
+	"strings"
 
 	"github.com/yuchanns/moelua"
 	"github.com/yuchanns/spacenet"
@@ -19,16 +19,6 @@ func loadConfigFile(filename string) ([]spacenet.Option, error) {
 		return nil, err
 	}
 	opts := []spacenet.Option{spacenet.WithEnvMap(env)}
-	if t, ok := env["thread"]; ok {
-		if n, err := strconv.Atoi(t); err == nil && n > 0 {
-			opts = append(opts, spacenet.WithThreads(n))
-		}
-	}
-	if h, ok := env["harbor"]; ok {
-		if n, err := strconv.Atoi(h); err == nil && n >= 0 && n <= 255 {
-			opts = append(opts, spacenet.WithHarbor(uint8(n)))
-		}
-	}
 	if b, ok := env["bootstrap"]; ok && b != "" {
 		opts = append(opts, spacenet.WithBootstrap(b))
 	}
@@ -41,7 +31,10 @@ func loadConfigFile(filename string) ([]spacenet.Option, error) {
 // parseConfigFile evaluates a Skynet Lua configuration file into a string map
 // matching skynet-src/skynet_main.c's load_config script.
 func parseConfigFile(filename string) (map[string]string, error) {
-	s := moelua.New()
+	s, err := moelua.New()
+	if err != nil {
+		return nil, fmt.Errorf("spacenet: init config lua state: %w", err)
+	}
 	defer s.Close()
 
 	// Exact Skynet load_config logic using MoeLua.
@@ -93,13 +86,23 @@ return result
 	if err != nil {
 		return nil, err
 	}
+	fnPin, err := s.Pin(fn)
+	if err != nil {
+		return nil, err
+	}
+	defer fnPin.Release()
+
 	absOrRel := filename
 	if !filepath.IsAbs(absOrRel) {
 		if _, err := os.Stat(absOrRel); err != nil {
 			return nil, fmt.Errorf("spacenet: cannot open config %q: %w", filename, err)
 		}
 	}
-	res, err := s.Call(fn, s.String(absOrRel))
+	argStr, err := s.NewString(absOrRel)
+	if err != nil {
+		return nil, err
+	}
+	res, err := s.Call(fnPin.Value(), argStr)
 	if err != nil {
 		return nil, fmt.Errorf("spacenet: eval config %q: %w", filename, err)
 	}
@@ -107,12 +110,16 @@ return result
 		return nil, fmt.Errorf("spacenet: config %q did not return a table", filename)
 	}
 	tbl := s.TableOf(res[0])
+	if tbl == nil {
+		return nil, fmt.Errorf("spacenet: config %q did not return a table", filename)
+	}
 	out := make(map[string]string)
 	err = tbl.ForEach(func(k, v moelua.Value) error {
 		if !k.IsString() {
 			return fmt.Errorf("invalid config key type %s (string expected)", k.TypeName())
 		}
 		ks, _ := s.ToString(k)
+		ks, _, _ = strings.Cut(ks, "\x00")
 		switch {
 		case v.IsBool():
 			if v.IsTrue() {
@@ -120,13 +127,9 @@ return result
 			} else {
 				out[ks] = "false"
 			}
-		case v.IsString():
-			vs, _ := s.ToString(v)
+		case v.IsString() || v.IsNumber():
+			vs, _, _ := strings.Cut(s.FormatValue(v), "\x00")
 			out[ks] = vs
-		case v.IsInt():
-			out[ks] = strconv.FormatInt(v.Int(), 10)
-		case v.IsFloat():
-			out[ks] = strconv.FormatFloat(v.Float(), 'f', -1, 64)
 		default:
 			return fmt.Errorf("invalid config value for key %q: unsupported type %s", ks, v.TypeName())
 		}

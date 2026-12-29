@@ -50,47 +50,108 @@ func (c *stStateCache) release() {
 	}
 }
 
-func getStateCache(s *moelua.State) *stStateCache {
+func getStateCache(s *moelua.State) (*stStateCache, error) {
 	reg := s.Registry()
 	if reg == nil {
-		return nil
+		return nil, moelua.ErrStateClosed
 	}
 	if v := reg.GetString(regSharedStateKey); v.IsUserdata() {
-		if c, ok := s.CheckUserdata[*stStateCache](v, metaSharedStateUD); ok {
-			return c
+		c, ok, err := s.TestUserdata[*stStateCache](v, metaSharedStateUD)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			return c, nil
 		}
 	}
-	newWeak := func(mode string) *moelua.Handle {
-		t := s.NewTable(0, 16)
-		mt := s.NewTable(0, 1)
-		_ = mt.SetString("__mode", s.String(mode))
-		_ = t.SetMetatable(mt)
+	newWeak := func(mode string) (*moelua.Handle, error) {
+		raw := s.Raw()
+		mark := raw.PinTempMark()
+		defer raw.UnpinTemp(mark)
+
+		t, err := s.NewTable(0, 16)
+		if err != nil {
+			return nil, err
+		}
+		if err := raw.PinTemp(t.Value()); err != nil {
+			return nil, err
+		}
+		mt, err := s.NewTable(0, 1)
+		if err != nil {
+			return nil, err
+		}
+		if err := raw.PinTemp(mt.Value()); err != nil {
+			return nil, err
+		}
+		modeVal, err := s.NewString(mode)
+		if err != nil {
+			return nil, err
+		}
+		if err := mt.SetString("__mode", modeVal); err != nil {
+			return nil, err
+		}
+		if err := t.SetMetatable(mt); err != nil {
+			return nil, err
+		}
 		return s.Pin(t.Value())
 	}
-	c := &stStateCache{
-		sharedReg: newWeak("k"),
-		proxies:   newWeak("v"),
-		fnCache:   newWeak("v"),
-		fnRev:     newWeak("k"),
+	c := &stStateCache{}
+	var err error
+	if c.sharedReg, err = newWeak("k"); err != nil {
+		c.release()
+		return nil, err
 	}
-	mt, created := s.NewMetatable(metaSharedStateUD)
+	if c.proxies, err = newWeak("v"); err != nil {
+		c.release()
+		return nil, err
+	}
+	if c.fnCache, err = newWeak("v"); err != nil {
+		c.release()
+		return nil, err
+	}
+	if c.fnRev, err = newWeak("k"); err != nil {
+		c.release()
+		return nil, err
+	}
+	mt, created, err := s.NewMetatable(metaSharedStateUD)
+	if err != nil {
+		c.release()
+		return nil, err
+	}
 	if created {
-		_ = mt.SetString("__gc", s.NewFunc("sharetable.state.__gc", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+		gcFn, err := s.NewFunc("sharetable.state.__gc", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 			if len(args) > 0 {
-				if sc, ok := st.CheckUserdata[*stStateCache](args[0], metaSharedStateUD); ok {
+				sc, ok, err := st.TestUserdata[*stStateCache](args[0], metaSharedStateUD)
+				if err != nil {
+					return nil, err
+				}
+				if ok {
 					sc.release()
 				}
 			}
 			return nil, nil
-		}))
+		})
+		if err != nil {
+			_ = reg.SetString(metaSharedStateUD, moelua.Nil())
+			c.release()
+			return nil, err
+		}
+		if err := mt.SetString("__gc", gcFn); err != nil {
+			_ = reg.SetString(metaSharedStateUD, moelua.Nil())
+			c.release()
+			return nil, err
+		}
 	}
 	ud, err := s.NewUserdataWithMeta(c, mt)
 	if err != nil {
 		c.release()
-		return nil
+		return nil, err
 	}
-	_ = reg.SetString(regSharedStateKey, ud)
-	return c
+	if err := reg.SetString(regSharedStateKey, ud); err != nil {
+		c.release()
+		return nil, err
+	}
+	return c, nil
 }
 
 var (
@@ -195,43 +256,44 @@ func (td *stTableData) addKeyIndex(k stValue, idx int) {
 	}
 }
 
-func (td *stTableData) lookupIndex(st *moelua.State, k moelua.Value) (int, bool) {
+func (td *stTableData) lookupIndex(st *moelua.State, k moelua.Value) (int, bool, error) {
 	switch {
 	case k.IsNil():
-		return -1, false
+		return -1, false, nil
 	case k.IsString():
 		if td.strMap == nil {
-			return -1, false
+			return -1, false, nil
 		}
-		idx, ok := td.strMap[st.Raw().AsString(k).Str()]
-		return idx, ok
+		raw := st.Raw()
+		idx, ok := td.strMap[raw.StringData(raw.AsString(k))]
+		return idx, ok, nil
 	case k.IsInt():
 		if td.intMap == nil {
-			return -1, false
+			return -1, false, nil
 		}
 		idx, ok := td.intMap[k.Int()]
-		return idx, ok
+		return idx, ok, nil
 	case k.IsFloat():
 		f := k.Float()
 		if math.IsNaN(f) {
-			return -1, false
+			return -1, false, nil
 		}
 		// Lua integer/float key equivalence: 1.0 == 1.
 		if f == math.Trunc(f) && f >= -9223372036854775808.0 && f < 9223372036854775808.0 {
 			if td.intMap != nil {
 				if idx, ok := td.intMap[int64(f)]; ok {
-					return idx, true
+					return idx, true, nil
 				}
 			}
 		}
 		if td.floatMap == nil {
-			return -1, false
+			return -1, false, nil
 		}
 		if f == 0 {
 			f = 0 // normalize -0.0 to +0.0
 		}
 		idx, ok := td.floatMap[math.Float64bits(f)]
-		return idx, ok
+		return idx, ok, nil
 	case k.IsBool():
 		var slot int
 		if k.IsTrue() {
@@ -240,50 +302,58 @@ func (td *stTableData) lookupIndex(st *moelua.State, k moelua.Value) (int, bool)
 			slot = td.boolIdx[0]
 		}
 		if slot == 0 {
-			return -1, false
+			return -1, false, nil
 		}
-		return slot - 1, true
+		return slot - 1, true, nil
 	case k.IsLightUD():
 		if td.udMap == nil {
-			return -1, false
+			return -1, false, nil
 		}
-		tok, _ := runtime.ExtractToken(k)
+		tok, ok := runtime.ExtractToken(k)
+		if !ok {
+			return -1, false, nil
+		}
 		idx, ok := td.udMap[tok]
-		return idx, ok
+		return idx, ok, nil
 	case k.IsTable():
 		if td.tblMap == nil {
-			return -1, false
+			return -1, false, nil
 		}
-		if p := proxyDataForTable(st, k); p != nil {
+		p, err := proxyDataForTable(st, k)
+		if err != nil {
+			return -1, false, err
+		}
+		if p != nil {
 			idx, ok := td.tblMap[p.id]
-			return idx, ok
+			return idx, ok, nil
 		}
-		return -1, false
+		return -1, false, nil
 	case k.IsClosure():
 		if td.funcMap == nil {
-			return -1, false
+			return -1, false, nil
 		}
-		sc := getStateCache(st)
+		sc, err := getStateCache(st)
+		if err != nil {
+			return -1, false, err
+		}
 		if sc == nil || sc.fnRev == nil {
-			return -1, false
+			return -1, false, nil
 		}
 		rev := st.TableOf(sc.fnRev.Value())
 		if idVal := rev.Get(k); idVal.IsInt() {
 			idx, ok := td.funcMap[idVal.Int()]
-			return idx, ok
+			return idx, ok, nil
 		}
-		return -1, false
+		return -1, false, nil
 	default:
-		return -1, false
+		return -1, false, nil
 	}
 }
 
 type captureState struct {
-	tables      map[uintptr]*stTableData
-	funcs       map[uintptr]*stFuncData
-	getupFn     moelua.Value
-	dumpFn      moelua.Value
-	totalBytes  int64
+	tables     map[uintptr]*stTableData
+	funcs      map[uintptr]*stFuncData
+	totalBytes int64
 }
 
 type matrixState struct {
@@ -377,7 +447,10 @@ func captureVal(s *moelua.State, v moelua.Value, cs *captureState) (stValue, err
 		str, _ := s.ToString(v)
 		return stValue{kind: stString, s: str}, nil
 	case v.IsLightUD():
-		tok, _ := runtime.ExtractToken(v)
+		tok, ok := runtime.ExtractToken(v)
+		if !ok {
+			return stValue{}, errors.New("Invalid type [lightuserdata]")
+		}
 		return stValue{kind: stLightUD, u: tok}, nil
 	case v.IsTable():
 		td, err := captureTable(s, s.TableOf(v), cs)
@@ -390,24 +463,20 @@ func captureVal(s *moelua.State, v moelua.Value, cs *captureState) (stValue, err
 		if existing, ok := cs.funcs[id]; ok {
 			return stValue{kind: stFunc, fn: existing}, nil
 		}
-		// Verify zero upvalues (matching lua-sharetable.c:39) using stashed builtins
-		// captured before user matrix code ran (immune to _G.debug/_G.string tampering).
-		if cs.getupFn.IsNil() || cs.dumpFn.IsNil() {
-			return stValue{}, errors.New("Invalid type [function]")
-		}
-		res, err := s.Call(cs.getupFn, v, moelua.Int(1))
+		// Verify zero upvalues (matching lua-sharetable.c:39) using native
+		// State.GetFuncUpvalue (detects nil-valued upvalues, immune to _G.debug tampering).
+		_, _, hasUpval, err := s.GetFuncUpvalue(v, 1)
 		if err != nil {
 			return stValue{}, err
 		}
-		if len(res) > 0 && !res[0].IsNil() {
+		if hasUpval {
 			return stValue{}, errors.New("Invalid function with upvalue")
 		}
-		dres, err := s.Call(cs.dumpFn, v)
-		if err != nil || len(dres) == 0 {
-			return stValue{}, errors.New("failed to dump shared function")
+		bin, err := s.Dump(v, false)
+		if err != nil {
+			return stValue{}, err
 		}
-		bin, _ := s.ToString(dres[0])
-		ch, err := moelua.LoadChunk([]byte(bin))
+		ch, err := moelua.LoadChunk(bin)
 		if err != nil {
 			return stValue{}, err
 		}
@@ -424,25 +493,34 @@ func captureVal(s *moelua.State, v moelua.Value, cs *captureState) (stValue, err
 	}
 }
 
-func proxyDataForTable(st *moelua.State, tblVal moelua.Value) *stTableData {
-	sc := getStateCache(st)
+func proxyDataForTable(st *moelua.State, tblVal moelua.Value) (*stTableData, error) {
+	sc, err := getStateCache(st)
+	if err != nil {
+		return nil, err
+	}
 	if sc == nil || sc.sharedReg == nil {
-		return nil
+		return nil, nil
 	}
 	sharedReg := st.TableOf(sc.sharedReg.Value())
 	udVal := sharedReg.Get(tblVal)
 	if !udVal.IsUserdata() {
-		return nil
+		return nil, nil
 	}
-	td, ok := st.CheckUserdata[*stTableData](udVal, metaSharedProxyUD)
+	td, ok, err := st.TestUserdata[*stTableData](udVal, metaSharedProxyUD)
+	if err != nil {
+		return nil, err
+	}
 	if !ok {
-		return nil
+		return nil, nil
 	}
-	return td
+	return td, nil
 }
 
 func getOrCreateSharedProxy(st *moelua.State, td *stTableData) (moelua.Value, error) {
-	sc := getStateCache(st)
+	sc, err := getStateCache(st)
+	if err != nil {
+		return moelua.Nil(), err
+	}
 	var proxies *moelua.Table
 	if sc != nil && sc.proxies != nil {
 		proxies = st.TableOf(sc.proxies.Value())
@@ -455,32 +533,46 @@ func getOrCreateSharedProxy(st *moelua.State, td *stTableData) (moelua.Value, er
 	mark := raw.PinTempMark()
 	defer raw.UnpinTemp(mark)
 
-	t, err := st.TryNewTable(0, 0)
+	t, err := st.NewTable(0, 0)
 	if err != nil {
 		return moelua.Nil(), err
 	}
 	tVal := t.Value()
-	raw.PinTemp(tVal)
+	if err := raw.PinTemp(tVal); err != nil {
+		return moelua.Nil(), err
+	}
 
-	udMT, _ := st.NewMetatable(metaSharedProxyUD)
+	udMT, _, err := st.NewMetatable(metaSharedProxyUD)
+	if err != nil {
+		return moelua.Nil(), err
+	}
 	ud, err := st.NewUserdataWithMeta(td, udMT)
 	if err != nil {
 		return moelua.Nil(), err
 	}
-	raw.PinTemp(ud)
+	if err := raw.PinTemp(ud); err != nil {
+		return moelua.Nil(), err
+	}
 
-	mt := ensureSharedTableMeta(st)
+	mt, err := ensureSharedTableMeta(st)
+	if err != nil {
+		return moelua.Nil(), err
+	}
 	if err := t.SetMetatable(mt); err != nil {
 		return moelua.Nil(), err
 	}
+	var sharedReg *moelua.Table
 	if sc != nil && sc.sharedReg != nil {
-		sharedReg := st.TableOf(sc.sharedReg.Value())
+		sharedReg = st.TableOf(sc.sharedReg.Value())
 		if err := sharedReg.Set(tVal, ud); err != nil {
 			return moelua.Nil(), err
 		}
 	}
 	if proxies != nil {
 		if err := proxies.SetInt(td.id, tVal); err != nil {
+			if sharedReg != nil {
+				_ = sharedReg.Set(tVal, moelua.Nil())
+			}
 			return moelua.Nil(), err
 		}
 	}
@@ -498,13 +590,16 @@ func materializeProxyVal(st *moelua.State, sv stValue) (moelua.Value, error) {
 	case stFloat:
 		return moelua.Float(sv.f), nil
 	case stString:
-		return st.TryString(sv.s)
+		return st.NewString(sv.s)
 	case stLightUD:
 		return runtime.LightUDToken(sv.u), nil
 	case stTable:
 		return getOrCreateSharedProxy(st, sv.tbl)
 	case stFunc:
-		sc := getStateCache(st)
+		sc, err := getStateCache(st)
+		if err != nil {
+			return moelua.Nil(), err
+		}
 		var fnCache *moelua.Table
 		if sc != nil && sc.fnCache != nil {
 			fnCache = st.TableOf(sc.fnCache.Value())
@@ -519,12 +614,21 @@ func materializeProxyVal(st *moelua.State, sv stValue) (moelua.Value, error) {
 		raw := st.Raw()
 		mark := raw.PinTempMark()
 		defer raw.UnpinTemp(mark)
-		raw.PinTemp(fn)
+		if err := raw.PinTemp(fn); err != nil {
+			return moelua.Nil(), err
+		}
 		if fnCache != nil {
-			_ = fnCache.SetInt(sv.fn.id, fn)
+			if err := fnCache.SetInt(sv.fn.id, fn); err != nil {
+				return moelua.Nil(), err
+			}
 		}
 		if sc != nil && sc.fnRev != nil {
-			_ = st.TableOf(sc.fnRev.Value()).Set(fn, moelua.Int(sv.fn.id))
+			if err := st.TableOf(sc.fnRev.Value()).Set(fn, moelua.Int(sv.fn.id)); err != nil {
+				if fnCache != nil {
+					_ = fnCache.SetInt(sv.fn.id, moelua.Nil())
+				}
+				return moelua.Nil(), err
+			}
 		}
 		return fn, nil
 	default:
@@ -532,56 +636,108 @@ func materializeProxyVal(st *moelua.State, sv stValue) (moelua.Value, error) {
 	}
 }
 
-func ensureSharedTableMeta(s *moelua.State) *moelua.Table {
-	mt, created := s.NewMetatable(metaSharedTable)
-	if !created {
-		return mt
+func ensureSharedTableMeta(s *moelua.State) (*moelua.Table, error) {
+	mt, created, err := s.NewMetatable(metaSharedTable)
+	if err != nil {
+		return nil, err
 	}
+	if !created {
+		return mt, nil
+	}
+	rollback := func(err error) (*moelua.Table, error) {
+		if reg := s.Registry(); reg != nil {
+			_ = reg.SetString(metaSharedTable, moelua.Nil())
+		}
+		return nil, err
+	}
+
+	raw := s.Raw()
+	mark := raw.PinTempMark()
+	defer raw.UnpinTemp(mark)
+	if err := raw.PinTemp(mt.Value()); err != nil {
+		return rollback(err)
+	}
+
 	// Protect metatable from user setmetatable(t, ...) mutations while
 	// debug.getmetatable remains accessible.
-	_ = mt.SetString("__metatable", moelua.Bool(false))
+	if err := mt.SetString("__metatable", moelua.Bool(false)); err != nil {
+		return rollback(err)
+	}
 
-	_ = mt.SetString("__index", s.NewFunc1("sharetable.__index", func(st *moelua.State, args []moelua.Value) (moelua.Value, error) {
+	indexFn, err := s.NewFunc1("sharetable.__index", func(st *moelua.State, args []moelua.Value) (moelua.Value, error) {
 		if len(args) < 2 {
 			return moelua.Nil(), nil
 		}
-		td := proxyDataForTable(st, args[0])
+		td, err := proxyDataForTable(st, args[0])
+		if err != nil {
+			return moelua.Nil(), err
+		}
 		if td == nil {
 			return moelua.Nil(), nil
 		}
-		idx, ok := td.lookupIndex(st, args[1])
+		idx, ok, err := td.lookupIndex(st, args[1])
+		if err != nil {
+			return moelua.Nil(), err
+		}
 		if !ok {
 			return moelua.Nil(), nil
 		}
 		return materializeProxyVal(st, td.entries[idx].v)
-	}))
+	})
+	if err != nil {
+		return rollback(err)
+	}
+	if err := mt.SetString("__index", indexFn); err != nil {
+		return rollback(err)
+	}
 
-	_ = mt.SetString("__newindex", s.NewFunc("sharetable.__newindex", func(_ *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
+	newIndexFn, err := s.NewFunc("sharetable.__newindex", func(_ *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 		return nil, errors.New("attempt to change a shared table")
-	}))
+	})
+	if err != nil {
+		return rollback(err)
+	}
+	if err := mt.SetString("__newindex", newIndexFn); err != nil {
+		return rollback(err)
+	}
 
-	_ = mt.SetString("__len", s.NewFunc1("sharetable.__len", func(st *moelua.State, args []moelua.Value) (moelua.Value, error) {
+	lenFn, err := s.NewFunc1("sharetable.__len", func(st *moelua.State, args []moelua.Value) (moelua.Value, error) {
 		if len(args) < 1 {
 			return moelua.Int(0), nil
 		}
-		td := proxyDataForTable(st, args[0])
+		td, err := proxyDataForTable(st, args[0])
+		if err != nil {
+			return moelua.Nil(), err
+		}
 		if td == nil {
 			return moelua.Int(0), nil
 		}
 		return moelua.Int(td.seqLen), nil
-	}))
+	})
+	if err != nil {
+		return rollback(err)
+	}
+	if err := mt.SetString("__len", lenFn); err != nil {
+		return rollback(err)
+	}
 
-	iterFn := s.NewFunc("sharetable.next", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+	iterFn, err := s.NewFunc("sharetable.next", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 		if len(args) < 1 {
 			return nil, errors.New("bad argument #1 to 'next' (table expected)")
 		}
-		td := proxyDataForTable(st, args[0])
+		td, err := proxyDataForTable(st, args[0])
+		if err != nil {
+			return nil, err
+		}
 		if td == nil || len(td.entries) == 0 {
 			return []moelua.Value{moelua.Nil()}, nil
 		}
 		nextIdx := 0
 		if len(args) >= 2 && !args[1].IsNil() {
-			pos, ok := td.lookupIndex(st, args[1])
+			pos, ok, err := td.lookupIndex(st, args[1])
+			if err != nil {
+				return nil, err
+			}
 			if !ok {
 				return nil, errors.New("invalid key to 'next'")
 			}
@@ -598,22 +754,81 @@ func ensureSharedTableMeta(s *moelua.State) *moelua.Table {
 		if err != nil {
 			return nil, err
 		}
-		raw.PinTemp(kVal)
+		if kVal.IsGCObject() {
+			if err := raw.PinTemp(kVal); err != nil {
+				return nil, err
+			}
+		}
 		vVal, err := materializeProxyVal(st, kv.v)
 		if err != nil {
 			return nil, err
 		}
 		return []moelua.Value{kVal, vVal}, nil
 	})
+	if err != nil {
+		return rollback(err)
+	}
+	if err := raw.PinTemp(iterFn); err != nil {
+		return rollback(err)
+	}
 
-	_ = mt.SetString("__pairs", s.NewFunc("sharetable.__pairs", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+	// Capture iterFn as an explicit Lua upvalue so MoeLua's GC traces it.
+	pairsFn, err := s.NewFunc("sharetable.__pairs", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 		if len(args) < 1 {
 			return nil, errors.New("bad argument #1 to 'pairs' (table expected)")
 		}
-		return []moelua.Value{iterFn, args[0], moelua.Nil()}, nil
-	}))
+		nextFn, ok := st.Upvalue(1)
+		if !ok {
+			return nil, errors.New("sharetable.__pairs missing next upvalue")
+		}
+		return []moelua.Value{nextFn, args[0], moelua.Nil()}, nil
+	}, iterFn)
+	if err != nil {
+		return rollback(err)
+	}
+	if err := mt.SetString("__pairs", pairsFn); err != nil {
+		return rollback(err)
+	}
 
-	return mt
+	return mt, nil
+}
+
+// translateMatrixErr converts an error raised in the temporary child matrix VM
+// into an error owned by caller BEFORE child is closed, matching upstream Skynet
+// lualib-src/lua-sharetable.c:235-239 (lua_pushstring(L, lua_tostring(mL, -1));
+// lua_close(mL); lua_error(L);) including C-string truncation at the first NUL.
+func translateMatrixErr(caller, child *moelua.State, err error) error {
+	if err == nil {
+		return nil
+	}
+	var le *moelua.LuaError
+	if errors.As(err, &le) {
+		v := le.Value()
+		if v.IsString() || v.IsNumber() {
+			s := child.FormatValue(v)
+			if nul := strings.IndexByte(s, 0); nul >= 0 {
+				s = s[:nul]
+			}
+			sv, serr := caller.NewString(s)
+			if serr != nil {
+				return serr
+			}
+			return caller.Error(sv)
+		}
+		// lua_tostring(mL, -1) returns NULL for non-string/non-number values,
+		// lua_pushstring(L, NULL) pushes nil, and lua_error(L) raises nil
+		// (which pcall normalizes to "<no error object>").
+		return caller.Error(moelua.Nil())
+	}
+	s := err.Error()
+	if nul := strings.IndexByte(s, 0); nul >= 0 {
+		s = s[:nul]
+	}
+	sv, serr := caller.NewString(s)
+	if serr != nil {
+		return serr
+	}
+	return caller.Error(sv)
 }
 
 func preloadShareTableCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
@@ -624,57 +839,184 @@ func preloadShareTableCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, e
 	node := actor.Node()
 
 	// Ensure shared metatable is created up-front in this service.
-	ensureSharedTableMeta(s)
+	if _, err := ensureSharedTableMeta(s); err != nil {
+		return nil, err
+	}
 
-	tbl := s.NewTable(0, 4)
+	rawInit := s.Raw()
+	initMark := rawInit.PinTempMark()
+	defer rawInit.UnpinTemp(initMark)
 
-	_ = tbl.SetString("matrix", s.NewFunc("sharetable.matrix", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
-		if len(args) < 1 {
-			return nil, errors.New("matrix requires source")
+	tbl, err := s.NewTable(0, 4)
+	if err != nil {
+		return nil, err
+	}
+	if err := rawInit.PinTemp(tbl.Value()); err != nil {
+		return nil, err
+	}
+
+	regFn := func(field, name string, fn moelua.GoFunc) error {
+		f, err := s.NewFunc(name, fn)
+		if err != nil {
+			return err
 		}
-		source, ok := st.ToString(args[0])
-		if !ok {
-			return nil, errors.New("bad argument #1 to 'matrix' (string expected)")
+		return tbl.SetString(field, f)
+	}
+
+	if err := regFn("matrix", "sharetable.matrix", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+		source, err := st.CheckString(args, 1)
+		if err != nil {
+			return nil, err
+		}
+		// Match lua-sharetable.c:175, 199 (const char *source via luaL_checkstring /
+		// luaL_loadstring): stop at the first NUL byte on the C-string source boundary.
+		if nul := strings.IndexByte(source, 0); nul >= 0 {
+			source = source[:nul]
 		}
 
 		// Execute matrix builder in an isolated MoeLua State with LayeredFS loaders
-		// and actor cancellation/interrupt propagation.
-		mL := moelua.New(
+		// and actor SIG0 interrupt propagation. Unbind the interrupt flag before Close
+		// so closing this matrix VM never clears a pending signal for the service VM.
+		mL, err := moelua.New(
 			moelua.WithNoEnv(),
 			moelua.WithLibs(moelua.LibAll),
-			moelua.WithContext(actor.Context()),
 		)
+		if err != nil {
+			return nil, err
+		}
+		mL.Raw().SetInterruptFlag(actor.InterruptFlag())
 		defer func() {
-			mL.SetContext(nil)
+			mL.Raw().SetInterruptFlag(nil)
 			mL.Close()
 		}()
-		mL.Raw().SetInterruptFlag(actor.InterruptFlag())
-		node.InstallFreshVFSLoaders(mL)
-
-		// Stash genuine debug.getupvalue and string.dump BEFORE executing user code.
-		var getupPin, dumpPin *moelua.Handle
-		if dbg := mL.TableOf(mL.GetGlobal("debug")); dbg != nil {
-			if fn := dbg.GetString("getupvalue"); !fn.IsNil() {
-				getupPin = mL.Pin(fn)
-				defer getupPin.Release()
-			}
-		}
-		if strLib := mL.TableOf(mL.GetGlobal("string")); strLib != nil {
-			if fn := strLib.GetString("dump"); !fn.IsNil() {
-				dumpPin = mL.Pin(fn)
-				defer dumpPin.Release()
-			}
+		if err := node.InstallFreshVFSLoaders(mL); err != nil {
+			return nil, translateMatrixErr(st, mL, err)
 		}
 
-		if callerPkg := st.TableOf(st.GetGlobal("package")); callerPkg != nil {
+		callerPkgVal, err := st.GetGlobal("package")
+		if err != nil {
+			return nil, err
+		}
+		if callerPkg := st.TableOf(callerPkgVal); callerPkg != nil {
 			if callerPath, ok := st.ToString(callerPkg.GetString("path")); ok && callerPath != "" {
-				if mPkg := mL.TableOf(mL.GetGlobal("package")); mPkg != nil {
+				mPkgVal, err := mL.GetGlobal("package")
+				if err != nil {
+					return nil, translateMatrixErr(st, mL, err)
+				}
+				if mPkg := mL.TableOf(mPkgVal); mPkg != nil {
+					var newPath string
 					if defPath, ok := mL.ToString(mPkg.GetString("path")); ok && defPath != "" {
-						_ = mPkg.SetString("path", mL.String(callerPath+";"+defPath))
+						newPath = callerPath + ";" + defPath
 					} else {
-						_ = mPkg.SetString("path", mL.String(callerPath))
+						newPath = callerPath
+					}
+					pathVal, err := mL.NewString(newPath)
+					if err != nil {
+						return nil, translateMatrixErr(st, mL, err)
+					}
+					if err := mPkg.SetString("path", pathVal); err != nil {
+						return nil, translateMatrixErr(st, mL, err)
 					}
 				}
+			}
+		}
+
+		mRaw := mL.Raw()
+		mMark := mRaw.PinTempMark()
+		defer mRaw.UnpinTemp(mMark)
+
+		// Match locked Skynet lualib-src/lua-sharetable.c:208-234: validate all extra
+		// arguments BEFORE compiling/loading source in mL. Only boolean, number,
+		// lightuserdata, or supported light C function (genuine spacenet.core.unpack)
+		// are accepted; Lua functions and unsupported native functions report
+		// "Only support light C function", and all other types (including nil and
+		// string) report "Type invalid".
+		callArgs := make([]moelua.Value, 0, len(args)-1)
+		for i := 1; i < len(args); i++ {
+			a := args[i]
+			switch {
+			case a.IsBool():
+				callArgs = append(callArgs, moelua.Bool(a.IsTrue()))
+			case a.IsInt():
+				callArgs = append(callArgs, moelua.Int(a.Int()))
+			case a.IsFloat():
+				callArgs = append(callArgs, moelua.Float(a.Float()))
+			case a.IsLightUD():
+				tok, ok := runtime.ExtractToken(a)
+				if !ok {
+					return nil, st.ArgError(i+1, "Type invalid")
+				}
+				callArgs = append(callArgs, runtime.LightUDToken(tok))
+			case a.IsFunction():
+				if runtime.IsCoreUnpack(st, a) {
+					uFn, err := mL.NewFunc("spacenet.unpack", func(ms *moelua.State, uargs []moelua.Value) ([]moelua.Value, error) {
+						if len(uargs) == 0 || uargs[0].IsNil() {
+							return nil, nil
+						}
+						if uargs[0].IsString() {
+							raw := ms.Raw()
+							str := raw.StringData(raw.AsString(uargs[0]))
+							if len(str) == 0 {
+								return nil, nil
+							}
+							return runtime.UnpackLuaValues(ms, []byte(str))
+						}
+						v, err := ms.CheckInteger(uargs, 2)
+						if err != nil {
+							return nil, err
+						}
+						if v < 0 {
+							return nil, ms.ArgError(2, "non-negative integer expected")
+						}
+						sz := int(v)
+						if sz == 0 {
+							return nil, nil
+						}
+						tok, ok := runtime.ExtractToken(uargs[0])
+						if !ok || tok == 0 {
+							return nil, ms.Errorf("deserialize null pointer")
+						}
+						var data []byte
+						kind, _, _ := runtime.SplitToken(tok)
+						switch kind {
+						case runtime.KindMsgBuf:
+							b, ok := node.Msgs().Borrow(tok)
+							if !ok {
+								return nil, errors.New("invalid unpack buffer in sharetable matrix")
+							}
+							data = b
+						case runtime.KindDispatchSlot:
+							b, _, ok := actor.Borrow().Read(tok)
+							if !ok {
+								return nil, errors.New("invalid or expired dispatch buffer in sharetable matrix")
+							}
+							data = b
+						case runtime.KindMulticastBuf:
+							b, ok := node.Objs().BorrowReadOnly(tok)
+							if !ok {
+								return nil, errors.New("invalid or freed multicast buffer in sharetable matrix")
+							}
+							data = b
+						default:
+							return nil, errors.New("invalid unpack buffer in sharetable matrix")
+						}
+						if sz > len(data) {
+							return nil, fmt.Errorf("unpack size %d exceeds buffer length %d", sz, len(data))
+						}
+						return runtime.UnpackLuaValues(ms, data[:sz])
+					})
+					if err != nil {
+						return nil, translateMatrixErr(st, mL, err)
+					}
+					if err := mRaw.PinTemp(uFn); err != nil {
+						return nil, translateMatrixErr(st, mL, err)
+					}
+					callArgs = append(callArgs, uFn)
+				} else {
+					return nil, st.ArgError(i+1, "Only support light C function")
+				}
+			default:
+				return nil, st.ArgError(i+1, "Type invalid")
 			}
 		}
 
@@ -682,93 +1024,25 @@ func preloadShareTableCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, e
 		if strings.HasPrefix(source, "@") {
 			ch, err = node.VFS().LoadChunkUncached(source[1:])
 			if err != nil {
-				return nil, err
+				return nil, translateMatrixErr(st, mL, err)
 			}
 		} else {
 			ch, err = moelua.Compile("=(sharetable)", source)
 			if err != nil {
-				return nil, err
+				return nil, translateMatrixErr(st, mL, err)
 			}
 		}
 		fn, err := mL.Load(ch)
 		if err != nil {
-			return nil, err
+			return nil, translateMatrixErr(st, mL, err)
 		}
-
-		// Resolve genuine spacenet.core.unpack on caller State so only real
-		// spacenet.unpack is bridged (never silently replacing arbitrary natives).
-		var callerCoreUnpack moelua.Value
-		if pkg := st.TableOf(st.GetGlobal("package")); pkg != nil {
-			if loaded := st.TableOf(pkg.GetString("loaded")); loaded != nil {
-				if coreTbl := st.TableOf(loaded.GetString("spacenet.core")); coreTbl != nil {
-					callerCoreUnpack = coreTbl.GetString("unpack")
-				}
-			}
-		}
-
-		callArgs := make([]moelua.Value, 0, len(args)-1)
-		for i := 1; i < len(args); i++ {
-			a := args[i]
-			switch {
-			case a.IsNil():
-				callArgs = append(callArgs, moelua.Nil())
-			case a.IsBool():
-				callArgs = append(callArgs, moelua.Bool(a.IsTrue()))
-			case a.IsInt():
-				callArgs = append(callArgs, moelua.Int(a.Int()))
-			case a.IsFloat():
-				callArgs = append(callArgs, moelua.Float(a.Float()))
-			case a.IsString():
-				str, _ := st.ToString(a)
-				callArgs = append(callArgs, mL.String(str))
-			case a.IsLightUD():
-				tok, _ := runtime.ExtractToken(a)
-				callArgs = append(callArgs, runtime.LightUDToken(tok))
-			case a.IsNative():
-				if !callerCoreUnpack.IsNil() && st.RawEqual(a, callerCoreUnpack) {
-					callArgs = append(callArgs, mL.NewFunc("spacenet.unpack", func(ms *moelua.State, uargs []moelua.Value) ([]moelua.Value, error) {
-						if len(uargs) == 0 || uargs[0].IsNil() {
-							return nil, nil
-						}
-						if uargs[0].IsString() {
-							str, _ := ms.ToString(uargs[0])
-							return runtime.UnpackLuaValues(ms, []byte(str))
-						}
-						tok, ok := runtime.ExtractToken(uargs[0])
-						if !ok || tok == 0 {
-							return nil, errors.New("deserialize null pointer")
-						}
-						sz := -1
-						if len(uargs) >= 2 && !uargs[1].IsNil() {
-							v, ok := checkInt(uargs[1])
-							if !ok || v < 0 {
-								return nil, errors.New("invalid size for unpack")
-							}
-							sz = int(v)
-						}
-						if sz == 0 {
-							return nil, nil
-						}
-						data, ok := node.Msgs().Borrow(tok)
-						if !ok {
-							return nil, errors.New("invalid unpack buffer in sharetable matrix")
-						}
-						if sz >= 0 && sz < len(data) {
-							data = data[:sz]
-						}
-						return runtime.UnpackLuaValues(ms, data)
-					}))
-				} else {
-					return nil, fmt.Errorf("bad argument #%d to 'matrix' (Only support light C function: spacenet.unpack)", i+1)
-				}
-			default:
-				return nil, fmt.Errorf("bad argument #%d to 'matrix' (Type invalid: %s)", i+1, a.TypeName())
-			}
+		if err := mRaw.PinTemp(fn); err != nil {
+			return nil, translateMatrixErr(st, mL, err)
 		}
 
 		res, err := mL.Call(fn, callArgs...)
 		if err != nil {
-			return nil, err
+			return nil, translateMatrixErr(st, mL, err)
 		}
 		if len(res) == 0 || !res[0].IsTable() {
 			got := "no value"
@@ -778,23 +1052,16 @@ func preloadShareTableCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, e
 			return nil, fmt.Errorf("Not a table, it's a %s.", got)
 		}
 
-		// Pin the returned root table across captureTable, which may invoke
-		// debug.getupvalue / string.dump (triggering post-Call GC steps).
-		rootPin := mL.Pin(res[0])
+		if err := mRaw.PinTemp(res[0]); err != nil {
+			return nil, translateMatrixErr(st, mL, err)
+		}
 		cs := &captureState{
 			tables: make(map[uintptr]*stTableData),
 			funcs:  make(map[uintptr]*stFuncData),
 		}
-		if getupPin != nil {
-			cs.getupFn = getupPin.Value()
-		}
-		if dumpPin != nil {
-			cs.dumpFn = dumpPin.Value()
-		}
 		root, err := captureTable(mL, mL.TableOf(res[0]), cs)
-		rootPin.Release()
 		if err != nil {
-			return nil, err
+			return nil, translateMatrixErr(st, mL, err)
 		}
 		root.totalBytes = cs.totalBytes
 
@@ -804,25 +1071,51 @@ func preloadShareTableCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, e
 		}
 		ms.tok = node.Objs().Put(runtime.KindShareMatrix, root)
 
-		mt, created := st.NewMetatable(metaMatrixState)
+		mt, created, err := st.NewMetatable(metaMatrixState)
+		if err != nil {
+			ms.close()
+			return nil, err
+		}
 		if created {
-			_ = mt.SetString("__index", mt.Value())
-			_ = mt.SetString("close", st.NewFunc("matrix.close", func(cst *moelua.State, cargs []moelua.Value) ([]moelua.Value, error) {
-				if len(cargs) == 0 {
-					return nil, nil
+			rollbackMatrixMT := func(err error) ([]moelua.Value, error) {
+				if reg := st.Registry(); reg != nil {
+					_ = reg.SetString(metaMatrixState, moelua.Nil())
 				}
-				if m, ok := cst.CheckUserdata[*matrixState](cargs[0], metaMatrixState); ok {
-					m.close()
+				ms.close()
+				return nil, err
+			}
+			stRaw := st.Raw()
+			mtMark := stRaw.PinTempMark()
+			if err := stRaw.PinTemp(mt.Value()); err != nil {
+				stRaw.UnpinTemp(mtMark)
+				return rollbackMatrixMT(err)
+			}
+			setMTMethod := func(field, name string, fn moelua.GoFunc) error {
+				f, err := st.NewFunc(name, fn)
+				if err != nil {
+					return err
 				}
+				return mt.SetString(field, f)
+			}
+			if err := mt.SetString("__index", mt.Value()); err != nil {
+				stRaw.UnpinTemp(mtMark)
+				return rollbackMatrixMT(err)
+			}
+			if err := setMTMethod("close", "matrix.close", func(cst *moelua.State, cargs []moelua.Value) ([]moelua.Value, error) {
+				m, err := cst.CheckUserdata[*matrixState](cargs, 1, metaMatrixState)
+				if err != nil {
+					return nil, err
+				}
+				m.close()
 				return nil, nil
-			}))
-			_ = mt.SetString("getptr", st.NewFunc("matrix.getptr", func(cst *moelua.State, cargs []moelua.Value) ([]moelua.Value, error) {
-				if len(cargs) == 0 {
-					return nil, errors.New("expected BOXMATRIXSTATE")
-				}
-				m, ok := cst.CheckUserdata[*matrixState](cargs[0], metaMatrixState)
-				if !ok {
-					return nil, errors.New("expected BOXMATRIXSTATE")
+			}); err != nil {
+				stRaw.UnpinTemp(mtMark)
+				return rollbackMatrixMT(err)
+			}
+			if err := setMTMethod("getptr", "matrix.getptr", func(cst *moelua.State, cargs []moelua.Value) ([]moelua.Value, error) {
+				m, err := cst.CheckUserdata[*matrixState](cargs, 1, metaMatrixState)
+				if err != nil {
+					return nil, err
 				}
 				m.mu.Lock()
 				tok := m.tok
@@ -832,14 +1125,14 @@ func preloadShareTableCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, e
 					return nil, nil
 				}
 				return []moelua.Value{runtime.LightUDToken(tok)}, nil
-			}))
-			_ = mt.SetString("size", st.NewFunc("matrix.size", func(cst *moelua.State, cargs []moelua.Value) ([]moelua.Value, error) {
-				if len(cargs) == 0 {
-					return nil, errors.New("expected BOXMATRIXSTATE")
-				}
-				m, ok := cst.CheckUserdata[*matrixState](cargs[0], metaMatrixState)
-				if !ok {
-					return nil, errors.New("expected BOXMATRIXSTATE")
+			}); err != nil {
+				stRaw.UnpinTemp(mtMark)
+				return rollbackMatrixMT(err)
+			}
+			if err := setMTMethod("size", "matrix.size", func(cst *moelua.State, cargs []moelua.Value) ([]moelua.Value, error) {
+				m, err := cst.CheckUserdata[*matrixState](cargs, 1, metaMatrixState)
+				if err != nil {
+					return nil, err
 				}
 				m.mu.Lock()
 				var sz int64
@@ -848,16 +1141,27 @@ func preloadShareTableCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, e
 				}
 				m.mu.Unlock()
 				return []moelua.Value{moelua.Int(sz)}, nil
-			}))
-			_ = mt.SetString("__gc", st.NewFunc("matrix.__gc", func(cst *moelua.State, cargs []moelua.Value) ([]moelua.Value, error) {
+			}); err != nil {
+				stRaw.UnpinTemp(mtMark)
+				return rollbackMatrixMT(err)
+			}
+			if err := setMTMethod("__gc", "matrix.__gc", func(cst *moelua.State, cargs []moelua.Value) ([]moelua.Value, error) {
 				if len(cargs) == 0 {
 					return nil, nil
 				}
-				if m, ok := cst.CheckUserdata[*matrixState](cargs[0], metaMatrixState); ok {
+				m, ok, err := cst.TestUserdata[*matrixState](cargs[0], metaMatrixState)
+				if err != nil {
+					return nil, err
+				}
+				if ok {
 					m.close()
 				}
 				return nil, nil
-			}))
+			}); err != nil {
+				stRaw.UnpinTemp(mtMark)
+				return rollbackMatrixMT(err)
+			}
+			stRaw.UnpinTemp(mtMark)
 		}
 		ud, err := st.NewUserdataWithMeta(ms, mt)
 		if err != nil {
@@ -865,9 +1169,11 @@ func preloadShareTableCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, e
 			return nil, err
 		}
 		return []moelua.Value{ud}, nil
-	}))
+	}); err != nil {
+		return nil, err
+	}
 
-	_ = tbl.SetString("clone", s.NewFunc("sharetable.clone", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+	if err := regFn("clone", "sharetable.clone", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 		if len(args) < 1 {
 			return nil, errors.New("clone requires matrix pointer")
 		}
@@ -884,90 +1190,48 @@ func preloadShareTableCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, e
 			return nil, err
 		}
 		return []moelua.Value{proxyVal}, nil
-	}))
+	}); err != nil {
+		return nil, err
+	}
 
-	_ = tbl.SetString("is_sharedtable", s.NewFunc("sharetable.is_sharedtable", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+	if err := regFn("is_sharedtable", "sharetable.is_sharedtable", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 		if len(args) < 1 || !args[0].IsTable() {
 			return []moelua.Value{moelua.Bool(false)}, nil
 		}
-		return []moelua.Value{moelua.Bool(proxyDataForTable(st, args[0]) != nil)}, nil
-	}))
+		td, err := proxyDataForTable(st, args[0])
+		if err != nil {
+			return nil, err
+		}
+		return []moelua.Value{moelua.Bool(td != nil)}, nil
+	}); err != nil {
+		return nil, err
+	}
 
-	_ = tbl.SetString("stackvalues", s.NewFunc("sharetable.stackvalues", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+	if err := regFn("stackvalues", "sharetable.stackvalues", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 		if len(args) < 1 || !args[0].IsThread() {
-			return nil, errors.New("bad argument #1 to 'stackvalues' (thread expected)")
+			return nil, st.ArgError(1, "thread expected")
 		}
-		co := args[0]
-
-		// Matching lualib-src/lua-sharetable.c:lco_stackvalues: return 0 for the
-		// currently running coroutine; otherwise populate args[1] with stack values.
-		if coroTbl := st.TableOf(st.GetGlobal("coroutine")); coroTbl != nil {
-			if runningFn := coroTbl.GetString("running"); !runningFn.IsNil() {
-				if res, err := st.Call(runningFn); err == nil && len(res) > 0 && st.RawEqual(co, res[0]) {
-					return []moelua.Value{moelua.Int(0)}, nil
-				}
-			}
+		th := st.ThreadOf(args[0])
+		if th == nil {
+			return nil, st.ArgError(1, "thread expected")
 		}
-		if len(args) < 2 || !args[1].IsTable() {
-			return nil, errors.New("bad argument #2 to 'stackvalues' (table expected)")
-		}
-		out := st.TableOf(args[1])
-
-		dbg := st.TableOf(st.GetGlobal("debug"))
-		if dbg == nil {
+		// Match lualib-src/lua-sharetable.c:lco_stackvalues: return 0 directly for
+		// the currently running coroutine (without consulting _G.coroutine.running).
+		if th.StatusString() == "running" {
 			return []moelua.Value{moelua.Int(0)}, nil
 		}
-		getInfo := dbg.GetString("getinfo")
-		getLocal := dbg.GetString("getlocal")
-		if getInfo.IsNil() || getLocal.IsNil() {
-			return []moelua.Value{moelua.Int(0)}, nil
+		if _, err := st.CheckType(args, 2, moelua.TypeTable); err != nil {
+			return nil, err
 		}
-
-		var count int64
-		appendVal := func(v moelua.Value) {
-			if v.IsNil() {
-				return
-			}
-			count++
-			_ = out.SetInt(count, v)
-		}
-
-		whatF := st.String("f")
-		whatFPin := st.Pin(whatF)
-		defer whatFPin.Release()
-
-		for level := int64(0); ; level++ {
-			infoRes, err := st.Call(getInfo, co, moelua.Int(level), whatF)
-			if err != nil || len(infoRes) == 0 || !infoRes[0].IsTable() {
-				break
-			}
-			infoTbl := st.TableOf(infoRes[0])
-			appendVal(infoTbl.GetString("func"))
-
-			// Enumerate all positive local/temporary slots on this frame.
-			for idx := int64(1); ; idx++ {
-				locRes, err := st.Call(getLocal, co, moelua.Int(level), moelua.Int(idx))
-				if err != nil || len(locRes) == 0 || locRes[0].IsNil() {
-					break
-				}
-				if len(locRes) >= 2 {
-					appendVal(locRes[1])
-				}
-			}
-			// Enumerate all negative vararg slots on this frame.
-			for idx := int64(-1); ; idx-- {
-				locRes, err := st.Call(getLocal, co, moelua.Int(level), moelua.Int(idx))
-				if err != nil || len(locRes) == 0 || locRes[0].IsNil() {
-					break
-				}
-				if len(locRes) >= 2 {
-					appendVal(locRes[1])
-				}
-			}
-		}
-
-		return []moelua.Value{moelua.Int(count)}, nil
-	}))
+		// Gap: upstream lco_stackvalues transfers raw thread stack slots via
+		// lua_gettop + lua_xmove + lua_seti + lua_xmove. MoeLua v0.2.0-alpha.3
+		// exposes debug frame APIs (StackDepth/GetStackInfo/GetLocal) but no public
+		// raw stack-slot transfer API, and sharetable.lua already performs frame
+		// traversal separately. Do not substitute debug-frame walking here.
+		return []moelua.Value{moelua.Int(0)}, nil
+	}); err != nil {
+		return nil, err
+	}
 
 	return []moelua.Value{tbl.Value()}, nil
 }

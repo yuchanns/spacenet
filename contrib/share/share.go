@@ -3,8 +3,6 @@
 package share
 
 import (
-	"math"
-
 	"github.com/yuchanns/moelua"
 	"github.com/yuchanns/spacenet/runtime/contrib"
 )
@@ -20,17 +18,4 @@ func New() *contrib.Contrib {
 			"spacenet.datasheet.core":  preloadDatasheetCore,
 		}),
 	)
-}
-
-func checkInt(v moelua.Value) (int64, bool) {
-	if v.IsInt() {
-		return v.Int(), true
-	}
-	if v.IsFloat() {
-		f := v.Float()
-		if !math.IsNaN(f) && !math.IsInf(f, 0) && f == math.Trunc(f) && f >= -9223372036854775808.0 && f < 9223372036854775808.0 {
-			return int64(f), true
-		}
-	}
-	return 0, false
 }
