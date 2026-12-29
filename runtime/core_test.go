@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -88,7 +90,10 @@ func TestMsgRegistryGenerationSafety(t *testing.T) {
 }
 
 func TestSeriRoundTripAndPairs(t *testing.T) {
-	s := moelua.New()
+	s, err := moelua.New()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Close()
 
 	res, err := s.DoString(`
@@ -184,7 +189,10 @@ func TestInitContribFailureDoesNotDeadlock(t *testing.T) {
 }
 
 func TestUnpackGoValuesRejectsNonComparableKey(t *testing.T) {
-	s := moelua.New()
+	s, err := moelua.New()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Close()
 
 	res, err := s.DoString(`return { [{1, 2}] = "val" }`)
@@ -204,7 +212,7 @@ type dummyService struct {
 	releaseCh chan struct{}
 }
 
-func (d *dummyService) Init(_ *Actor, _ string) error      { return nil }
+func (d *dummyService) Init(_ *Actor, _ string) error { return nil }
 func (d *dummyService) Dispatch(a *Actor, _ *Message) error {
 	if d.releaseCh != nil {
 		<-d.releaseCh
@@ -414,5 +422,87 @@ func TestObjRegistryGeneric(t *testing.T) {
 	}
 	if reg.Delete(KindSprotoObj, tok2) {
 		t.Fatal("Delete already-deleted token returned true")
+	}
+}
+
+func TestStatTimeZeroStartAndOutsideDispatch(t *testing.T) {
+	n, err := NewNode(Config{Threads: 1, LogOutput: io.Discard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+
+	dispatched := make(chan string, 1)
+	n.svcMu.Lock()
+	n.services["stat_probe"] = func() ServiceHandler {
+		return &callbackService{onDispatch: func(a *Actor, _ *Message) {
+			got, _ := n.Command(a, "STAT", "time")
+			dispatched <- got
+		}}
+	}
+	n.svcMu.Unlock()
+
+	h, err := n.Launch("stat_probe", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	actor := n.handles.Grab(h)
+	if actor == nil {
+		t.Fatal("failed to grab launched actor")
+	}
+	defer actor.Release()
+
+	// 1. Freshly launched actor outside dispatch uses -1 sentinel -> STAT time is "0".
+	if got := actor.cpuStartNS.Load(); got != -1 {
+		t.Fatalf("initial cpuStartNS = %d, want -1", got)
+	}
+	if got, ok := n.Command(actor, "STAT", "time"); !ok || got != "0" {
+		t.Fatalf("outside dispatch STAT time = (%q, %v), want (\"0\", true)", got, ok)
+	}
+
+	// 2. Inside dispatch with zero starting CPU reading (e.g. Windows GetThreadTimes 0)
+	//    must format as float ("0.000000" or elapsed), never disabled sentinel "0".
+	actor.profile.Store(true)
+	actor.cpuStartNS.Store(0)
+	if got, ok := n.Command(actor, "STAT", "time"); !ok || got == "0" || !strings.Contains(got, ".") {
+		t.Fatalf("zero-start enabled STAT time = (%q, %v), want float-formatted string", got, ok)
+	}
+
+	// 3. Negative elapsed delta clamps to "0.000000" (still formatted as enabled).
+	actor.cpuStartNS.Store(math.MaxInt64)
+	if got, ok := n.Command(actor, "STAT", "time"); !ok || got != "0.000000" {
+		t.Fatalf("clamped zero-delta enabled STAT time = (%q, %v), want (\"0.000000\", true)", got, ok)
+	}
+
+	// 4. Explicitly disabled profile returns "0" even when cpuStartNS == 0.
+	actor.profile.Store(false)
+	actor.cpuStartNS.Store(0)
+	if got, ok := n.Command(actor, "STAT", "time"); !ok || got != "0" {
+		t.Fatalf("disabled profile STAT time = (%q, %v), want (\"0\", true)", got, ok)
+	}
+
+	// 5. Real dispatch with profile enabled formats inside dispatch and resets cpuStartNS to -1 after.
+	actor.cpuStartNS.Store(-1)
+	actor.profile.Store(true)
+	if ret := n.Send(nil, 0, h, PTypeText, 1, []byte("ping")); ret < 0 {
+		t.Fatalf("Send returned %d", ret)
+	}
+	select {
+	case got := <-dispatched:
+		if got == "0" || !strings.Contains(got, ".") {
+			t.Fatalf("in-dispatch STAT time = %q, want float-formatted string", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for stat_probe dispatch")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for actor.cpuStartNS.Load() != -1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := actor.cpuStartNS.Load(); got != -1 {
+		t.Fatalf("post-dispatch cpuStartNS = %d, want -1", got)
+	}
+	if got, ok := n.Command(actor, "STAT", "time"); !ok || got != "0" {
+		t.Fatalf("post-dispatch STAT time = (%q, %v), want (\"0\", true)", got, ok)
 	}
 }

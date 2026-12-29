@@ -137,15 +137,37 @@ func preloadLTLSInit(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) 
 	if err != nil {
 		return nil, err
 	}
-	tbl := s.NewTable(0, 2)
-	_ = tbl.SetString("constructor", s.NewFunc("ltls.init.constructor", func(_ *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
+	raw := s.Raw()
+	mark := raw.PinTempMark()
+	defer raw.UnpinTemp(mark)
+
+	tbl, err := s.NewTable(0, 2)
+	if err != nil {
+		return nil, err
+	}
+	if err := raw.PinTemp(tbl.Value()); err != nil {
+		return nil, err
+	}
+	ctor, err := s.NewFunc("ltls.init.constructor", func(_ *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 		mgr.inited.Store(true)
 		return nil, nil
-	}))
-	_ = tbl.SetString("destructor", s.NewFunc("ltls.init.destructor", func(_ *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := tbl.SetString("constructor", ctor); err != nil {
+		return nil, err
+	}
+	dtor, err := s.NewFunc("ltls.init.destructor", func(_ *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 		mgr.inited.Store(false)
 		return nil, nil
-	}))
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := tbl.SetString("destructor", dtor); err != nil {
+		return nil, err
+	}
 	return []moelua.Value{tbl.Value()}, nil
 }
 
@@ -157,9 +179,31 @@ func preloadLTLS(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 	if !mgr.inited.Load() {
 		return nil, errors.New("ltls need init, Put enablessl = true in you config file.")
 	}
-	tbl := s.NewTable(0, 2)
-	_ = tbl.SetString("newctx", s.NewFunc("ltls.newctx", mgr.lNewCtx))
-	_ = tbl.SetString("newtls", s.NewFunc("ltls.newtls", mgr.lNewTLS))
+	raw := s.Raw()
+	mark := raw.PinTempMark()
+	defer raw.UnpinTemp(mark)
+
+	tbl, err := s.NewTable(0, 2)
+	if err != nil {
+		return nil, err
+	}
+	if err := raw.PinTemp(tbl.Value()); err != nil {
+		return nil, err
+	}
+	newCtxFn, err := s.NewFunc("ltls.newctx", mgr.lNewCtx)
+	if err != nil {
+		return nil, err
+	}
+	if err := tbl.SetString("newctx", newCtxFn); err != nil {
+		return nil, err
+	}
+	newTLSFn, err := s.NewFunc("ltls.newtls", mgr.lNewTLS)
+	if err != nil {
+		return nil, err
+	}
+	if err := tbl.SetString("newtls", newTLSFn); err != nil {
+		return nil, err
+	}
 	return []moelua.Value{tbl.Value()}, nil
 }
 
@@ -167,6 +211,12 @@ type sslCtx struct {
 	mu   sync.Mutex
 	cfg  *tls.Config
 	cert []tls.Certificate
+}
+
+func rollbackMetatable(s *moelua.State, name string) {
+	if reg := s.Registry(); reg != nil {
+		_ = reg.SetString(name, moelua.Nil())
+	}
 }
 
 func (m *tlsManager) lNewCtx(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
@@ -180,16 +230,28 @@ func (m *tlsManager) lNewCtx(s *moelua.State, _ []moelua.Value) ([]moelua.Value,
 		}
 	}
 	ctx := &sslCtx{cfg: cfg}
-	mt, created := s.NewMetatable(metaSSLCtx)
-	if created {
-		idx := s.NewTable(0, 2)
-		_ = idx.SetString("set_cert", s.NewFunc("sslctx.set_cert", lCtxSetCert))
-		_ = idx.SetString("set_ciphers", s.NewFunc("sslctx.set_ciphers", lCtxSetCiphers))
-		_ = mt.SetString("__index", idx.Value())
-		_ = mt.SetString("__gc", s.NewFunc("sslctx.__gc", func(_ *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
-			return nil, nil
-		}))
+
+	raw := s.Raw()
+	mark := raw.PinTempMark()
+	defer raw.UnpinTemp(mark)
+
+	mt, created, err := s.NewMetatable(metaSSLCtx)
+	if err != nil {
+		return nil, err
 	}
+	if err := raw.PinTemp(mt.Value()); err != nil {
+		if created {
+			rollbackMetatable(s, metaSSLCtx)
+		}
+		return nil, err
+	}
+	if created {
+		if err := initSSLCtxMetatable(s, mt); err != nil {
+			rollbackMetatable(s, metaSSLCtx)
+			return nil, err
+		}
+	}
+	// ssl_ctx uses 0 uservalue slots (matching ltls.c:336 lua_newuserdatauv(..., 0)).
 	ud, err := s.NewUserdataWithMeta(ctx, mt)
 	if err != nil {
 		return nil, err
@@ -197,30 +259,74 @@ func (m *tlsManager) lNewCtx(s *moelua.State, _ []moelua.Value) ([]moelua.Value,
 	return []moelua.Value{ud}, nil
 }
 
-func checkSSLCtx(s *moelua.State, args []moelua.Value, idx int) (*sslCtx, error) {
-	if idx >= len(args) {
-		return nil, errors.New("need sslctx")
+func initSSLCtxMetatable(s *moelua.State, mt *moelua.Table) error {
+	raw := s.Raw()
+	mark := raw.PinTempMark()
+	defer raw.UnpinTemp(mark)
+
+	idx, err := s.NewTable(0, 2)
+	if err != nil {
+		return err
 	}
-	ctx, ok := s.CheckUserdata[*sslCtx](args[idx], metaSSLCtx)
-	if !ok || ctx == nil {
+	if err := raw.PinTemp(idx.Value()); err != nil {
+		return err
+	}
+	setCertFn, err := s.NewFunc("sslctx.set_cert", lCtxSetCert)
+	if err != nil {
+		return err
+	}
+	if err := idx.SetString("set_cert", setCertFn); err != nil {
+		return err
+	}
+	setCiphersFn, err := s.NewFunc("sslctx.set_ciphers", lCtxSetCiphers)
+	if err != nil {
+		return err
+	}
+	if err := idx.SetString("set_ciphers", setCiphersFn); err != nil {
+		return err
+	}
+	if err := mt.SetString("__index", idx.Value()); err != nil {
+		return err
+	}
+	gcFn, err := s.NewFunc("sslctx.__gc", func(_ *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
+		return nil, nil
+	})
+	if err != nil {
+		return err
+	}
+	return mt.SetString("__gc", gcFn)
+}
+
+func checkSSLCtx(s *moelua.State, args []moelua.Value, arg int) (*sslCtx, error) {
+	ctx, err := s.CheckUserdata[*sslCtx](args, arg, metaSSLCtx)
+	if err != nil || ctx == nil {
 		return nil, errors.New("need sslctx")
 	}
 	return ctx, nil
 }
 
+// tlsRawToString converts a Lua string or number to a Go string matching
+// PUC-Rio Lua 5.5's lua_tolstring/lua_tostring (without invoking __tostring).
+func tlsRawToString(s *moelua.State, v moelua.Value) (string, bool) {
+	if v.IsString() || v.IsNumber() {
+		return s.FormatValue(v), true
+	}
+	return "", false
+}
+
 func lCtxSetCert(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
-	ctx, err := checkSSLCtx(s, args, 0)
+	ctx, err := checkSSLCtx(s, args, 1)
 	if err != nil {
 		return nil, err
 	}
 	if len(args) < 3 {
 		return nil, errors.New("need certfile and private key")
 	}
-	certFile, ok := s.ToString(args[1])
+	certFile, ok := tlsRawToString(s, args[1])
 	if !ok || certFile == "" {
 		return nil, errors.New("need certfile")
 	}
-	keyFile, ok := s.ToString(args[2])
+	keyFile, ok := tlsRawToString(s, args[2])
 	if !ok || keyFile == "" {
 		return nil, errors.New("need private key")
 	}
@@ -325,14 +431,17 @@ func parseCipherList(spec string) ([]uint16, error) {
 }
 
 func lCtxSetCiphers(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
-	ctx, err := checkSSLCtx(s, args, 0)
+	ctx, err := checkSSLCtx(s, args, 1)
 	if err != nil {
 		return nil, err
 	}
-	if len(args) < 2 || !args[1].IsString() {
+	if len(args) < 2 {
 		return nil, errors.New("need cipher list")
 	}
-	spec, _ := s.ToString(args[1])
+	spec, ok := tlsRawToString(s, args[1])
+	if !ok {
+		return nil, errors.New("need cipher list")
+	}
 	suites, err := parseCipherList(spec)
 	if err != nil {
 		return nil, err
@@ -467,13 +576,11 @@ func (sess *tlsSession) close() {
 }
 
 func (m *tlsManager) lNewTLS(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
-	method := "nil"
-	if len(args) >= 1 && !args[0].IsNil() {
-		if str, ok := s.ToString(args[0]); ok {
-			method = str
-		}
+	method, err := s.OptString(args, 1, "nil")
+	if err != nil {
+		return nil, err
 	}
-	ctx, err := checkSSLCtx(s, args, 1)
+	ctx, err := checkSSLCtx(s, args, 2)
 	if err != nil {
 		return nil, err
 	}
@@ -486,9 +593,9 @@ func (m *tlsManager) lNewTLS(s *moelua.State, args []moelua.Value) ([]moelua.Val
 	case "client":
 		isServer = false
 		if len(args) >= 3 && !args[2].IsNil() {
-			host, ok := s.ToString(args[2])
-			if !ok {
-				return nil, errors.New("bad argument #3 to 'newtls' (string expected)")
+			host, err := s.CheckString(args, 3)
+			if err != nil {
+				return nil, err
 			}
 			cfg.ServerName = host
 		}
@@ -508,32 +615,97 @@ func (m *tlsManager) lNewTLS(s *moelua.State, args []moelua.Value) ([]moelua.Val
 		return nil, errors.New("tls manager is closed")
 	}
 
-	mt, created := s.NewMetatable(metaTLSCtx)
-	if created {
-		idx := s.NewTable(0, 6)
-		_ = idx.SetString("close", s.NewFunc("tls.close", lTLSClose))
-		_ = idx.SetString("finished", s.NewFunc("tls.finished", lTLSFinished))
-		_ = idx.SetString("handshake", s.NewFunc("tls.handshake", lTLSHandshake))
-		_ = idx.SetString("read", s.NewFunc("tls.read", lTLSRead))
-		_ = idx.SetString("write", s.NewFunc("tls.write", lTLSWrite))
-		_ = idx.SetString("set_ext_host_name", s.NewFunc("tls.set_ext_host_name", lTLSSetHost))
-		_ = mt.SetString("__index", idx.Value())
-		_ = mt.SetString("__gc", s.NewFunc("tls.__gc", lTLSClose))
-	}
-	ud, err := s.NewUserdataWithMeta(sess, mt)
+	raw := s.Raw()
+	mark := raw.PinTempMark()
+	defer raw.UnpinTemp(mark)
+
+	// Allocate 1 uservalue slot to strongly retain the Lua ssl_ctx userdata
+	// (matching ltls.c:364-369 lua_newuserdatauv(..., 1) + lua_setiuservalue(..., 1)).
+	ud, err := s.NewUserdata(sess, 1)
 	if err != nil {
+		sess.close()
+		return nil, err
+	}
+	if err := raw.PinTemp(ud); err != nil {
+		sess.close()
+		return nil, err
+	}
+	if !s.SetUserValue(ud, 1, args[1]) {
+		sess.close()
+		return nil, errors.New("failed to bind ssl_ctx uservalue")
+	}
+
+	mt, created, err := s.NewMetatable(metaTLSCtx)
+	if err != nil {
+		sess.close()
+		return nil, err
+	}
+	if err := raw.PinTemp(mt.Value()); err != nil {
+		if created {
+			rollbackMetatable(s, metaTLSCtx)
+		}
+		sess.close()
+		return nil, err
+	}
+	if created {
+		if err := initTLSCtxMetatable(s, mt); err != nil {
+			rollbackMetatable(s, metaTLSCtx)
+			sess.close()
+			return nil, err
+		}
+	}
+	if err := s.SetMetatable(ud, mt); err != nil {
 		sess.close()
 		return nil, err
 	}
 	return []moelua.Value{ud}, nil
 }
 
-func checkTLSSession(s *moelua.State, args []moelua.Value, allowClosed bool) (*tlsSession, error) {
-	if len(args) == 0 {
-		return nil, errors.New("need tls context")
+func initTLSCtxMetatable(s *moelua.State, mt *moelua.Table) error {
+	raw := s.Raw()
+	mark := raw.PinTempMark()
+	defer raw.UnpinTemp(mark)
+
+	idx, err := s.NewTable(0, 6)
+	if err != nil {
+		return err
 	}
-	sess, ok := s.CheckUserdata[*tlsSession](args[0], metaTLSCtx)
-	if !ok || sess == nil {
+	if err := raw.PinTemp(idx.Value()); err != nil {
+		return err
+	}
+	methods := []struct {
+		name string
+		fn   moelua.GoFunc
+	}{
+		{"close", lTLSClose},
+		{"finished", lTLSFinished},
+		{"handshake", lTLSHandshake},
+		{"read", lTLSRead},
+		{"write", lTLSWrite},
+		{"set_ext_host_name", lTLSSetHost},
+	}
+	for _, m := range methods {
+		fv, ferr := s.NewFunc("tls."+m.name, m.fn)
+		if ferr != nil {
+			return ferr
+		}
+		if err := idx.SetString(m.name, fv); err != nil {
+			return err
+		}
+	}
+	if err := mt.SetString("__index", idx.Value()); err != nil {
+		return err
+	}
+	gcFn, err := s.NewFunc("tls.__gc", lTLSClose)
+	if err != nil {
+		return err
+	}
+	return mt.SetString("__gc", gcFn)
+}
+
+func checkTLSSession(s *moelua.State, args []moelua.Value, allowClosed bool) (*tlsSession, error) {
+	sess, err := s.CheckUserdata[*tlsSession](args, 1, metaTLSCtx)
+	if err != nil || sess == nil {
 		return nil, errors.New("need tls context")
 	}
 	sess.mu.Lock()
@@ -589,7 +761,7 @@ func lTLSSetHost(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 	}
 	host := ""
 	if len(args) >= 2 && !args[1].IsNil() {
-		host, _ = s.ToString(args[1])
+		host, _ = tlsRawToString(s, args[1])
 	}
 	sess.mu.Lock()
 	if !sess.hsStarted {
@@ -624,7 +796,7 @@ func lTLSHandshake(s *moelua.State, args []moelua.Value) ([]moelua.Value, error)
 	sess.bio.mu.Unlock()
 
 	if len(args) >= 2 && !args[1].IsNil() {
-		if str, ok := s.ToString(args[1]); ok && len(str) > 0 {
+		if str, ok := tlsRawToString(s, args[1]); ok && len(str) > 0 {
 			sess.bio.feed([]byte(str))
 		}
 	}
@@ -658,7 +830,11 @@ func lTLSHandshake(s *moelua.State, args []moelua.Value) ([]moelua.Value, error)
 	}
 	out := sess.bio.drainOut()
 	if len(out) > 0 {
-		return []moelua.Value{s.String(string(out))}, nil
+		sv, serr := s.NewString(string(out))
+		if serr != nil {
+			return nil, serr
+		}
+		return []moelua.Value{sv}, nil
 	}
 	return nil, nil
 }
@@ -680,7 +856,7 @@ func lTLSRead(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 	}
 
 	if len(args) >= 2 && !args[1].IsNil() {
-		if str, ok := s.ToString(args[1]); ok && len(str) > 0 {
+		if str, ok := tlsRawToString(s, args[1]); ok && len(str) > 0 {
 			sess.bio.feed([]byte(str))
 		}
 	}
@@ -706,7 +882,11 @@ func lTLSRead(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 	if len(out) == 0 && rerr != nil && !errors.Is(rerr, io.EOF) {
 		return nil, fmt.Errorf("SSL_read error: %w", rerr)
 	}
-	return []moelua.Value{s.String(string(out))}, nil
+	sv, serr := s.NewString(string(out))
+	if serr != nil {
+		return nil, serr
+	}
+	return []moelua.Value{sv}, nil
 }
 
 func lTLSWrite(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
@@ -716,7 +896,7 @@ func lTLSWrite(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 	}
 	var plain string
 	if len(args) >= 2 && !args[1].IsNil() {
-		plain, _ = s.ToString(args[1])
+		plain, _ = tlsRawToString(s, args[1])
 	}
 	if len(plain) > 0 {
 		sess.bio.mu.Lock()
@@ -740,12 +920,22 @@ func lTLSWrite(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 		}
 	}
 	out := sess.bio.drainOut()
-	return []moelua.Value{s.String(string(out))}, nil
+	sv, serr := s.NewString(string(out))
+	if serr != nil {
+		return nil, serr
+	}
+	return []moelua.Value{sv}, nil
 }
 
 func lTLSClose(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
-	sess, err := checkTLSSession(s, args, true)
+	if len(args) == 0 {
+		return nil, nil
+	}
+	sess, ok, err := s.TestUserdata[*tlsSession](args[0], metaTLSCtx)
 	if err != nil {
+		return nil, err
+	}
+	if !ok || sess == nil {
 		return nil, nil
 	}
 	sess.close()

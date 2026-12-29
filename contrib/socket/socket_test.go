@@ -52,7 +52,10 @@ func (f onlyDirsFS) Open(name string) (fs.File, error) {
 }
 
 func jitSupported() bool {
-	s := moelua.New(moelua.WithJIT())
+	s, err := moelua.New(moelua.WithJIT())
+	if err != nil {
+		return false
+	}
 	defer s.Close()
 	return s.JITEnabled()
 }
@@ -216,17 +219,17 @@ func TestDNSResolverWithMockUDPServer(t *testing.T) {
 			}
 			// Build minimal valid DNS response copying question section.
 			resp := make([]byte, 0, n+16)
-			resp = append(resp, buf[0], buf[1])             // TID
-			resp = append(resp, 0x81, 0x80)                 // QR=1, RD=1, RA=1
-			resp = append(resp, 0x00, 0x01, 0x00, 0x01)     // QDCOUNT=1, ANCOUNT=1
-			resp = append(resp, 0x00, 0x00, 0x00, 0x00)     // NSCOUNT=0, ARCOUNT=0
-			resp = append(resp, buf[12:n]...)               // Question
-			resp = append(resp, 0xc0, 0x0c)                 // Name ptr to offset 12
-			resp = binary.BigEndian.AppendUint16(resp, 1)   // TYPE A
-			resp = binary.BigEndian.AppendUint16(resp, 1)   // CLASS IN
-			resp = binary.BigEndian.AppendUint32(resp, 60)  // TTL 60s
-			resp = binary.BigEndian.AppendUint16(resp, 4)   // RDLENGTH 4
-			resp = append(resp, 127, 0, 0, 42)              // 127.0.0.42
+			resp = append(resp, buf[0], buf[1])            // TID
+			resp = append(resp, 0x81, 0x80)                // QR=1, RD=1, RA=1
+			resp = append(resp, 0x00, 0x01, 0x00, 0x01)    // QDCOUNT=1, ANCOUNT=1
+			resp = append(resp, 0x00, 0x00, 0x00, 0x00)    // NSCOUNT=0, ARCOUNT=0
+			resp = append(resp, buf[12:n]...)              // Question
+			resp = append(resp, 0xc0, 0x0c)                // Name ptr to offset 12
+			resp = binary.BigEndian.AppendUint16(resp, 1)  // TYPE A
+			resp = binary.BigEndian.AppendUint16(resp, 1)  // CLASS IN
+			resp = binary.BigEndian.AppendUint32(resp, 60) // TTL 60s
+			resp = binary.BigEndian.AppendUint16(resp, 4)  // RDLENGTH 4
+			resp = append(resp, 127, 0, 0, 42)             // 127.0.0.42
 			_, _ = pc.WriteTo(resp, addr)
 		}
 	}()
@@ -511,9 +514,9 @@ end)
 }
 
 // TestBindNonZeroFDRejectedAndOrphanListenerRetired verifies both:
-// 1. socketdriver.bind(nonzero) fails explicitly rather than returning a broken ID.
-// 2. When a listener's owning actor exits, a subsequent accept closes the child
-//    and retires the orphaned listener.
+//  1. socketdriver.bind(nonzero) fails explicitly rather than returning a broken ID.
+//  2. When a listener's owning actor exits, a subsequent accept closes the child
+//     and retires the orphaned listener.
 func TestBindNonZeroFDRejectedAndOrphanListenerRetired(t *testing.T) {
 	probe, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -1286,4 +1289,97 @@ func TestUpstreamTestDNSOnline(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	t.Fatalf("timeout waiting for testdns.lua\nstdout:\n%s\nlogs:\n%s", stdout.String(), logs.String())
+}
+
+// TestNetpackToStringTokenGuards verifies netpack.tostring rejects debug.upvalueid,
+// already-freed buffers, and oversized lengths, while accepting nil/valid buffers
+// and freeing valid message tokens on success.
+func TestNetpackToStringTokenGuards(t *testing.T) {
+	customFS := fstest.MapFS{
+		"service/np_guard.lua": &fstest.MapFile{Data: []byte(`
+local spacenet = require "spacenet"
+local np = require "spacenet.netpack"
+local sd = require "spacenet.socketdriver"
+
+spacenet.start(function()
+	local v = 1
+	local uv = debug.upvalueid(function() return v end, 1)
+	assert(not pcall(np.tostring, uv, 1), "netpack.tostring must reject debug.upvalueid")
+
+	assert(np.tostring(nil, 0) == "", "netpack.tostring(nil, 0) should return empty string")
+
+	local tok, sz = sd.str2p("hello")
+	assert(not pcall(np.tostring, tok, sz + 10), "netpack.tostring must reject oversized sz")
+	-- Oversized rejection must not have freed tok.
+	assert(np.tostring(tok, sz) == "hello", "valid netpack.tostring failed")
+	-- Consumed token must now be rejected.
+	assert(not pcall(np.tostring, tok, sz), "netpack.tostring must reject freed token")
+
+	-- netpack.pack must reject oversized, stale, and debug.upvalueid tokens (no silent empty 2B pack).
+	local pt, psz = sd.str2p("abc")
+	assert(not pcall(np.pack, pt, psz + 1), "netpack.pack must reject oversized sz")
+	local pk, pksz = np.pack(pt, psz)
+	assert(np.tostring(pk, pksz):sub(3) == "abc")
+	assert(not pcall(sd.drop, pt, psz + 1), "sd.drop must reject oversized sz without freeing")
+	sd.drop(pt, psz)
+	assert(not pcall(sd.drop, pt, psz), "sd.drop must reject stale token")
+	assert(not pcall(np.pack, pt, psz), "netpack.pack must reject stale token")
+	assert(not pcall(np.pack, uv, 1), "netpack.pack must reject debug.upvalueid")
+
+	-- Null lightuserdata (and nil) with non-zero length rejected by netpack.tostring & sd.send.
+	local sb, spool = sd.buffer(), {}
+	for _ = 1, 16 do sd.push(sb, spool, sd.str2p("k")) end
+	local zeroPtr = spool[1]
+	assert(sd.readall(sb, spool) == string.rep("k", 16))
+	assert(np.tostring(zeroPtr, 0) == "", "netpack.tostring(null, 0) should return empty string")
+	assert(not pcall(np.tostring, zeroPtr, 1), "netpack.tostring(null, 1) must fail")
+	assert(not pcall(np.tostring, nil, 1), "netpack.tostring(nil, 1) must fail")
+	assert(not pcall(sd.send, -1, zeroPtr, 1), "socketdriver.send(-1, null, 1) must fail")
+	local okZ0, retZ0 = pcall(sd.send, -1, zeroPtr, 0)
+	assert(okZ0 and retZ0 == false, "socketdriver.send(-1, null, 0) should report closed fd false")
+
+	-- Two-pass socketdriver.send table traversal on closed fd (-1).
+	local function sendProbe(changed)
+		local seen = {}
+		local tbl = setmetatable({}, {
+			__index = function(_, i)
+				seen[#seen + 1] = i
+				if i == 1 then
+					if changed and #seen > 2 then return "longer" else return "xy" end
+				end
+			end,
+		})
+		local ok, ret = pcall(sd.send, -1, tbl)
+		return ok, ret, table.concat(seen, ",")
+	end
+	local ok1, ret1, s1 = sendProbe(false)
+	assert(ok1 and ret1 == false and s1 == "1,2,1,2", "stable send mismatch: " .. tostring(ok1) .. "," .. tostring(ret1) .. "," .. s1)
+	local ok2, ret2, s2 = sendProbe(true)
+	assert(not ok2 and ret2 == "Invalid strings table" and s2 == "1,2,1", "mutated send mismatch: " .. tostring(ok2) .. "," .. tostring(ret2) .. "," .. s2)
+
+	spacenet.error("NP_GUARD_OK")
+	spacenet.exit()
+end)
+`)},
+	}
+
+	logs := &syncBuf{}
+	node, err := spacenet.New(
+		spacenet.WithThreads(2),
+		spacenet.WithLogOutput(logs),
+		spacenet.WithContrib(socket.New()),
+		spacenet.WithFS(customFS),
+		spacenet.WithStart("np_guard"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.Close()
+	if err := node.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitLog(t, logs, "NP_GUARD_OK")
+	if strings.Contains(logs.String(), "lua call [") {
+		t.Fatalf("np_guard errored:\n%s", logs.String())
+	}
 }

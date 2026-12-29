@@ -12,7 +12,6 @@ import (
 	"net"
 	"os"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -187,8 +186,9 @@ type sockEntry struct {
 }
 
 type manager struct {
-	node   *runtime.Node
-	nextID atomic.Int32
+	node         *runtime.Node
+	nextID       atomic.Int32
+	poolChunkSeq atomic.Uint64
 
 	mu      sync.RWMutex
 	sockets map[int]*sockEntry
@@ -205,6 +205,15 @@ func newManager(n *runtime.Node) *manager {
 	return &manager{
 		node:    n,
 		sockets: make(map[int]*sockEntry),
+	}
+}
+
+func (m *manager) nextPoolChunkID() uint32 {
+	for {
+		id := uint32(m.poolChunkSeq.Add(1))
+		if id != 0 {
+			return id
+		}
 	}
 }
 
@@ -882,55 +891,14 @@ func extractSocketEvent(node *runtime.Node, actor *runtime.Actor, v moelua.Value
 	return nil, errors.New("not a socket event")
 }
 
-func checkInt(v moelua.Value) (int64, bool) {
-	if v.IsInt() {
-		return v.Int(), true
-	}
-	if v.IsFloat() {
-		f := v.Float()
-		iv := int64(f)
-		if float64(iv) == f {
-			return iv, true
-		}
-	}
-	return 0, false
-}
-
-func checkIntState(s *moelua.State, v moelua.Value) (int64, bool) {
-	if iv, ok := checkInt(v); ok {
-		return iv, true
-	}
-	if v.IsString() {
-		if str, ok := s.ToString(v); ok {
-			if iv, err := strconv.ParseInt(strings.TrimSpace(str), 10, 64); err == nil {
-				return iv, true
-			}
-		}
-	}
-	return 0, false
-}
-
-func toInt(v moelua.Value) int64 {
-	if v.IsInt() {
-		return v.Int()
-	}
-	if v.IsFloat() {
-		return int64(v.Float())
-	}
-	return 0
-}
-
 func parseHostPort(s *moelua.State, args []moelua.Value, addrIdx, portIdx int) (string, int, error) {
-	if addrIdx >= len(args) {
-		return "", 0, errors.New("missing address")
-	}
-	addr, ok := s.ToString(args[addrIdx])
-	if !ok {
-		return "", 0, errors.New("address must be a string")
+	addr, err := s.CheckString(args, addrIdx+1)
+	if err != nil {
+		return "", 0, err
 	}
 	if portIdx < len(args) && !args[portIdx].IsNil() {
-		port, ok := checkIntState(s, args[portIdx])
-		if !ok || port < 0 || port > 65535 {
+		port, err := s.CheckInteger(args, portIdx+1)
+		if err != nil || port < 0 || port > 65535 {
 			return "", 0, fmt.Errorf("Invalid port in address %s.", addr)
 		}
 		return addr, int(port), nil
@@ -946,15 +914,15 @@ func parseHostPort(s *moelua.State, args []moelua.Value, addrIdx, portIdx int) (
 	return host, port, nil
 }
 
-func luaToString(s *moelua.State, v moelua.Value) (string, bool) {
+// luaSendElemView returns a transient string view for elem (valid only until
+// the next Lua VM call or GC), avoiding per-element string clones while matching
+// lua-socket.c's lua_tolstring handling of strings and numbers.
+func luaSendElemView(s *moelua.State, raw *vm.State, v moelua.Value) (string, bool) {
 	if v.IsString() {
-		return s.Raw().AsString(v).Str(), true
+		return raw.StringData(raw.AsString(v)), true
 	}
-	if v.IsInt() {
-		return strconv.FormatInt(v.Int(), 10), true
-	}
-	if v.IsFloat() {
-		return vm.FormatFloat(v.Float()), true
+	if v.IsNumber() {
+		return s.FormatValue(v), true
 	}
 	return "", false
 }
@@ -965,64 +933,115 @@ func extractSendPayload(node *runtime.Node, actor *runtime.Actor, s *moelua.Stat
 	}
 	v := args[idx]
 	switch {
-	case v.IsString(), v.IsNumber():
-		str, ok := luaToString(s, v)
-		if !ok {
-			return nil, fmt.Errorf("unsupported send buffer type %s", v.TypeName())
-		}
-		return []byte(str), nil
 	case v.IsTable():
-		tbl := s.TableOf(v)
-		var out []byte
+		// Match lua-socket.c:519-552 two-pass count_size + concat_table without
+		// cloning each Lua string; transient StringData views are consumed before
+		// the next GetIndex call.
+		raw := s.Raw()
+		totalLen := 0
 		for i := int64(1); ; i++ {
-			elem := tbl.GetInt(i)
+			elem, err := s.GetIndex(v, i)
+			if err != nil {
+				return nil, err
+			}
 			if elem.IsNil() {
 				break
 			}
-			str, ok := luaToString(s, elem)
+			str, ok := luaSendElemView(s, raw, elem)
 			if !ok {
-				return nil, errors.New("Invalid strings table")
+				return nil, fmt.Errorf("string expected, got %s", elem.TypeName())
 			}
-			out = append(out, str...)
+			totalLen += len(str)
+		}
+		var out []byte
+		if totalLen > 0 {
+			out = make([]byte, totalLen)
+		}
+		pos := 0
+		rem := totalLen
+		for i := int64(1); ; i++ {
+			elem, err := s.GetIndex(v, i)
+			if err != nil {
+				return nil, err
+			}
+			if elem.IsNil() {
+				break
+			}
+			str, ok := luaSendElemView(s, raw, elem)
+			if !ok || rem < len(str) {
+				break
+			}
+			copy(out[pos:], str)
+			pos += len(str)
+			rem -= len(str)
+		}
+		if rem != 0 {
+			return nil, errors.New("Invalid strings table")
 		}
 		return out, nil
 	case v.IsLightUD():
-		tok, _ := runtime.ExtractToken(v)
-		if tok == 0 {
-			return nil, nil
+		tok, ok := runtime.ExtractToken(v)
+		if !ok {
+			return nil, errors.New("invalid lightuserdata buffer")
 		}
 		sz := -1
-		if idx+1 < len(args) && args[idx+1].IsNumber() {
-			if iv, ok := checkInt(args[idx+1]); ok {
-				sz = int(iv)
-			} else {
-				sz = int(toInt(args[idx+1]))
+		if idx+1 < len(args) && !args[idx+1].IsNil() {
+			sv, err := s.CheckInteger(args, idx+2)
+			if err != nil {
+				return nil, err
 			}
+			if sv < 0 {
+				return nil, s.ArgError(idx+2, "non-negative integer expected")
+			}
+			sz = int(sv)
+		}
+		if tok == 0 {
+			if sz > 0 {
+				return nil, errors.New("null lightuserdata buffer with non-zero size")
+			}
+			return nil, nil
 		}
 		kind, _, _ := runtime.SplitToken(tok)
 		switch kind {
 		case runtime.KindMsgBuf:
-			buf, ok := node.Msgs().Take(tok)
+			buf, ok := node.Msgs().Borrow(tok)
 			if !ok {
-				return nil, nil
+				return nil, errors.New("invalid or freed lightuserdata buffer")
 			}
-			if sz >= 0 && sz < len(buf) {
+			if sz >= 0 && sz > len(buf) {
+				return nil, errors.New("send size exceeds buffer length")
+			}
+			buf, ok = node.Msgs().Take(tok)
+			if !ok {
+				return nil, errors.New("invalid or freed lightuserdata buffer")
+			}
+			if sz >= 0 {
 				return buf[:sz], nil
 			}
 			return buf, nil
 		case runtime.KindDispatchSlot:
-			if data, _, ok := actor.Borrow().Read(tok); ok {
-				if sz >= 0 && sz < len(data) {
-					data = data[:sz]
-				}
-				cp := make([]byte, len(data))
-				copy(cp, data)
-				return cp, nil
+			data, _, ok := actor.Borrow().Read(tok)
+			if !ok {
+				return nil, errors.New("invalid or expired dispatch buffer")
 			}
+			if sz >= 0 && sz > len(data) {
+				return nil, errors.New("send size exceeds buffer length")
+			}
+			if sz >= 0 {
+				data = data[:sz]
+			}
+			cp := make([]byte, len(data))
+			copy(cp, data)
+			return cp, nil
+		default:
+			return nil, errors.New("invalid lightuserdata buffer kind")
 		}
-		return nil, nil
 	default:
-		return nil, fmt.Errorf("unsupported send buffer type %s", v.TypeName())
+		str, err := s.CheckString(args, idx+1)
+		if err != nil {
+			return nil, err
+		}
+		return []byte(str), nil
 	}
 }
 
@@ -1032,46 +1051,68 @@ func preloadSocketDriver(s *moelua.State, _ []moelua.Value) ([]moelua.Value, err
 		return nil, err
 	}
 
-	tbl := s.NewTable(0, 30)
-	funcs := map[string]moelua.GoFunc{
-		"buffer":      mgr.lNewBuffer,
-		"push":        mgr.lPushBuffer,
-		"pop":         mgr.lPopBuffer,
-		"drop":        mgr.lDrop,
-		"readall":     mgr.lReadAll,
-		"clear":       mgr.lClearBuffer,
-		"readline":    mgr.lReadLine,
-		"str2p":       mgr.lStr2P,
-		"header":      mgr.lHeader,
-		"info":        mgr.lInfo,
-		"unpack":      mgr.lUnpack,
-		"connect":     mgr.lConnect,
-		"close":       mgr.lClose,
-		"shutdown":    mgr.lShutdown,
-		"listen":      mgr.lListen,
-		"send":        mgr.lSend,
-		"lsend":       mgr.lSendLow,
-		"bind":        mgr.lBind,
-		"start":       mgr.lStart,
-		"pause":       mgr.lPause,
-		"nodelay":     mgr.lNoDelay,
-		"udp":         mgr.lUDP,
-		"udp_connect": mgr.lUDPConnect,
-		"udp_dial":    mgr.lUDPDial,
-		"udp_listen":  mgr.lUDPListen,
-		"udp_send":    mgr.lUDPSend,
-		"udp_address": mgr.lUDPAddress,
-		"resolve":     mgr.lResolve,
+	raw := s.Raw()
+	mark := raw.PinTempMark()
+	defer raw.UnpinTemp(mark)
+
+	tbl, err := s.NewTable(0, 30)
+	if err != nil {
+		return nil, err
 	}
-	for name, fn := range funcs {
-		_ = tbl.SetString(name, s.NewFunc("socketdriver."+name, fn))
+	if err := raw.PinTemp(tbl.Value()); err != nil {
+		return nil, err
+	}
+	funcs := []struct {
+		name string
+		fn   moelua.GoFunc
+	}{
+		{"buffer", mgr.lNewBuffer},
+		{"push", mgr.lPushBuffer},
+		{"pop", mgr.lPopBuffer},
+		{"drop", mgr.lDrop},
+		{"readall", mgr.lReadAll},
+		{"clear", mgr.lClearBuffer},
+		{"readline", mgr.lReadLine},
+		{"str2p", mgr.lStr2P},
+		{"header", mgr.lHeader},
+		{"info", mgr.lInfo},
+		{"unpack", mgr.lUnpack},
+		{"connect", mgr.lConnect},
+		{"close", mgr.lClose},
+		{"shutdown", mgr.lShutdown},
+		{"listen", mgr.lListen},
+		{"send", mgr.lSend},
+		{"lsend", mgr.lSendLow},
+		{"bind", mgr.lBind},
+		{"start", mgr.lStart},
+		{"pause", mgr.lPause},
+		{"nodelay", mgr.lNoDelay},
+		{"udp", mgr.lUDP},
+		{"udp_connect", mgr.lUDPConnect},
+		{"udp_dial", mgr.lUDPDial},
+		{"udp_listen", mgr.lUDPListen},
+		{"udp_send", mgr.lUDPSend},
+		{"udp_address", mgr.lUDPAddress},
+		{"resolve", mgr.lResolve},
+	}
+	for _, entry := range funcs {
+		fv, ferr := s.NewFunc("socketdriver."+entry.name, entry.fn)
+		if ferr != nil {
+			return nil, ferr
+		}
+		if err := tbl.SetString(entry.name, fv); err != nil {
+			return nil, err
+		}
 	}
 	return []moelua.Value{tbl.Value()}, nil
 }
 
 func (m *manager) lUnpack(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
-	if len(args) < 2 {
+	if len(args) < 1 {
 		return nil, errors.New("unpack requires (msg, sz)")
+	}
+	if _, err := s.CheckInteger(args, 2); err != nil {
+		return nil, err
 	}
 	actor, err := runtime.ActorFromState(s)
 	if err != nil {
@@ -1082,22 +1123,31 @@ func (m *manager) lUnpack(s *moelua.State, args []moelua.Value) ([]moelua.Value,
 		return nil, err
 	}
 
+	if ev.Type == SocketTypeUDP && len(ev.UDPAddr) > 0 {
+		addrVal, serr := s.NewString(string(ev.UDPAddr))
+		if serr != nil {
+			return nil, serr
+		}
+		tok := m.node.Msgs().Alloc(ev.Data)
+		return []moelua.Value{
+			moelua.Int(int64(ev.Type)),
+			moelua.Int(int64(ev.ID)),
+			moelua.Int(int64(ev.UD)),
+			runtime.LightUDToken(tok),
+			addrVal,
+		}, nil
+	}
+
 	var fourth moelua.Value
 	if ev.Type == SocketTypeData || ev.Type == SocketTypeUDP {
 		tok := m.node.Msgs().Alloc(ev.Data)
 		fourth = runtime.LightUDToken(tok)
 	} else {
-		fourth = s.String(ev.Text)
-	}
-
-	if ev.Type == SocketTypeUDP && len(ev.UDPAddr) > 0 {
-		return []moelua.Value{
-			moelua.Int(int64(ev.Type)),
-			moelua.Int(int64(ev.ID)),
-			moelua.Int(int64(ev.UD)),
-			fourth,
-			s.String(string(ev.UDPAddr)),
-		}, nil
+		var serr error
+		fourth, serr = s.NewString(ev.Text)
+		if serr != nil {
+			return nil, serr
+		}
 	}
 	return []moelua.Value{
 		moelua.Int(int64(ev.Type)),
@@ -1212,12 +1262,9 @@ func (m *manager) lStart(s *moelua.State, args []moelua.Value) ([]moelua.Value, 
 	if err != nil {
 		return nil, err
 	}
-	if len(args) < 1 {
-		return nil, errors.New("start requires socket id")
-	}
-	idVal, ok := checkIntState(s, args[0])
-	if !ok {
-		return nil, errors.New("bad argument #1 to 'start' (integer expected)")
+	idVal, err := s.CheckInteger(args, 1)
+	if err != nil {
+		return nil, err
 	}
 	id := int(idVal)
 	e := m.get(id)
@@ -1302,12 +1349,9 @@ func (m *manager) lStart(s *moelua.State, args []moelua.Value) ([]moelua.Value, 
 }
 
 func (m *manager) lPause(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
-	if len(args) < 1 {
-		return nil, errors.New("pause requires socket id")
-	}
-	idVal, ok := checkIntState(s, args[0])
-	if !ok {
-		return nil, errors.New("bad argument #1 to 'pause' (integer expected)")
+	idVal, err := s.CheckInteger(args, 1)
+	if err != nil {
+		return nil, err
 	}
 	e := m.get(int(idVal))
 	if e != nil {
@@ -1319,12 +1363,9 @@ func (m *manager) lPause(s *moelua.State, args []moelua.Value) ([]moelua.Value, 
 }
 
 func (m *manager) lClose(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
-	if len(args) < 1 {
-		return nil, errors.New("close requires socket id")
-	}
-	idVal, ok := checkIntState(s, args[0])
-	if !ok {
-		return nil, errors.New("bad argument #1 to 'close' (integer expected)")
+	idVal, err := s.CheckInteger(args, 1)
+	if err != nil {
+		return nil, err
 	}
 	e := m.get(int(idVal))
 	if e != nil {
@@ -1334,12 +1375,9 @@ func (m *manager) lClose(s *moelua.State, args []moelua.Value) ([]moelua.Value, 
 }
 
 func (m *manager) lShutdown(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
-	if len(args) < 1 {
-		return nil, errors.New("shutdown requires socket id")
-	}
-	idVal, ok := checkIntState(s, args[0])
-	if !ok {
-		return nil, errors.New("bad argument #1 to 'shutdown' (integer expected)")
+	idVal, err := s.CheckInteger(args, 1)
+	if err != nil {
+		return nil, err
 	}
 	e := m.get(int(idVal))
 	if e != nil {
@@ -1349,12 +1387,9 @@ func (m *manager) lShutdown(s *moelua.State, args []moelua.Value) ([]moelua.Valu
 }
 
 func (m *manager) lNoDelay(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
-	if len(args) < 1 {
-		return nil, errors.New("nodelay requires socket id")
-	}
-	idVal, ok := checkIntState(s, args[0])
-	if !ok {
-		return nil, errors.New("bad argument #1 to 'nodelay' (integer expected)")
+	idVal, err := s.CheckInteger(args, 1)
+	if err != nil {
+		return nil, err
 	}
 	e := m.get(int(idVal))
 	if e != nil {
@@ -1381,12 +1416,9 @@ func (m *manager) sendImpl(s *moelua.State, args []moelua.Value, low bool) ([]mo
 	if err != nil {
 		return nil, err
 	}
-	if len(args) < 2 {
-		return nil, errors.New("send requires (id, data)")
-	}
-	idVal, ok := checkIntState(s, args[0])
-	if !ok {
-		return nil, errors.New("bad argument #1 to 'send' (integer expected)")
+	idVal, err := s.CheckInteger(args, 1)
+	if err != nil {
+		return nil, err
 	}
 	id := int(idVal)
 	data, err := extractSendPayload(m.node, actor, s, args, 1)
@@ -1406,12 +1438,9 @@ func (m *manager) lBind(s *moelua.State, args []moelua.Value) ([]moelua.Value, e
 	if err != nil {
 		return nil, err
 	}
-	if len(args) < 1 {
-		return nil, errors.New("bind requires os fd")
-	}
-	fdVal, ok := checkIntState(s, args[0])
-	if !ok {
-		return nil, errors.New("bad argument #1 to 'bind' (integer expected)")
+	fdVal, err := s.CheckInteger(args, 1)
+	if err != nil {
+		return nil, err
 	}
 	fd := int(fdVal)
 	if fd != 0 {
@@ -1681,12 +1710,9 @@ func (m *manager) lUDPConnect(s *moelua.State, args []moelua.Value) ([]moelua.Va
 	if err != nil {
 		return nil, err
 	}
-	if len(args) < 2 {
-		return nil, errors.New("udp_connect requires (id, addr [, port])")
-	}
-	idVal, ok := checkIntState(s, args[0])
-	if !ok {
-		return nil, errors.New("bad argument #1 to 'udp_connect' (integer expected)")
+	idVal, err := s.CheckInteger(args, 1)
+	if err != nil {
+		return nil, err
 	}
 	id := int(idVal)
 	host, port, err := parseHostPort(s, args, 1, 2)
@@ -1767,17 +1793,14 @@ func (m *manager) lUDPSend(s *moelua.State, args []moelua.Value) ([]moelua.Value
 	if err != nil {
 		return nil, err
 	}
-	if len(args) < 3 {
-		return nil, errors.New("udp_send requires (id, address, data)")
-	}
-	idVal, ok := checkIntState(s, args[0])
-	if !ok {
-		return nil, errors.New("bad argument #1 to 'udp_send' (integer expected)")
+	idVal, err := s.CheckInteger(args, 1)
+	if err != nil {
+		return nil, err
 	}
 	id := int(idVal)
-	addrStr, ok := s.ToString(args[1])
-	if !ok {
-		return nil, errors.New("bad argument #2 to 'udp_send' (string expected)")
+	addrStr, err := s.CheckString(args, 2)
+	if err != nil {
+		return nil, err
 	}
 	// Consume any KindMsgBuf payload before validating address so an invalid
 	// UDP address never leaks a message token.
@@ -1798,37 +1821,68 @@ func (m *manager) lUDPSend(s *moelua.State, args []moelua.Value) ([]moelua.Value
 }
 
 func (m *manager) lUDPAddress(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
-	if len(args) < 1 {
-		return nil, errors.New("udp_address requires address string")
-	}
-	raw, ok := s.ToString(args[0])
-	if !ok {
-		return nil, errors.New("Invalid udp address")
+	raw, err := s.CheckString(args, 1)
+	if err != nil {
+		return nil, err
 	}
 	u, err := decodeUDPAddr([]byte(raw))
 	if err != nil {
 		return nil, err
 	}
-	return []moelua.Value{s.String(u.IP.String()), moelua.Int(int64(u.Port))}, nil
+	ipVal, err := s.NewString(u.IP.String())
+	if err != nil {
+		return nil, err
+	}
+	return []moelua.Value{ipVal, moelua.Int(int64(u.Port))}, nil
 }
 
 func (m *manager) lResolve(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
-	if len(args) < 1 {
-		return nil, errors.New("resolve requires host string")
-	}
-	host, ok := s.ToString(args[0])
-	if !ok {
-		return nil, errors.New("resolve requires host string")
+	host, err := s.CheckString(args, 1)
+	if err != nil {
+		return nil, err
 	}
 	ips, err := net.LookupIP(host)
 	if err != nil {
 		return nil, err
 	}
-	tbl := s.NewTable(len(ips), 0)
+	raw := s.Raw()
+	mark := raw.PinTempMark()
+	defer raw.UnpinTemp(mark)
+
+	tbl, err := s.NewTable(len(ips), 0)
+	if err != nil {
+		return nil, err
+	}
+	if err := raw.PinTemp(tbl.Value()); err != nil {
+		return nil, err
+	}
 	for i, ip := range ips {
-		_ = tbl.SetInt(int64(i+1), s.String(ip.String()))
+		sv, serr := s.NewString(ip.String())
+		if serr != nil {
+			return nil, serr
+		}
+		if err := tbl.SetInt(int64(i+1), sv); err != nil {
+			return nil, err
+		}
 	}
 	return []moelua.Value{tbl.Value()}, nil
+}
+
+type sockInfoSnap struct {
+	id         int
+	owner      uint32
+	kind       sockKind
+	closing    bool
+	listenSock string
+	localAddr  string
+	peerAddr   string
+	statRead   uint64
+	statWrite  uint64
+	wbSize     int64
+	statRTime  uint64
+	statWTime  uint64
+	reading    bool
+	writing    bool
 }
 
 func (m *manager) lInfo(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
@@ -1839,48 +1893,137 @@ func (m *manager) lInfo(s *moelua.State, _ []moelua.Value) ([]moelua.Value, erro
 	}
 	m.mu.RUnlock()
 
-	out := s.NewTable(len(list), 0)
+	snaps := make([]sockInfoSnap, len(list))
 	for i, e := range list {
 		e.mu.Lock()
-		row := s.NewTable(0, 12)
-		_ = row.SetString("id", moelua.Int(int64(e.id)))
-		_ = row.SetString("address", moelua.Int(int64(e.owner)))
-		switch {
-		case e.closing:
-			_ = row.SetString("type", s.String("CLOSING"))
-		case e.kind == kindListen:
-			_ = row.SetString("type", s.String("LISTEN"))
-			_ = row.SetString("accept", moelua.Int(int64(e.statRead.Load())))
-			_ = row.SetString("rtime", moelua.Int(int64(e.statRTime.Load())))
-			if e.listenSock != "" {
-				_ = row.SetString("sock", s.String(e.listenSock))
-			} else if e.localAddr != "" {
-				_ = row.SetString("sock", s.String(e.localAddr))
-			}
-			e.mu.Unlock()
-			_ = out.SetInt(int64(i+1), row.Value())
-			continue
-		case e.kind == kindTCP:
-			_ = row.SetString("type", s.String("TCP"))
-		case e.kind == kindUDP:
-			_ = row.SetString("type", s.String("UDP"))
-		case e.kind == kindBind:
-			_ = row.SetString("type", s.String("BIND"))
-		default:
-			_ = row.SetString("type", s.String("UNKNOWN"))
-		}
-		_ = row.SetString("read", moelua.Int(int64(e.statRead.Load())))
-		_ = row.SetString("write", moelua.Int(int64(e.statWrite.Load())))
-		_ = row.SetString("wbuffer", moelua.Int(e.wbSize))
-		_ = row.SetString("rtime", moelua.Int(int64(e.statRTime.Load())))
-		_ = row.SetString("wtime", moelua.Int(int64(e.statWTime.Load())))
-		_ = row.SetString("reading", moelua.Bool(e.readerRunning && !e.paused))
-		_ = row.SetString("writing", moelua.Bool(e.writing))
-		if e.peerAddr != "" {
-			_ = row.SetString("peer", s.String(e.peerAddr))
+		snaps[i] = sockInfoSnap{
+			id:         e.id,
+			owner:      e.owner,
+			kind:       e.kind,
+			closing:    e.closing,
+			listenSock: e.listenSock,
+			localAddr:  e.localAddr,
+			peerAddr:   e.peerAddr,
+			statRead:   e.statRead.Load(),
+			statWrite:  e.statWrite.Load(),
+			wbSize:     e.wbSize,
+			statRTime:  e.statRTime.Load(),
+			statWTime:  e.statWTime.Load(),
+			reading:    e.readerRunning && !e.paused,
+			writing:    e.writing,
 		}
 		e.mu.Unlock()
-		_ = out.SetInt(int64(i+1), row.Value())
+	}
+
+	raw := s.Raw()
+	mark := raw.PinTempMark()
+	defer raw.UnpinTemp(mark)
+
+	out, err := s.NewTable(len(snaps), 0)
+	if err != nil {
+		return nil, err
+	}
+	if err := raw.PinTemp(out.Value()); err != nil {
+		return nil, err
+	}
+	setStr := func(row *moelua.Table, k, v string) error {
+		sv, serr := s.NewString(v)
+		if serr != nil {
+			return serr
+		}
+		return row.SetString(k, sv)
+	}
+
+	rowMark := raw.PinTempMark()
+	for i, sn := range snaps {
+		raw.UnpinTemp(rowMark)
+		row, err := s.NewTable(0, 12)
+		if err != nil {
+			return nil, err
+		}
+		if err := raw.PinTemp(row.Value()); err != nil {
+			return nil, err
+		}
+		if err := row.SetString("id", moelua.Int(int64(sn.id))); err != nil {
+			return nil, err
+		}
+		if err := row.SetString("address", moelua.Int(int64(sn.owner))); err != nil {
+			return nil, err
+		}
+		switch {
+		case sn.closing:
+			if err := setStr(row, "type", "CLOSING"); err != nil {
+				return nil, err
+			}
+		case sn.kind == kindListen:
+			if err := setStr(row, "type", "LISTEN"); err != nil {
+				return nil, err
+			}
+			if err := row.SetString("accept", moelua.Int(int64(sn.statRead))); err != nil {
+				return nil, err
+			}
+			if err := row.SetString("rtime", moelua.Int(int64(sn.statRTime))); err != nil {
+				return nil, err
+			}
+			if sn.listenSock != "" {
+				if err := setStr(row, "sock", sn.listenSock); err != nil {
+					return nil, err
+				}
+			} else if sn.localAddr != "" {
+				if err := setStr(row, "sock", sn.localAddr); err != nil {
+					return nil, err
+				}
+			}
+			if err := out.SetInt(int64(i+1), row.Value()); err != nil {
+				return nil, err
+			}
+			continue
+		case sn.kind == kindTCP:
+			if err := setStr(row, "type", "TCP"); err != nil {
+				return nil, err
+			}
+		case sn.kind == kindUDP:
+			if err := setStr(row, "type", "UDP"); err != nil {
+				return nil, err
+			}
+		case sn.kind == kindBind:
+			if err := setStr(row, "type", "BIND"); err != nil {
+				return nil, err
+			}
+		default:
+			if err := setStr(row, "type", "UNKNOWN"); err != nil {
+				return nil, err
+			}
+		}
+		if err := row.SetString("read", moelua.Int(int64(sn.statRead))); err != nil {
+			return nil, err
+		}
+		if err := row.SetString("write", moelua.Int(int64(sn.statWrite))); err != nil {
+			return nil, err
+		}
+		if err := row.SetString("wbuffer", moelua.Int(sn.wbSize)); err != nil {
+			return nil, err
+		}
+		if err := row.SetString("rtime", moelua.Int(int64(sn.statRTime))); err != nil {
+			return nil, err
+		}
+		if err := row.SetString("wtime", moelua.Int(int64(sn.statWTime))); err != nil {
+			return nil, err
+		}
+		if err := row.SetString("reading", moelua.Bool(sn.reading)); err != nil {
+			return nil, err
+		}
+		if err := row.SetString("writing", moelua.Bool(sn.writing)); err != nil {
+			return nil, err
+		}
+		if sn.peerAddr != "" {
+			if err := setStr(row, "peer", sn.peerAddr); err != nil {
+				return nil, err
+			}
+		}
+		if err := out.SetInt(int64(i+1), row.Value()); err != nil {
+			return nil, err
+		}
 	}
 	return []moelua.Value{out.Value()}, nil
 }

@@ -29,9 +29,9 @@ const (
 	seriNumberQword = 6
 	seriNumberReal  = 8
 
-	seriMaxCookie  = 32
-	seriMaxDepth   = 32
-	seriMaxArrSize = 1 << 24
+	seriMaxCookie = 32
+	seriMaxDepth  = 32
+	seriMinStack  = 20 // LUA_MINSTACK
 )
 
 var seriBufPool = sync.Pool{
@@ -91,21 +91,22 @@ func packOneLua(s *moelua.State, raw *vm.State, buf []byte, v moelua.Value, dept
 	case v.IsFloat():
 		return appendSeriReal(buf, v.Float()), nil
 	case v.IsString():
-		return appendSeriString(buf, raw.AsString(v).Str()), nil
+		return appendSeriString(buf, raw.StringData(raw.AsString(v))), nil
 	case v.IsLightUD():
-		tok, _ := ExtractToken(v)
+		tok, ok := ExtractToken(v)
+		if !ok {
+			return nil, fmt.Errorf("Unsupport type %s to serialize", v.TypeName())
+		}
 		buf = append(buf, seriTypeUserdata)
 		return binary.LittleEndian.AppendUint64(buf, tok), nil
 	case v.IsUserdata():
-		if ud := raw.AsUserdata(v); ud != nil {
-			if tc, ok := raw.UserdataData[TokenCarrier](ud); ok {
-				buf = append(buf, seriTypeUserdata)
-				return binary.LittleEndian.AppendUint64(buf, tc.LightUDToken()), nil
-			}
+		if tc, ok := s.UserdataData[TokenCarrier](v); ok && tc != nil {
+			buf = append(buf, seriTypeUserdata)
+			return binary.LittleEndian.AppendUint64(buf, tc.LightUDToken()), nil
 		}
 		return nil, fmt.Errorf("Unsupport type %s to serialize", v.TypeName())
 	case v.IsTable():
-		return packTableLua(s, raw, buf, v, raw.AsTable(v), depth+1)
+		return packTableLua(s, raw, buf, v, s.TableOf(v), depth+1)
 	default:
 		return nil, fmt.Errorf("Unsupport type %s to serialize", v.TypeName())
 	}
@@ -155,17 +156,16 @@ func appendSeriString(buf []byte, str string) []byte {
 	return append(buf, str...)
 }
 
-func packTableLua(s *moelua.State, raw *vm.State, buf []byte, tblVal moelua.Value, tbl *vm.Table, depth int) ([]byte, error) {
+func packTableLua(s *moelua.State, raw *vm.State, buf []byte, tblVal moelua.Value, tbl *moelua.Table, depth int) ([]byte, error) {
+	if err := s.CheckStack(seriMinStack, ""); err != nil {
+		return nil, err
+	}
 	// Check __pairs metamethod first, matching lua-seri.c:wb_table.
-	if mt := tbl.Metatable(raw); mt != nil {
-		if ls, ok := raw.LookupString("__pairs"); ok {
-			if pairsFn := mt.RawGetStr(raw, ls); !pairsFn.IsNil() {
-				return packTableMetaPairs(s, raw, buf, pairsFn, tblVal, depth)
-			}
-		}
+	if pairsFn := s.GetMetafield(tblVal, "__pairs"); !pairsFn.IsNil() {
+		return packTableMetaPairs(s, raw, buf, pairsFn, tblVal, depth)
 	}
 
-	arrSize := tbl.Len(raw)
+	arrSize := tbl.Len()
 	if arrSize >= seriMaxCookie-1 {
 		buf = append(buf, combineType(seriTypeTable, seriMaxCookie-1))
 		buf = appendSeriInt(buf, arrSize)
@@ -174,22 +174,39 @@ func packTableLua(s *moelua.State, raw *vm.State, buf []byte, tblVal moelua.Valu
 	}
 
 	var err error
+	// Pin each array element across recursive packOneLua so weak-value tables or
+	// __pairs metamethods clearing the slot cannot collect val mid-pack
+	// (matching lualib-src/lua-seri.c:218-238 wb_table_array).
+	arrMark := raw.PinTempMark()
+	defer raw.UnpinTemp(arrMark)
 	for i := int64(1); i <= arrSize; i++ {
-		val := tbl.RawGetInt(raw, i)
+		val := tbl.GetInt(i)
+		if val.IsGCObject() {
+			if perr := raw.PinTemp(val); perr != nil {
+				return nil, perr
+			}
+		}
 		buf, err = packOneLua(s, raw, buf, val, depth)
+		raw.UnpinTemp(arrMark)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	key := vm.NilValue()
+	nextMark := raw.PinTempMark()
+	defer raw.UnpinTemp(nextMark)
+	key := moelua.Nil()
 	for {
-		nk, nv, nerr := tbl.Next(raw, key)
+		nk, nv, ok, nerr := tbl.Next(key)
 		if nerr != nil {
 			return nil, nerr
 		}
-		if nk.IsNil() {
+		if !ok {
 			break
+		}
+		raw.UnpinTemp(nextMark)
+		if err := raw.PinTemp(nk, nv); err != nil {
+			return nil, err
 		}
 		key = nk
 		if nk.IsInt() {
@@ -216,7 +233,7 @@ func packTableMetaPairs(s *moelua.State, raw *vm.State, buf []byte, pairsFn, tbl
 	if err != nil {
 		return nil, err
 	}
-	var iterFn, stateVal, ctrlVal moelua.Value
+	iterFn, stateVal, ctrlVal := moelua.Nil(), moelua.Nil(), moelua.Nil()
 	if len(iterRes) > 0 {
 		iterFn = iterRes[0]
 	}
@@ -226,19 +243,21 @@ func packTableMetaPairs(s *moelua.State, raw *vm.State, buf []byte, pairsFn, tbl
 	if len(iterRes) > 2 {
 		ctrlVal = iterRes[2]
 	}
-	// Pin iterator state on MoeLua's stack-based tempRoots so post-call GC steps
-	// cannot sweep fresh closures/tables returned by custom __pairs metamethods.
+	// Pin iterator triple atomically on MoeLua's stack-based tempRoots so
+	// post-call GC steps cannot sweep fresh closures/tables returned by __pairs.
+	// Release the previous control value immediately after each iterator call
+	// and release v immediately after packing v, matching lua-seri.c:259-277.
 	baseMark := raw.PinTempMark()
 	defer raw.UnpinTemp(baseMark)
-	raw.PinTemp(iterFn)
-	raw.PinTemp(stateVal)
-	iterMark := raw.PinTempMark()
-	raw.PinTemp(ctrlVal)
+	if err := raw.PinTemp(iterFn, stateVal, ctrlVal); err != nil {
+		return nil, err
+	}
 	for {
 		pair, err := s.Call(iterFn, stateVal, ctrlVal)
 		if err != nil {
 			return nil, err
 		}
+		raw.UnpinTemp(baseMark)
 		if len(pair) == 0 || pair[0].IsNil() {
 			break
 		}
@@ -247,9 +266,9 @@ func packTableMetaPairs(s *moelua.State, raw *vm.State, buf []byte, pairsFn, tbl
 		if len(pair) > 1 {
 			v = pair[1]
 		}
-		raw.UnpinTemp(iterMark)
-		raw.PinTemp(k)
-		raw.PinTemp(v)
+		if err := raw.PinTemp(iterFn, stateVal, k, v); err != nil {
+			return nil, err
+		}
 		buf, err = packOneLua(s, raw, buf, k, depth)
 		if err == nil {
 			buf, err = packOneLua(s, raw, buf, v, depth)
@@ -257,9 +276,10 @@ func packTableMetaPairs(s *moelua.State, raw *vm.State, buf []byte, pairsFn, tbl
 		if err != nil {
 			return nil, err
 		}
-		// Keep only ctrlVal (= k) pinned for the next iteration.
-		raw.UnpinTemp(iterMark)
-		raw.PinTemp(k)
+		raw.UnpinTemp(baseMark)
+		if err := raw.PinTemp(iterFn, stateVal, k); err != nil {
+			return nil, err
+		}
 		ctrlVal = k
 	}
 	return append(buf, seriTypeNil), nil
@@ -332,13 +352,20 @@ func UnpackLuaValues(s *moelua.State, data []byte) ([]moelua.Value, error) {
 
 	r := seriReader{buf: data}
 	out := make([]moelua.Value, 0, 4)
-	for r.pos < len(r.buf) {
-		v, err := unpackOneLua(raw, &r, 0)
+	for i := 0; r.pos < len(r.buf); i++ {
+		if i%8 == 7 {
+			if err := s.CheckStack(seriMinStack, ""); err != nil {
+				return nil, err
+			}
+		}
+		v, err := unpackOneLua(s, raw, &r)
 		if err != nil {
 			return nil, err
 		}
 		if v.IsGCObject() {
-			raw.PinTemp(v)
+			if err := raw.PinTemp(v); err != nil {
+				return nil, err
+			}
 		}
 		out = append(out, v)
 	}
@@ -363,161 +390,211 @@ func UnpackLuaValuesN(s *moelua.State, data []byte, offset int, limit int) (int,
 	}
 	out := make([]moelua.Value, 0, initCap)
 	for i := 0; (limit < 0 || i < limit) && r.pos < len(r.buf); i++ {
-		v, err := unpackOneLua(raw, &r, 0)
+		if i%8 == 7 {
+			if err := s.CheckStack(seriMinStack, ""); err != nil {
+				return 0, nil, err
+			}
+		}
+		v, err := unpackOneLua(s, raw, &r)
 		if err != nil {
 			return 0, nil, err
 		}
 		if v.IsGCObject() {
-			raw.PinTemp(v)
+			if err := raw.PinTemp(v); err != nil {
+				return 0, nil, err
+			}
 		}
 		out = append(out, v)
 	}
 	return r.pos, out, nil
 }
 
-func unpackOneLua(raw *vm.State, r *seriReader, depth int) (moelua.Value, error) {
-	if depth > seriMaxDepth+1 {
-		return moelua.Nil(), errors.New("Invalid serialize stream depth")
-	}
-	b, err := r.readByte()
-	if err != nil {
-		return moelua.Nil(), err
-	}
-	t := b & 0x7
-	cookie := b >> 3
-	switch t {
-	case seriTypeNil:
-		return moelua.Nil(), nil
-	case seriTypeBoolean:
-		return moelua.Bool(cookie != 0), nil
-	case seriTypeNumber:
-		if cookie == seriNumberReal {
+type luaUnpackFrame struct {
+	tbl      *moelua.Table
+	tblVal   moelua.Value
+	arrSize  int64
+	arrIdx   int64
+	hasKey   bool
+	key      moelua.Value
+	tempMark int
+	kvMark   int
+}
+
+// unpackOneLua decodes a single serialized value iteratively (explicit frame stack,
+// no Go call-stack recursion, no artificial 32-level depth or 1<<24 array caps),
+// matching lua-seri.c:push_value/unpack_table with Lua CheckStack and remaining-byte
+// lower-bound guards against forged sizes.
+func unpackOneLua(s *moelua.State, raw *vm.State, r *seriReader) (moelua.Value, error) {
+	entryMark := raw.PinTempMark()
+	defer raw.UnpinTemp(entryMark)
+
+	var frames []luaUnpackFrame
+
+	for {
+		b, err := r.readByte()
+		if err != nil {
+			return moelua.Nil(), err
+		}
+		t := b & 0x7
+		cookie := b >> 3
+
+		var val moelua.Value
+		switch t {
+		case seriTypeNil:
+			val = moelua.Nil()
+		case seriTypeBoolean:
+			val = moelua.Bool(cookie != 0)
+		case seriTypeNumber:
+			if cookie == seriNumberReal {
+				sl, err := r.readSlice(8)
+				if err != nil {
+					return moelua.Nil(), err
+				}
+				val = moelua.Float(math.Float64frombits(binary.LittleEndian.Uint64(sl)))
+			} else {
+				v, err := r.readInt(cookie)
+				if err != nil {
+					return moelua.Nil(), err
+				}
+				val = moelua.Int(v)
+			}
+		case seriTypeUserdata:
 			sl, err := r.readSlice(8)
 			if err != nil {
 				return moelua.Nil(), err
 			}
-			return moelua.Float(math.Float64frombits(binary.LittleEndian.Uint64(sl))), nil
-		}
-		v, err := r.readInt(cookie)
-		if err != nil {
-			return moelua.Nil(), err
-		}
-		return moelua.Int(v), nil
-	case seriTypeUserdata:
-		sl, err := r.readSlice(8)
-		if err != nil {
-			return moelua.Nil(), err
-		}
-		return LightUDToken(binary.LittleEndian.Uint64(sl)), nil
-	case seriTypeShortString:
-		sl, err := r.readSlice(int(cookie))
-		if err != nil {
-			return moelua.Nil(), err
-		}
-		ls, err := raw.TryIntern(string(sl))
-		if err != nil {
-			return moelua.Nil(), err
-		}
-		return vm.StringValue(ls), nil
-	case seriTypeLongString:
-		var n int
-		if cookie == 2 {
-			sl, err := r.readSlice(2)
+			val = LightUDToken(binary.LittleEndian.Uint64(sl))
+		case seriTypeShortString:
+			sl, err := r.readSlice(int(cookie))
 			if err != nil {
 				return moelua.Nil(), err
 			}
-			n = int(binary.LittleEndian.Uint16(sl))
-		} else if cookie == 4 {
-			sl, err := r.readSlice(4)
+			val, err = s.NewString(string(sl))
 			if err != nil {
 				return moelua.Nil(), err
 			}
-			n = int(binary.LittleEndian.Uint32(sl))
-		} else {
-			return moelua.Nil(), fmt.Errorf("Invalid serialize stream long string cookie %d", cookie)
-		}
-		sl, err := r.readSlice(n)
-		if err != nil {
-			return moelua.Nil(), err
-		}
-		ls, err := raw.TryIntern(string(sl))
-		if err != nil {
-			return moelua.Nil(), err
-		}
-		return vm.StringValue(ls), nil
-	case seriTypeTable:
-		arrSize := int64(cookie)
-		if cookie == seriMaxCookie-1 {
-			tb, err := r.readByte()
-			if err != nil {
-				return moelua.Nil(), err
-			}
-			if (tb&7) != seriTypeNumber || (tb>>3) == seriNumberReal {
-				return moelua.Nil(), errors.New("Invalid serialize stream table array size")
-			}
-			arrSize, err = r.readInt(tb >> 3)
-			if err != nil {
-				return moelua.Nil(), err
-			}
-		}
-		if arrSize < 0 || arrSize > seriMaxArrSize {
-			return moelua.Nil(), fmt.Errorf("Invalid serialize stream array size %d", arrSize)
-		}
-		tbl, err := raw.TryNewTable(int(arrSize), 0)
-		if err != nil {
-			return moelua.Nil(), err
-		}
-		tblVal := vm.TableValue(tbl)
-		tblMark := raw.PinTempMark()
-		defer raw.UnpinTemp(tblMark)
-		raw.PinTemp(tblVal)
-		elemMark := raw.PinTempMark()
-		for i := int64(1); i <= arrSize; i++ {
-			v, err := unpackOneLua(raw, r, depth+1)
-			if err != nil {
-				return moelua.Nil(), err
-			}
-			if v.IsGCObject() {
-				raw.PinTemp(v)
-				tbl.RawSetInt(raw, i, v)
-				raw.UnpinTemp(elemMark)
+		case seriTypeLongString:
+			var n int
+			if cookie == 2 {
+				sl, err := r.readSlice(2)
+				if err != nil {
+					return moelua.Nil(), err
+				}
+				n = int(binary.LittleEndian.Uint16(sl))
+			} else if cookie == 4 {
+				sl, err := r.readSlice(4)
+				if err != nil {
+					return moelua.Nil(), err
+				}
+				n = int(binary.LittleEndian.Uint32(sl))
 			} else {
-				tbl.RawSetInt(raw, i, v)
+				return moelua.Nil(), fmt.Errorf("Invalid serialize stream long string cookie %d", cookie)
 			}
-			if err := raw.ConsumeMemErr(); err != nil {
+			sl, err := r.readSlice(n)
+			if err != nil {
 				return moelua.Nil(), err
 			}
+			val, err = s.NewString(string(sl))
+			if err != nil {
+				return moelua.Nil(), err
+			}
+		case seriTypeTable:
+			arrSize := int64(cookie)
+			if cookie == seriMaxCookie-1 {
+				tb, err := r.readByte()
+				if err != nil {
+					return moelua.Nil(), err
+				}
+				if (tb&7) != seriTypeNumber || (tb>>3) == seriNumberReal {
+					return moelua.Nil(), errors.New("Invalid serialize stream table array size")
+				}
+				arrSize, err = r.readInt(tb >> 3)
+				if err != nil {
+					return moelua.Nil(), err
+				}
+			}
+			// Every serialized element requires at least 1 byte on the wire, so
+			// arrSize > remaining bytes cannot be valid and must not allocate.
+			if arrSize < 0 || arrSize > int64(len(r.buf)-r.pos) {
+				return moelua.Nil(), fmt.Errorf("Invalid serialize stream array size %d", arrSize)
+			}
+			if err := s.CheckStack(seriMinStack+len(frames)*2, ""); err != nil {
+				return moelua.Nil(), err
+			}
+			tbl, err := s.NewTable(int(arrSize), 0)
+			if err != nil {
+				return moelua.Nil(), err
+			}
+			tblVal := tbl.Value()
+			tempMark := raw.PinTempMark()
+			if err := raw.PinTemp(tblVal); err != nil {
+				return moelua.Nil(), err
+			}
+			kvMark := raw.PinTempMark()
+			frames = append(frames, luaUnpackFrame{
+				tbl:      tbl,
+				tblVal:   tblVal,
+				arrSize:  arrSize,
+				arrIdx:   1,
+				tempMark: tempMark,
+				kvMark:   kvMark,
+			})
+			continue
+		default:
+			return moelua.Nil(), fmt.Errorf("Invalid serialize stream type %d", t)
 		}
+
+		// Deliver val into the active table frame(s); unwind completed tables.
 		for {
-			k, err := unpackOneLua(raw, r, depth+1)
+			if len(frames) == 0 {
+				return val, nil
+			}
+			top := &frames[len(frames)-1]
+			if top.arrIdx <= top.arrSize {
+				if val.IsGCObject() {
+					if err := raw.PinTemp(val); err != nil {
+						return moelua.Nil(), err
+					}
+				}
+				err := top.tbl.SetInt(top.arrIdx, val)
+				raw.UnpinTemp(top.kvMark)
+				if err != nil {
+					return moelua.Nil(), err
+				}
+				top.arrIdx++
+				break
+			}
+			if !top.hasKey {
+				if val.IsNil() {
+					completed := top.tblVal
+					raw.UnpinTemp(top.tempMark)
+					frames = frames[:len(frames)-1]
+					val = completed
+					continue
+				}
+				if val.IsGCObject() {
+					if err := raw.PinTemp(val); err != nil {
+						return moelua.Nil(), err
+					}
+				}
+				top.key = val
+				top.hasKey = true
+				break
+			}
+			if val.IsGCObject() {
+				if err := raw.PinTemp(val); err != nil {
+					return moelua.Nil(), err
+				}
+			}
+			err := top.tbl.Set(top.key, val)
+			raw.UnpinTemp(top.kvMark)
+			top.key = moelua.Nil()
+			top.hasKey = false
 			if err != nil {
 				return moelua.Nil(), err
 			}
-			if k.IsNil() {
-				return tblVal, nil
-			}
-			if k.IsGCObject() {
-				raw.PinTemp(k)
-			}
-			v, err := unpackOneLua(raw, r, depth+1)
-			if err != nil {
-				return moelua.Nil(), err
-			}
-			if v.IsGCObject() {
-				raw.PinTemp(v)
-			}
-			err = tbl.RawSet(raw, k, v)
-			raw.UnpinTemp(elemMark)
-			if err != nil {
-				_ = raw.ConsumeMemErr()
-				return moelua.Nil(), err
-			}
-			if err := raw.ConsumeMemErr(); err != nil {
-				return moelua.Nil(), err
-			}
+			break
 		}
-	default:
-		return moelua.Nil(), fmt.Errorf("Invalid serialize stream type %d", t)
 	}
 }
 
@@ -644,7 +721,7 @@ func UnpackGoValues(data []byte) ([]any, error) {
 	r := seriReader{buf: data}
 	var out []any
 	for r.pos < len(r.buf) {
-		v, err := unpackOneGo(&r, 0)
+		v, err := unpackOneGo(&r)
 		if err != nil {
 			return nil, err
 		}
@@ -653,112 +730,136 @@ func UnpackGoValues(data []byte) ([]any, error) {
 	return out, nil
 }
 
-func unpackOneGo(r *seriReader, depth int) (any, error) {
-	if depth > seriMaxDepth+1 {
-		return nil, errors.New("Invalid serialize stream depth")
-	}
-	b, err := r.readByte()
-	if err != nil {
-		return nil, err
-	}
-	t := b & 0x7
-	cookie := b >> 3
-	switch t {
-	case seriTypeNil:
-		return nil, nil
-	case seriTypeBoolean:
-		return cookie != 0, nil
-	case seriTypeNumber:
-		if cookie == seriNumberReal {
+type goUnpackFrame struct {
+	m       map[any]any
+	arrSize int64
+	arrIdx  int64
+	hasKey  bool
+	key     any
+}
+
+func unpackOneGo(r *seriReader) (any, error) {
+	var frames []goUnpackFrame
+
+	for {
+		b, err := r.readByte()
+		if err != nil {
+			return nil, err
+		}
+		t := b & 0x7
+		cookie := b >> 3
+
+		var val any
+		switch t {
+		case seriTypeNil:
+			val = nil
+		case seriTypeBoolean:
+			val = cookie != 0
+		case seriTypeNumber:
+			if cookie == seriNumberReal {
+				sl, err := r.readSlice(8)
+				if err != nil {
+					return nil, err
+				}
+				val = math.Float64frombits(binary.LittleEndian.Uint64(sl))
+			} else {
+				v, err := r.readInt(cookie)
+				if err != nil {
+					return nil, err
+				}
+				val = v
+			}
+		case seriTypeUserdata:
 			sl, err := r.readSlice(8)
 			if err != nil {
 				return nil, err
 			}
-			return math.Float64frombits(binary.LittleEndian.Uint64(sl)), nil
-		}
-		return r.readInt(cookie)
-	case seriTypeUserdata:
-		sl, err := r.readSlice(8)
-		if err != nil {
-			return nil, err
-		}
-		return binary.LittleEndian.Uint64(sl), nil
-	case seriTypeShortString:
-		sl, err := r.readSlice(int(cookie))
-		if err != nil {
-			return nil, err
-		}
-		return string(sl), nil
-	case seriTypeLongString:
-		var n int
-		if cookie == 2 {
-			sl, err := r.readSlice(2)
+			val = binary.LittleEndian.Uint64(sl)
+		case seriTypeShortString:
+			sl, err := r.readSlice(int(cookie))
 			if err != nil {
 				return nil, err
 			}
-			n = int(binary.LittleEndian.Uint16(sl))
-		} else if cookie == 4 {
-			sl, err := r.readSlice(4)
+			val = string(sl)
+		case seriTypeLongString:
+			var n int
+			if cookie == 2 {
+				sl, err := r.readSlice(2)
+				if err != nil {
+					return nil, err
+				}
+				n = int(binary.LittleEndian.Uint16(sl))
+			} else if cookie == 4 {
+				sl, err := r.readSlice(4)
+				if err != nil {
+					return nil, err
+				}
+				n = int(binary.LittleEndian.Uint32(sl))
+			} else {
+				return nil, fmt.Errorf("Invalid serialize stream long string cookie %d", cookie)
+			}
+			sl, err := r.readSlice(n)
 			if err != nil {
 				return nil, err
 			}
-			n = int(binary.LittleEndian.Uint32(sl))
-		} else {
-			return nil, fmt.Errorf("Invalid serialize stream long string cookie %d", cookie)
-		}
-		sl, err := r.readSlice(n)
-		if err != nil {
-			return nil, err
-		}
-		return string(sl), nil
-	case seriTypeTable:
-		arrSize := int64(cookie)
-		if cookie == seriMaxCookie-1 {
-			tb, err := r.readByte()
-			if err != nil {
-				return nil, err
+			val = string(sl)
+		case seriTypeTable:
+			arrSize := int64(cookie)
+			if cookie == seriMaxCookie-1 {
+				tb, err := r.readByte()
+				if err != nil {
+					return nil, err
+				}
+				if (tb&7) != seriTypeNumber || (tb>>3) == seriNumberReal {
+					return nil, errors.New("Invalid serialize stream table array size")
+				}
+				arrSize, err = r.readInt(tb >> 3)
+				if err != nil {
+					return nil, err
+				}
 			}
-			if (tb&7) != seriTypeNumber || (tb>>3) == seriNumberReal {
-				return nil, errors.New("Invalid serialize stream table array size")
+			rem := int64(len(r.buf) - r.pos)
+			if arrSize < 0 || arrSize > rem {
+				return nil, fmt.Errorf("Invalid serialize stream array size %d", arrSize)
 			}
-			arrSize, err = r.readInt(tb >> 3)
-			if err != nil {
-				return nil, err
-			}
+			frames = append(frames, goUnpackFrame{
+				m:       make(map[any]any, int(arrSize)),
+				arrSize: arrSize,
+				arrIdx:  1,
+			})
+			continue
+		default:
+			return nil, fmt.Errorf("Invalid serialize stream type %d", t)
 		}
-		if arrSize < 0 || arrSize > seriMaxArrSize {
-			return nil, fmt.Errorf("Invalid serialize stream array size %d", arrSize)
-		}
-		hint := arrSize
-		if rem := int64(len(r.buf) - r.pos); hint > rem {
-			hint = rem
-		}
-		m := make(map[any]any, hint)
-		for i := int64(1); i <= arrSize; i++ {
-			v, err := unpackOneGo(r, depth+1)
-			if err != nil {
-				return nil, err
-			}
-			m[i] = v
-		}
+
 		for {
-			k, err := unpackOneGo(r, depth+1)
-			if err != nil {
-				return nil, err
+			if len(frames) == 0 {
+				return val, nil
 			}
-			if k == nil {
-				return m, nil
+			top := &frames[len(frames)-1]
+			if top.arrIdx <= top.arrSize {
+				top.m[top.arrIdx] = val
+				top.arrIdx++
+				break
 			}
-			v, err := unpackOneGo(r, depth+1)
-			if err != nil {
-				return nil, err
+			if !top.hasKey {
+				if val == nil {
+					completed := top.m
+					frames = frames[:len(frames)-1]
+					val = completed
+					continue
+				}
+				if !reflect.TypeOf(val).Comparable() {
+					return nil, fmt.Errorf("spacenet: non-comparable Lua table key of type %T", val)
+				}
+				top.key = val
+				top.hasKey = true
+				break
 			}
-			if !reflect.TypeOf(k).Comparable() {
-				return nil, fmt.Errorf("spacenet: non-comparable Lua table key of type %T", k)
-			}
-			m[k] = v
+			top.m[top.key] = val
+			top.key = nil
+			top.hasKey = false
+			break
 		}
-	default:
-		return nil, fmt.Errorf("Invalid serialize stream type %d", t)
 	}
 }

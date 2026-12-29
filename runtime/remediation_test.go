@@ -422,17 +422,23 @@ end)
 }
 
 func TestRemediationStringOwnershipAndLuaFloatFormat(t *testing.T) {
-	// 1. Direct unit check: fastStringArg returns an owned copy (valid after State.Close)
+	// 1. Direct unit check: luaRawToString returns an owned copy (valid after State.Close)
 	// and uses Lua 5.5 float formatting (1.0 -> "1.0", not "1").
-	s := moelua.New()
-	sv := s.String(strings.Repeat("owned-payload-", 64))
-	copied, ok := fastStringArg(s.Raw(), sv)
-	if !ok {
-		t.Fatal("fastStringArg failed on string")
+	s, err := moelua.New()
+	if err != nil {
+		t.Fatal(err)
 	}
-	fstr, ok := fastStringArg(s.Raw(), moelua.Float(1.0))
+	sv, err := s.NewString(strings.Repeat("owned-payload-", 64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	copied, ok := luaRawToString(s, sv)
+	if !ok {
+		t.Fatal("luaRawToString failed on string")
+	}
+	fstr, ok := luaRawToString(s, moelua.Float(1.0))
 	if !ok || fstr != "1.0" {
-		t.Fatalf("fastStringArg(1.0) = %q, ok=%v; want \"1.0\"", fstr, ok)
+		t.Fatalf("luaRawToString(1.0) = %q, ok=%v; want \"1.0\"", fstr, ok)
 	}
 	s.Close()
 	if copied != strings.Repeat("owned-payload-", 64) {
@@ -512,7 +518,10 @@ end)
 func TestRemediationSeriBatchGCRootUnpackNAndGoValidation(t *testing.T) {
 	// 1. Pack 24 distinct tables + long strings, then unpack under a tight memory
 	// limit so emergency GC triggers mid-unpack without sweeping earlier results.
-	sPack := moelua.New()
+	sPack, err := moelua.New()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer sPack.Close()
 	vals, err := sPack.DoString(`
 		local out = {}
@@ -529,7 +538,10 @@ func TestRemediationSeriBatchGCRootUnpackNAndGoValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	sUnpack := moelua.New(moelua.WithMemoryLimit(256 * 1024))
+	sUnpack, err := moelua.New(moelua.WithMemoryLimit(256 * 1024))
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer sUnpack.Close()
 	unpacked, err := UnpackLuaValues(sUnpack, wire)
 	if err != nil {
@@ -599,7 +611,10 @@ func TestRemediationSnluaSignalWrapWarnTraceLogonAndSocketEvt(t *testing.T) {
 	logWriter := &syncTestWriter{mu: &logMu, buf: &logBuf}
 
 	// Pre-compile a binary Lua chunk preceded by a '#!' shebang line.
-	compSt := moelua.New()
+	compSt, err := moelua.New()
+	if err != nil {
+		t.Fatal(err)
+	}
 	binRes, err := compSt.DoString(`return string.dump(function() return 777 end)`)
 	if err != nil {
 		compSt.Close()
@@ -759,7 +774,10 @@ end)
 	if node.Objs().Count(KindSocketEvt) != 1 {
 		t.Fatalf("expected 1 KindSocketEvt, got %d", node.Objs().Count(KindSocketEvt))
 	}
-	tmpSt := moelua.New()
+	tmpSt, err := moelua.New()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer tmpSt.Close()
 	if _, err := node.coreTrash(tmpSt, []moelua.Value{LightUDToken(tok), moelua.Int(0)}); err != nil {
 		t.Fatalf("coreTrash(KindSocketEvt) failed: %v", err)

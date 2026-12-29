@@ -218,11 +218,36 @@ spacenet.start(function()
 	assert(core.concat({ 0x7fffffff, "abc" }) == nil)
 	assert(core.concat({ 2, "abcd" }) == nil)
 
-	-- Invalid session / negative size in packrequest must error and free buffer
+	-- Invalid session in packrequest frees buffer (matching lua-cluster.c:180).
 	local m1, s1 = spacenet.pack("x")
 	assert(not pcall(core.packrequest, "@dst", 0, m1, s1))
-	local m2, _ = spacenet.pack("y")
+	assert(not pcall(spacenet.tostring, m1, s1), "session<=0 packrequest must free buffer")
+
+	-- Invalid size type or out-of-bounds size in packrequest/packpush/append/packresponse
+	-- must error WITHOUT consuming caller's buffer.
+	local snCore = require "spacenet.core"
+	local m2, s2 = spacenet.pack("y")
 	assert(not pcall(core.packrequest, "@dst", 1, m2, -5))
+	assert(snCore.unpack(m2, s2) == "y", "negative size packrequest must not consume buffer")
+	snCore.trash(m2, s2)
+
+	for _, name in ipairs { "packrequest", "packpush", "append", "packresponse" } do
+		for _, badSz in ipairs { 99, "non-int" } do
+			local p, n = spacenet.pack("abc")
+			local ok
+			if name == "append" then
+				ok = pcall(core.append, {}, p, badSz)
+			elseif name == "packresponse" then
+				ok = pcall(core.packresponse, 42, true, p, badSz)
+			else
+				ok = pcall(core[name], 1, 42, p, badSz)
+			end
+			assert(not ok, name .. " must fail for bad size " .. tostring(badSz))
+			local held, val = pcall(snCore.unpack, p, n)
+			assert(held and val == "abc", name .. " must preserve caller buffer on bad size " .. tostring(badSz))
+			snCore.trash(p, n)
+		end
+	end
 
 	-- Error response round-trip
 	local errResp = core.packresponse(9, false, "err-detail")

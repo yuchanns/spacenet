@@ -141,15 +141,19 @@ func dsReadCString(doc []byte, strtbl uint32, off uint32) string {
 	return string(rest)
 }
 
-func extractDocToken(st *moelua.State, v moelua.Value) (uint64, bool) {
+func extractDocToken(st *moelua.State, v moelua.Value) (uint64, bool, error) {
 	if tok, ok := runtime.ExtractToken(v); ok {
-		return tok, tok != 0
+		return tok, tok != 0, nil
 	}
-	if h, ok := st.CheckUserdata[*dsDocHandle](v, dsDocHandleMeta); ok {
+	h, ok, err := st.TestUserdata[*dsDocHandle](v, dsDocHandleMeta)
+	if err != nil {
+		return 0, false, err
+	}
+	if ok {
 		tok := h.LightUDToken()
-		return tok, tok != 0
+		return tok, tok != 0, nil
 	}
-	return 0, false
+	return 0, false, nil
 }
 
 func preloadDatasheetCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
@@ -159,52 +163,159 @@ func preloadDatasheetCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, er
 	}
 	node := actor.Node()
 
-	newWeak := func(st *moelua.State, mode string) *moelua.Table {
-		t := st.NewTable(0, 8)
-		mt := st.NewTable(0, 1)
-		_ = mt.SetString("__mode", st.String(mode))
-		_ = t.SetMetatable(mt)
-		return t
+	rawInit := s.Raw()
+	initMark := rawInit.PinTempMark()
+	defer rawInit.UnpinTemp(initMark)
+
+	newWeak := func(st *moelua.State, mode string) (*moelua.Table, error) {
+		raw := st.Raw()
+		mark := raw.PinTempMark()
+		defer raw.UnpinTemp(mark)
+
+		t, err := st.NewTable(0, 8)
+		if err != nil {
+			return nil, err
+		}
+		if err := raw.PinTemp(t.Value()); err != nil {
+			return nil, err
+		}
+		mt, err := st.NewTable(0, 1)
+		if err != nil {
+			return nil, err
+		}
+		if err := raw.PinTemp(mt.Value()); err != nil {
+			return nil, err
+		}
+		modeVal, err := st.NewString(mode)
+		if err != nil {
+			return nil, err
+		}
+		if err := mt.SetString("__mode", modeVal); err != nil {
+			return nil, err
+		}
+		if err := t.SetMetatable(mt); err != nil {
+			return nil, err
+		}
+		return t, nil
 	}
 
 	reg := s.Registry()
+	if reg == nil {
+		return nil, moelua.ErrStateClosed
+	}
 	if !reg.GetString(dsNodeCache).IsTable() {
-		_ = reg.SetString(dsNodeCache, newWeak(s, "kv").Value())
+		wt, err := newWeak(s, "kv")
+		if err != nil {
+			return nil, err
+		}
+		if err := reg.SetString(dsNodeCache, wt.Value()); err != nil {
+			return nil, err
+		}
 	}
 	if !reg.GetString(dsProxyCache).IsTable() {
-		_ = reg.SetString(dsProxyCache, newWeak(s, "k").Value())
+		wt, err := newWeak(s, "k")
+		if err != nil {
+			return nil, err
+		}
+		if err := reg.SetString(dsProxyCache, wt.Value()); err != nil {
+			return nil, err
+		}
 	}
 
-	docHandleMT, created := s.NewMetatable(dsDocHandleMeta)
+	docHandleMT, created, err := s.NewMetatable(dsDocHandleMeta)
+	if err != nil {
+		return nil, err
+	}
 	if created {
-		_ = docHandleMT.SetString("__gc", s.NewFunc("datasheet.doc.__gc", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+		gcFn, err := s.NewFunc("datasheet.doc.__gc", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 			if len(args) == 0 {
 				return nil, nil
 			}
-			if h, ok := st.CheckUserdata[*dsDocHandle](args[0], dsDocHandleMeta); ok {
-				if h.doc != nil {
-					h.doc.release()
-					h.doc = nil
-				}
+			h, ok, err := st.TestUserdata[*dsDocHandle](args[0], dsDocHandleMeta)
+			if err != nil {
+				return nil, err
+			}
+			if ok && h.doc != nil {
+				h.doc.release()
+				h.doc = nil
 			}
 			return nil, nil
-		}))
+		})
+		if err != nil {
+			_ = reg.SetString(dsDocHandleMeta, moelua.Nil())
+			return nil, err
+		}
+		if err := docHandleMT.SetString("__gc", gcFn); err != nil {
+			_ = reg.SetString(dsDocHandleMeta, moelua.Nil())
+			return nil, err
+		}
 	}
 
-	proxyUDMT, created := s.NewMetatable(dsProxyUDMeta)
+	proxyUDMT, created, err := s.NewMetatable(dsProxyUDMeta)
+	if err != nil {
+		return nil, err
+	}
 	if created {
-		_ = proxyUDMT.SetString("__gc", s.NewFunc("datasheet.proxy.__gc", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+		gcFn, err := s.NewFunc("datasheet.proxy.__gc", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 			if len(args) == 0 {
 				return nil, nil
 			}
-			if p, ok := st.CheckUserdata[*dsProxy](args[0], dsProxyUDMeta); ok {
-				if p.doc != nil {
-					p.doc.release()
-					p.doc = nil
-				}
+			p, ok, err := st.TestUserdata[*dsProxy](args[0], dsProxyUDMeta)
+			if err != nil {
+				return nil, err
+			}
+			if ok && p.doc != nil {
+				p.doc.release()
+				p.doc = nil
 			}
 			return nil, nil
-		}))
+		})
+		if err != nil {
+			_ = reg.SetString(dsProxyUDMeta, moelua.Nil())
+			return nil, err
+		}
+		if err := proxyUDMT.SetString("__gc", gcFn); err != nil {
+			_ = reg.SetString(dsProxyUDMeta, moelua.Nil())
+			return nil, err
+		}
+	}
+
+	clearLuaTable := func(st *moelua.State, t *moelua.Table) error {
+		raw := st.Raw()
+		mark := raw.PinTempMark()
+		defer raw.UnpinTemp(mark)
+		if err := raw.PinTemp(t.Value()); err != nil {
+			return err
+		}
+		// Pop dense integer sequence from tail to head first so specialized
+		// arrInt/arrFloat/arrBool tables shrink arrLen in-place without
+		// promoting to arrGeneric (zero allocation under tight memory limits).
+		for i := t.Len(); i >= 1; i-- {
+			if err := t.SetInt(i, moelua.Nil()); err != nil {
+				return err
+			}
+		}
+		iterMark := raw.PinTempMark()
+		k := moelua.Nil()
+		for {
+			nk, _, ok, err := t.Next(k)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return nil
+			}
+			raw.UnpinTemp(iterMark)
+			if nk.IsGCObject() {
+				if err := raw.PinTemp(nk); err != nil {
+					return err
+				}
+			}
+			if err := t.Set(nk, moelua.Nil()); err != nil {
+				return err
+			}
+			k = nk
+		}
 	}
 
 	var createProxy func(st *moelua.State, doc *dsDoc, index int) (moelua.Value, error)
@@ -232,35 +343,81 @@ func preloadDatasheetCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, er
 		if _, ok := dsTableOffset(docBytes, index); !ok {
 			return moelua.Nil(), fmt.Errorf("Invalid index %d", index)
 		}
-		nc := st.TableOf(st.Registry().GetString(dsNodeCache))
+		stReg := st.Registry()
+		if stReg == nil {
+			return moelua.Nil(), moelua.ErrStateClosed
+		}
+		nc := st.TableOf(stReg.GetString(dsNodeCache))
+		pc := st.TableOf(stReg.GetString(dsProxyCache))
+		if nc == nil || pc == nil {
+			return moelua.Nil(), errors.New("datasheet cache not initialized")
+		}
 		key := dsCacheKey(doc.token(), index)
 		if existing := nc.GetString(key); existing.IsTable() {
 			return existing, nil
 		}
+
+		pUDMT, err := st.GetMetatableByName(dsProxyUDMeta)
+		if err != nil {
+			return moelua.Nil(), err
+		}
+		if pUDMT == nil {
+			return moelua.Nil(), errors.New("datasheet proxy userdata metatable missing")
+		}
+		mt, err := st.GetMetatableByName(dsProxyMeta)
+		if err != nil {
+			return moelua.Nil(), err
+		}
+		if mt == nil {
+			return moelua.Nil(), errors.New("datasheet proxy metatable missing")
+		}
+
+		raw := st.Raw()
+		mark := raw.PinTempMark()
+		defer raw.UnpinTemp(mark)
+
+		t, err := st.NewTable(0, 4)
+		if err != nil {
+			return moelua.Nil(), err
+		}
+		tVal := t.Value()
+		if err := raw.PinTemp(tVal); err != nil {
+			return moelua.Nil(), err
+		}
+
 		if !doc.retain() {
 			return moelua.Nil(), errors.New("invalid datasheet document pointer")
 		}
-
-		t := st.NewTable(0, 4)
-		hT := st.Pin(t.Value())
-		defer hT.Release()
-
-		pUDMT := st.GetMetatableByName(dsProxyUDMeta)
-		proxyUD, err := st.NewUserdataWithMeta(&dsProxy{doc: doc, index: index}, pUDMT)
+		proxyObj := &dsProxy{doc: doc, index: index}
+		proxyUD, err := st.NewUserdataWithMeta(proxyObj, pUDMT)
 		if err != nil {
+			proxyObj.doc = nil
 			doc.release()
 			return moelua.Nil(), err
 		}
-		hP := st.Pin(proxyUD)
-		defer hP.Release()
+		if err := raw.PinTemp(proxyUD); err != nil {
+			proxyObj.doc = nil
+			doc.release()
+			return moelua.Nil(), err
+		}
 
-		mt := st.GetMetatableByName(dsProxyMeta)
-		_ = t.SetMetatable(mt)
-		_ = nc.SetString(key, t.Value())
-
-		pc := st.TableOf(st.Registry().GetString(dsProxyCache))
-		_ = pc.Set(t.Value(), proxyUD)
-		return t.Value(), nil
+		if err := t.SetMetatable(mt); err != nil {
+			proxyObj.doc = nil
+			doc.release()
+			return moelua.Nil(), err
+		}
+		if err := nc.SetString(key, tVal); err != nil {
+			proxyObj.doc = nil
+			doc.release()
+			return moelua.Nil(), err
+		}
+		if err := pc.Set(tVal, proxyUD); err != nil {
+			_ = nc.SetString(key, moelua.Nil())
+			proxyObj.doc = nil
+			doc.release()
+			return moelua.Nil(), err
+		}
+		return tVal, nil
 	}
 
 	copyTable = func(st *moelua.State, tbl *moelua.Table, p *dsProxy) error {
@@ -303,7 +460,7 @@ func preloadDatasheetCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, er
 			case dsValTable:
 				return createProxy(st, p.doc, int(raw))
 			case dsValString:
-				return st.TryString(dsReadCString(doc, strtbl, raw))
+				return st.NewString(dsReadCString(doc, strtbl, raw))
 			default:
 				return moelua.Nil(), fmt.Errorf("Invalid datasheet value type %d", typ)
 			}
@@ -312,19 +469,44 @@ func preloadDatasheetCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, er
 		rawSt := st.Raw()
 		mark := rawSt.PinTempMark()
 		defer rawSt.UnpinTemp(mark)
+		tblVal := tbl.Value()
+		// Anchor tempRoots above MoeLua's 8-slot inline fast path before reserving
+		// spare slots so UnpinTemp does not shrink back to inline capacity during
+		// copyTable or rollback clearLuaTable.
+		for rawSt.PinTempMark() <= 8 {
+			if err := rawSt.PinTemp(tblVal); err != nil {
+				return err
+			}
+		}
+		loopMark := rawSt.PinTempMark()
+		if err := rawSt.PinTemp(tblVal, tblVal, tblVal, tblVal, tblVal, tblVal); err != nil {
+			return err
+		}
+		rawSt.UnpinTemp(loopMark)
+		rollbackCopy := func(cause error) error {
+			rawSt.UnpinTemp(loopMark)
+			if cerr := clearLuaTable(st, tbl); cerr != nil {
+				return cerr
+			}
+			return cause
+		}
 		for i := 0; i < arr; i++ {
 			typ := doc[typesStart+i]
 			raw := binary.LittleEndian.Uint32(doc[valsPos : valsPos+4])
 			valsPos += 4
 			val, err := decodeVal(typ, raw)
 			if err != nil {
-				return err
+				return rollbackCopy(err)
 			}
-			rawSt.PinTemp(val)
+			if val.IsGCObject() {
+				if err := rawSt.PinTemp(val); err != nil {
+					return rollbackCopy(err)
+				}
+			}
 			err = tbl.SetInt(int64(i+1), val)
-			rawSt.UnpinTemp(mark)
+			rawSt.UnpinTemp(loopMark)
 			if err != nil {
-				return err
+				return rollbackCopy(err)
 			}
 		}
 		for i := 0; i < dict; i++ {
@@ -334,35 +516,56 @@ func preloadDatasheetCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, er
 			kStr := dsReadCString(doc, strtbl, kOff)
 			val, err := decodeVal(doc[typesStart+arr+i], vRaw)
 			if err != nil {
-				return err
+				return rollbackCopy(err)
 			}
-			rawSt.PinTemp(val)
+			if val.IsGCObject() {
+				if err := rawSt.PinTemp(val); err != nil {
+					return rollbackCopy(err)
+				}
+			}
 			err = tbl.SetString(kStr, val)
-			rawSt.UnpinTemp(mark)
+			rawSt.UnpinTemp(loopMark)
 			if err != nil {
-				return err
+				return rollbackCopy(err)
 			}
+		}
+		if err := tbl.SetMetatable(nil); err != nil {
+			return rollbackCopy(err)
 		}
 		return nil
 	}
 
 	copyFromData := func(st *moelua.State, tblVal moelua.Value) error {
-		pc := st.TableOf(st.Registry().GetString(dsProxyCache))
+		stReg := st.Registry()
+		if stReg == nil {
+			return moelua.ErrStateClosed
+		}
+		pc := st.TableOf(stReg.GetString(dsProxyCache))
+		if pc == nil {
+			return errors.New("Invalid proxy table")
+		}
 		pv := pc.Get(tblVal)
-		p, ok := st.CheckUserdata[*dsProxy](pv, dsProxyUDMeta)
+		p, ok, err := st.TestUserdata[*dsProxy](pv, dsProxyUDMeta)
+		if err != nil {
+			return err
+		}
 		if !ok {
 			return errors.New("Invalid proxy table")
 		}
 		tbl := st.TableOf(tblVal)
-		if err := copyTable(st, tbl, p); err != nil {
-			return err
-		}
-		return tbl.SetMetatable(nil)
+		return copyTable(st, tbl, p)
 	}
 
-	mt, created := s.NewMetatable(dsProxyMeta)
+	mt, created, err := s.NewMetatable(dsProxyMeta)
+	if err != nil {
+		return nil, err
+	}
 	if created {
-		_ = mt.SetString("__index", s.NewFunc("datasheet.__index", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+		rollbackMT := func(err error) ([]moelua.Value, error) {
+			_ = reg.SetString(dsProxyMeta, moelua.Nil())
+			return nil, err
+		}
+		indexFn, err := s.NewFunc("datasheet.__index", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 			if len(args) < 2 {
 				return nil, errors.New("invalid proxy index arguments")
 			}
@@ -370,8 +573,15 @@ func preloadDatasheetCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, er
 				return nil, err
 			}
 			return []moelua.Value{st.TableOf(args[0]).Get(args[1])}, nil
-		}))
-		lnext := s.NewFunc("datasheet.next", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+		})
+		if err != nil {
+			return rollbackMT(err)
+		}
+		if err := mt.SetString("__index", indexFn); err != nil {
+			return rollbackMT(err)
+		}
+
+		lnext, err := s.NewFunc("datasheet.next", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 			if len(args) < 1 || !args[0].IsTable() {
 				return nil, errors.New("expected table for datasheet next")
 			}
@@ -391,16 +601,35 @@ func preloadDatasheetCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, er
 			}
 			return []moelua.Value{nk, nv}, nil
 		})
-		_ = mt.SetString("__pairs", s.NewFunc("datasheet.__pairs", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+		if err != nil {
+			return rollbackMT(err)
+		}
+		if err := rawInit.PinTemp(lnext); err != nil {
+			return rollbackMT(err)
+		}
+
+		// Capture lnext as an explicit Lua upvalue so MoeLua's GC traces it.
+		pairsFn, err := s.NewFunc("datasheet.__pairs", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 			if len(args) < 1 {
 				return nil, errors.New("invalid proxy pairs arguments")
 			}
 			if err := copyFromData(st, args[0]); err != nil {
 				return nil, err
 			}
-			return []moelua.Value{lnext, args[0], moelua.Nil()}, nil
-		}))
-		_ = mt.SetString("__len", s.NewFunc("datasheet.__len", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+			nextFn, ok := st.Upvalue(1)
+			if !ok {
+				return nil, errors.New("datasheet.__pairs missing next upvalue")
+			}
+			return []moelua.Value{nextFn, args[0], moelua.Nil()}, nil
+		}, lnext)
+		if err != nil {
+			return rollbackMT(err)
+		}
+		if err := mt.SetString("__pairs", pairsFn); err != nil {
+			return rollbackMT(err)
+		}
+
+		lenFn, err := s.NewFunc("datasheet.__len", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 			if len(args) < 1 {
 				return nil, errors.New("invalid proxy len arguments")
 			}
@@ -408,44 +637,62 @@ func preloadDatasheetCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, er
 				return nil, err
 			}
 			return []moelua.Value{moelua.Int(st.TableOf(args[0]).Len())}, nil
-		}))
-	}
-
-	clearLuaTable := func(t *moelua.Table) {
-		var keys []moelua.Value
-		_ = t.ForEach(func(k, _ moelua.Value) error {
-			keys = append(keys, k)
-			return nil
 		})
-		for _, k := range keys {
-			_ = t.Set(k, moelua.Nil())
+		if err != nil {
+			return rollbackMT(err)
+		}
+		if err := mt.SetString("__len", lenFn); err != nil {
+			return rollbackMT(err)
 		}
 	}
 
-	mod := s.NewTable(0, 3)
-	_ = mod.SetString("stringpointer", s.NewFunc("datasheet.stringpointer", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
-		if len(args) < 1 {
-			return nil, errors.New("stringpointer requires string")
+	mod, err := s.NewTable(0, 3)
+	if err != nil {
+		return nil, err
+	}
+	if err := rawInit.PinTemp(mod.Value()); err != nil {
+		return nil, err
+	}
+
+	regFn := func(field, name string, fn moelua.GoFunc) error {
+		f, err := s.NewFunc(name, fn)
+		if err != nil {
+			return err
 		}
-		str, ok := st.ToString(args[0])
-		if !ok {
-			return nil, errors.New("bad argument #1 to 'stringpointer' (string expected)")
+		return mod.SetString(field, f)
+	}
+
+	if err := regFn("stringpointer", "datasheet.stringpointer", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+		str, err := st.CheckString(args, 1)
+		if err != nil {
+			return nil, err
+		}
+		hMT, err := st.GetMetatableByName(dsDocHandleMeta)
+		if err != nil {
+			return nil, err
+		}
+		if hMT == nil {
+			return nil, errors.New("datasheet doc metatable missing")
 		}
 		doc := newDSDoc(node, []byte(str))
-		hMT := st.GetMetatableByName(dsDocHandleMeta)
 		ud, err := st.NewUserdataWithMeta(&dsDocHandle{doc: doc}, hMT)
 		if err != nil {
 			doc.release()
 			return nil, err
 		}
 		return []moelua.Value{ud}, nil
-	}))
+	}); err != nil {
+		return nil, err
+	}
 
-	_ = mod.SetString("new", s.NewFunc("datasheet.new", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+	if err := regFn("new", "datasheet.new", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 		if len(args) < 1 {
 			return nil, errors.New("datasheet.new requires document pointer")
 		}
-		docTok, ok := extractDocToken(st, args[0])
+		docTok, ok, err := extractDocToken(st, args[0])
+		if err != nil {
+			return nil, err
+		}
 		if !ok {
 			return nil, errors.New("bad argument #1 to 'new' (lightuserdata expected)")
 		}
@@ -459,15 +706,28 @@ func preloadDatasheetCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, er
 			return nil, err
 		}
 		return []moelua.Value{proxy}, nil
-	}))
+	}); err != nil {
+		return nil, err
+	}
 
-	_ = mod.SetString("update", s.NewFunc("datasheet.update", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+	if err := regFn("update", "datasheet.update", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 		if len(args) < 2 {
 			return nil, errors.New("datasheet.update requires (proxy, newdata)")
 		}
-		pc := st.TableOf(st.Registry().GetString(dsProxyCache))
+		stReg := st.Registry()
+		if stReg == nil {
+			return nil, moelua.ErrStateClosed
+		}
+		pc := st.TableOf(stReg.GetString(dsProxyCache))
+		nc := st.TableOf(stReg.GetString(dsNodeCache))
+		if pc == nil || nc == nil {
+			return nil, errors.New("Invalid proxy table")
+		}
 		pv := pc.Get(args[0])
-		rootProxy, ok := st.CheckUserdata[*dsProxy](pv, dsProxyUDMeta)
+		rootProxy, ok, err := st.TestUserdata[*dsProxy](pv, dsProxyUDMeta)
+		if err != nil {
+			return nil, err
+		}
 		if !ok {
 			return nil, errors.New("Invalid proxy table")
 		}
@@ -476,7 +736,10 @@ func preloadDatasheetCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, er
 			return nil, errors.New("Invalid proxy table")
 		}
 
-		newDocTok, ok := extractDocToken(st, args[1])
+		newDocTok, ok, err := extractDocToken(st, args[1])
+		if err != nil {
+			return nil, err
+		}
 		if !ok {
 			return nil, errors.New("bad argument #2 to 'update' (lightuserdata expected)")
 		}
@@ -499,70 +762,206 @@ func preloadDatasheetCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, er
 			return nil, errors.New("invalid datasheet document pointer")
 		}
 
-		nc := st.TableOf(st.Registry().GetString(dsNodeCache))
-		proxyMT := st.GetMetatableByName(dsProxyMeta)
+		proxyMT, err := st.GetMetatableByName(dsProxyMeta)
+		if err != nil {
+			return nil, err
+		}
+		if proxyMT == nil {
+			return nil, errors.New("datasheet proxy metatable missing")
+		}
 
-		type pendingMove struct {
-			oldKey string
-			newKey string
-			tblVal moelua.Value
-			valid  bool
+		type updateTarget struct {
+			oldKeyVal   moelua.Value
+			newKeyStr   string
+			newKeyVal   moelua.Value
+			prevNewVal  moelua.Value
+			tblVal      moelua.Value
+			tbl         *moelua.Table
+			proxy       *dsProxy
+			prevMT      *moelua.Table
+			valid       bool
+			insertedNew bool
+			changedMT   bool
 		}
-		var moves []pendingMove
-		_ = nc.ForEach(func(k, v moelua.Value) error {
-			ks, ok := st.ToString(k)
-			if !ok || !v.IsTable() {
-				return nil
+		raw := st.Raw()
+		mark := raw.PinTempMark()
+		defer raw.UnpinTemp(mark)
+
+		ncVal := nc.Value()
+		if err := raw.PinTemp(args[0], ncVal, pc.Value(), proxyMT.Value()); err != nil {
+			return nil, err
+		}
+
+		// Phase 1 (read-only): walk nc directly via Next so every collected proxy
+		// table and key remains rooted at the outer mark across the entire update.
+		var targets []updateTarget
+		seenRoot := false
+		k := moelua.Nil()
+		for {
+			nk, nv, ok, err := nc.Next(k)
+			if err != nil {
+				return nil, err
 			}
-			pv2 := pc.Get(v)
-			p, ok := st.CheckUserdata[*dsProxy](pv2, dsProxyUDMeta)
 			if !ok {
-				return nil
+				break
 			}
-			if p.doc != oldDoc {
-				return nil
+			k = nk
+			if !nk.IsString() || !nv.IsTable() {
+				continue
 			}
-			tbl := st.TableOf(v)
-			clearLuaTable(tbl)
-			_ = tbl.SetMetatable(proxyMT)
+			pv2 := pc.Get(nv)
+			p, ok, err := st.TestUserdata[*dsProxy](pv2, dsProxyUDMeta)
+			if err != nil {
+				return nil, err
+			}
+			if !ok || p.doc != oldDoc {
+				continue
+			}
+			if err := raw.PinTemp(nk, nv, pv2); err != nil {
+				return nil, err
+			}
+			if p == rootProxy {
+				seenRoot = true
+			}
 			_, valid := dsTableOffset(newDocBytes, p.index)
-			if valid && newDoc.retain() {
-				p.doc = newDoc
-			} else {
-				p.doc = nil
-				valid = false
-			}
-			oldDoc.release()
-			moves = append(moves, pendingMove{
-				oldKey: ks,
-				newKey: dsCacheKey(newDocTok, p.index),
-				tblVal: v,
-				valid:  valid,
+			targets = append(targets, updateTarget{
+				oldKeyVal: nk,
+				newKeyStr: dsCacheKey(newDocTok, p.index),
+				tblVal:    nv,
+				tbl:       st.TableOf(nv),
+				proxy:     p,
+				valid:     valid,
 			})
-			return nil
-		})
-		for _, mv := range moves {
-			_ = nc.SetString(mv.oldKey, moelua.Nil())
 		}
-		for _, mv := range moves {
-			if mv.valid {
-				_ = nc.SetString(mv.newKey, mv.tblVal)
+		if !seenRoot && rootProxy.doc == oldDoc {
+			if err := raw.PinTemp(pv); err != nil {
+				return nil, err
+			}
+			_, valid := dsTableOffset(newDocBytes, rootProxy.index)
+			targets = append(targets, updateTarget{
+				oldKeyVal: moelua.Nil(),
+				newKeyStr: dsCacheKey(newDocTok, rootProxy.index),
+				tblVal:    args[0],
+				tbl:       st.TableOf(args[0]),
+				proxy:     rootProxy,
+				valid:     valid,
+			})
+		}
+
+		// Anchor tempRoots above MoeLua's 8-slot inline fast path before reserving
+		// spare capacity so UnpinTemp(hm) keeps the spilled backing active through
+		// rollback/commit even when updating a single table; Phase 3 still checks errors.
+		for raw.PinTempMark() <= 8 {
+			if err := raw.PinTemp(ncVal); err != nil {
+				return nil, err
 			}
 		}
-		if rootProxy.doc == oldDoc {
-			tbl := st.TableOf(args[0])
-			clearLuaTable(tbl)
-			_ = tbl.SetMetatable(proxyMT)
-			if _, valid := dsTableOffset(newDocBytes, rootProxy.index); valid && newDoc.retain() {
-				rootProxy.doc = newDoc
-				_ = nc.SetString(dsCacheKey(newDocTok, rootProxy.index), args[0])
+		reserveHeadroom := func() error {
+			hm := raw.PinTempMark()
+			if err := raw.PinTemp(ncVal, ncVal, ncVal, ncVal, ncVal, ncVal); err != nil {
+				raw.UnpinTemp(hm)
+				return err
+			}
+			raw.UnpinTemp(hm)
+			return nil
+		}
+		if err := reserveHeadroom(); err != nil {
+			return nil, err
+		}
+
+		rollbackAll := func() {
+			for i := len(targets) - 1; i >= 0; i-- {
+				if targets[i].changedMT {
+					_ = targets[i].tbl.SetMetatable(targets[i].prevMT)
+				}
+			}
+			for i := len(targets) - 1; i >= 0; i-- {
+				if targets[i].insertedNew {
+					_ = nc.Set(targets[i].newKeyVal, targets[i].prevNewVal)
+				}
+			}
+		}
+
+		// Phase 2A (fallible allocations before any table/doc mutation): intern
+		// every new cache key and insert (newKey -> tbl) into nc. Because oldDoc
+		// != newDoc, new keys are strictly disjoint from old keys.
+		for i := range targets {
+			t := &targets[i]
+			if !t.valid {
+				continue
+			}
+			prevVal := nc.GetString(t.newKeyStr)
+			if prevVal.IsGCObject() {
+				if err := raw.PinTemp(prevVal); err != nil {
+					rollbackAll()
+					return nil, err
+				}
+			}
+			t.prevNewVal = prevVal
+			nkVal, err := st.NewString(t.newKeyStr)
+			if err != nil {
+				rollbackAll()
+				return nil, err
+			}
+			if err := raw.PinTemp(nkVal); err != nil {
+				rollbackAll()
+				return nil, err
+			}
+			t.newKeyVal = nkVal
+			if err := nc.Set(nkVal, t.tblVal); err != nil {
+				rollbackAll()
+				return nil, err
+			}
+			t.insertedNew = true
+		}
+		if err := reserveHeadroom(); err != nil {
+			rollbackAll()
+			return nil, err
+		}
+
+		// Phase 2B (fallible metatable shape transitions while old table entries
+		// are still intact): attach proxyMT to every target table.
+		proxyMTVal := proxyMT.Value()
+		for i := range targets {
+			t := &targets[i]
+			t.prevMT = t.tbl.Metatable()
+			if t.prevMT != nil && st.RawEqual(t.prevMT.Value(), proxyMTVal) {
+				continue
+			}
+			if err := t.tbl.SetMetatable(proxyMT); err != nil {
+				rollbackAll()
+				return nil, err
+			}
+			t.changedMT = true
+		}
+		if err := reserveHeadroom(); err != nil {
+			rollbackAll()
+			return nil, err
+		}
+
+		// Phase 3 (atomic non-allocating commit): clear old table contents, drop
+		// old cache entries, and switch proxy docs and refcounts.
+		for i := range targets {
+			t := &targets[i]
+			if err := clearLuaTable(st, t.tbl); err != nil {
+				return nil, err
+			}
+			if !t.oldKeyVal.IsNil() {
+				if err := nc.Set(t.oldKeyVal, moelua.Nil()); err != nil {
+					return nil, err
+				}
+			}
+			if t.valid && newDoc.retain() {
+				t.proxy.doc = newDoc
 			} else {
-				rootProxy.doc = nil
+				t.proxy.doc = nil
 			}
 			oldDoc.release()
 		}
 		return []moelua.Value{args[0]}, nil
-	}))
+	}); err != nil {
+		return nil, err
+	}
 
 	return []moelua.Value{mod.Value()}, nil
 }
