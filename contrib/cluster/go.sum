@@ -1,0 +1,8 @@
+github.com/yuchanns/moelua v0.2.0-alpha.3 h1:uMwySXS6yh4WHXhdXcnHqMuBvTBbHEpwzGKvbVk20xs=
+github.com/yuchanns/moelua v0.2.0-alpha.3/go.mod h1:ezhZR6E+sTXsytPbRMafK4S26Hj3vEYmrehPIf8eFmU=
+github.com/yuchanns/spacenet v0.1.0-alpha.1 h1:UMg0exblC4o3PUZB0WUFVX5Ra8c23IEdA3YQqT3+qNM=
+github.com/yuchanns/spacenet v0.1.0-alpha.1/go.mod h1:Qcj4WDZzXEegagkjs4n7Xpy+oGTvmuy30KyMWztfj18=
+github.com/yuchanns/spacenet/contrib/socket v0.1.0-alpha.1 h1:ONh7aSjPzKaLSF6hrnG32ZBxzmcIlRCIBYHVr7OSo08=
+github.com/yuchanns/spacenet/contrib/socket v0.1.0-alpha.1/go.mod h1:DKb9m+AouKS2/XHYpffvo31wpxt/rdo9ybcVy+CRjlY=
+golang.org/x/sys v0.50.0 h1:dkKZEFTEKaLr1sjhs0WiKqoi8Jj5nHbS3Njmx1UoMJs=
+golang.org/x/sys v0.50.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=
