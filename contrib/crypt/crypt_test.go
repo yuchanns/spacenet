@@ -74,57 +74,6 @@ func waitLog(t *testing.T, buf *syncBuf, substr string) {
 	t.Fatalf("timeout waiting for %q\nlogs:\n%s", substr, buf.String())
 }
 
-func TestNativeCryptAndMD5(t *testing.T) {
-	customFS := fstest.MapFS{
-		"service/crypt_native.lua": &fstest.MapFile{Data: []byte(`
-local spacenet = require "spacenet"
-local crypt = require "spacenet.crypt"
-local md5 = require "md5"
-
-spacenet.start(function()
-	local k1 = crypt.randomkey()
-	local k2 = crypt.randomkey()
-	local e1 = crypt.dhexchange(k1)
-	local e2 = crypt.dhexchange(k2)
-	assert(crypt.dhsecret(e2, k1) == crypt.dhsecret(e1, k2))
-
-	local a = crypt.hashkey("alice")
-	local b = crypt.hashkey("bob")
-	local h1 = crypt.hmac64_md5(a, b)
-	local m = md5.sum((a..b):rep(3))
-	local h2 = crypt.xor_str(m:sub(1,8), m:sub(9,16))
-	assert(h1 == h2)
-
-	assert(crypt.hexdecode(crypt.hexencode("\x00\x01\xfe\xff")) == "\x00\x01\xfe\xff")
-	assert(crypt.base64decode(crypt.base64encode("spacenet-moelua")) == "spacenet-moelua")
-	assert(md5.sumhexa("hello") == "5d41402abc4b2a76b9719d911017c592")
-	local enc = md5.crypt("secret payload", "mykey", "12345678")
-	assert(md5.decrypt(enc, "mykey") == "secret payload")
-
-	spacenet.error("CRYPT_NATIVE_OK")
-	spacenet.exit()
-end)
-`)},
-	}
-
-	logs := &syncBuf{}
-	node, err := spacenet.New(
-		spacenet.WithThreads(2),
-		spacenet.WithLogOutput(logs),
-		spacenet.WithContrib(crypt.New()),
-		spacenet.WithFS(customFS),
-		spacenet.WithStart("crypt_native"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer node.Close()
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
-	waitLog(t, logs, "CRYPT_NATIVE_OK")
-}
-
 func jitSupported() bool {
 	s, err := moelua.New(moelua.WithJIT())
 	if err != nil {
@@ -202,9 +151,28 @@ func TestCryptStdlibEdgeCases(t *testing.T) {
 		"service/crypt_edge.lua": &fstest.MapFile{Data: []byte(`
 local spacenet = require "spacenet"
 local crypt = require "spacenet.crypt"
+local md5 = require "md5"
 local md5core = require "md5.core"
 
 spacenet.start(function()
+	do
+	local k1 = crypt.randomkey()
+	local k2 = crypt.randomkey()
+	local e1 = crypt.dhexchange(k1)
+	local e2 = crypt.dhexchange(k2)
+	assert(crypt.dhsecret(e2, k1) == crypt.dhsecret(e1, k2))
+
+	local a = crypt.hashkey("alice")
+	local b = crypt.hashkey("bob")
+	local h1 = crypt.hmac64_md5(a, b)
+	local m = md5.sum((a..b):rep(3))
+	local h2 = crypt.xor_str(m:sub(1,8), m:sub(9,16))
+	assert(h1 == h2)
+
+	assert(md5.sumhexa("hello") == "5d41402abc4b2a76b9719d911017c592")
+	local enc = md5.crypt("secret payload", "mykey", "12345678")
+	assert(md5.decrypt(enc, "mykey") == "secret payload")
+	end
 	-- 1. Hex encode/decode round-trip across 0..256 bytes + uppercase + error wording
 	local raw = {}
 	for i = 0, 255 do raw[#raw + 1] = string.char(i) end

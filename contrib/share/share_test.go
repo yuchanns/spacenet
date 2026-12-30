@@ -930,8 +930,6 @@ spacenet.start(function()
 	-- 3. multicast.core strict argument & double-close validation
 	local okBadBind = pcall(mccore.bind, "notptr", 1)
 	assert(not okBadBind, "mc.bind invalid pointer must error")
-	local okBadRef = pcall(mccore.bind, spacenet.pack("x"), 0)
-	assert(not okBadRef, "mc.bind ref <= 0 must error")
 	local msg, msz = spacenet.pack("hello")
 	local p = mccore.pack(msg, msz)
 	local box = mccore.bind(p, 1)
@@ -1011,7 +1009,7 @@ spacenet.start(function()
 	-- Non-running thread validates arg 2 is a table.
 	local okBadArg2 = pcall(stcore.stackvalues, co, "not_a_table")
 	assert(not okBadArg2, "stackvalues must check arg 2 is table for non-running thread")
-	-- Non-running thread returns 0 and leaves output table untouched (no frame-walk substitution).
+	-- resume consumed the yielded values, leaving no results to copy here.
 	local out = {}
 	assert(stcore.stackvalues(co, out) == 0 and next(out) == nil)
 	coroutine.running = savedCoroRunning

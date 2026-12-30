@@ -137,26 +137,19 @@ else
 		-- 2. UDP echo (IPv4)
 		local got = 0
 		local done = coroutine.running()
-		local srv = socket.udp(function(str, from)
-			local host, p = socket.udp_address(from)
-			assert(host == "127.0.0.1" and p > 0)
-			socket.sendto(srv, from, "OK:" .. str)
-		end, "127.0.0.1", 0)
-
-		local info = socket.netstat()
-		local udpPort
-		for _, item in ipairs(info) do
-			if item.id == srv then
-				local _, p = item.type == "UDP" and nil, nil
-			end
-		end
-		socket.close(srv)
-
-		-- Explicit local port UDP test
+		local transient = socket.udp(function() end, "127.0.0.1", 0)
+		socket.close(transient)
 		local srv2
 		srv2 = socket.udp(function(str, from)
+			local host, p = socket.udp_address(from)
+			assert(host == "127.0.0.1" and p > 0)
 			socket.sendto(srv2, from, "PONG:" .. str)
 		end, "127.0.0.1", 18765)
+		local kind
+		for _, row in ipairs(socket.netstat()) do
+			if row.id == srv2 then kind = row.type; break end
+		end
+		assert(kind == "UDP")
 
 		local cli = socket.udp(function(str, from)
 			assert(str == "PONG:ping")
@@ -258,7 +251,7 @@ end)
 		spacenet.WithLogOutput(logs),
 		spacenet.WithContrib(socket.New()),
 		spacenet.WithFS(customFS),
-		spacenet.WithEnv("mock_dns_port", stringInt(dnsPort)),
+		spacenet.WithEnv("mock_dns_port", strconv.Itoa(dnsPort)),
 		spacenet.WithStart("dns_test"),
 	)
 	if err != nil {
@@ -269,24 +262,6 @@ end)
 		t.Fatal(err)
 	}
 	waitLog(t, logs, "DNS_OK")
-}
-
-func stringInt(n int) string {
-	return net.JoinHostPort("", "")[:0] + itoa(n)
-}
-
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	var b [20]byte
-	i := len(b)
-	for n > 0 {
-		i--
-		b[i] = byte('0' + n%10)
-		n /= 10
-	}
-	return string(b[i:])
 }
 
 func TestNetpackAndGateServer(t *testing.T) {
@@ -1047,9 +1022,23 @@ spacenet.start(function()
 	assert(not okNegToStr, "netpack.tostring with negative size must fail")
 	driver.drop(p2, sz2)
 
-	-- 4. udp_address rejects invalid protocol tag
+	-- 4. udp_address rejects invalid protocol tag; listen backlog, udp_listen(0), udp_send invalid addr
 	local okBadUDP = pcall(driver.udp_address, "\x99\x00\x50\x7f\x00\x00\x01")
 	assert(not okBadUDP, "udp_address must reject unknown protocol byte")
+	for _, badBacklog in ipairs({ "x", false, 2.5 }) do
+		assert(not pcall(driver.listen, "127.0.0.1", 0, badBacklog), "listen must reject backlog " .. tostring(badBacklog))
+	end
+	for _, goodBacklog in ipairs({ 10, "8" }) do
+		local blid = assert(driver.listen("127.0.0.1", 0, goodBacklog))
+		driver.close(blid)
+	end
+	assert(not pcall(driver.udp_listen, "127.0.0.1", 0), "udp_listen port 0 must fail")
+	local ufd = assert(driver.udp("127.0.0.1", 0))
+	assert(driver.udp_send(ufd, "bad-addr", "hi") == false, "udp_send invalid addr must return false")
+	local up, usz = driver.str2p("msg")
+	assert(driver.udp_send(ufd, "bad-addr", up, usz) == false, "udp_send invalid addr with MsgBuf must return false")
+	assert(not pcall(driver.drop, up, usz), "udp_send invalid addr must release MsgBuf")
+	driver.close(ufd)
 
 	-- 5. close() with large pending write returns SOCKET_CLOSE immediately while draining
 	local slowPort = tonumber(spacenet.getenv("slow_port"))

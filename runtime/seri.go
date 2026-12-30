@@ -47,6 +47,9 @@ func combineType(t, v byte) byte {
 
 // PackLuaValues serializes Lua values into Skynet's exact binary wire format.
 func PackLuaValues(s *moelua.State, vals []moelua.Value) ([]byte, error) {
+	if len(vals) == 0 {
+		return emptyMsgData, nil
+	}
 	raw := s.Raw()
 	bp := seriBufPool.Get().(*[]byte)
 	buf := (*bp)[:0]
@@ -601,6 +604,9 @@ func unpackOneLua(s *moelua.State, raw *vm.State, r *seriReader) (moelua.Value, 
 // PackGoValues serializes native Go values (nil, bool, integer types, float32/64,
 // string, []byte, []any, map[string]any, map[any]any) into Skynet's lua-seri binary format.
 func PackGoValues(vals ...any) ([]byte, error) {
+	if len(vals) == 0 {
+		return emptyMsgData, nil
+	}
 	bp := seriBufPool.Get().(*[]byte)
 	buf := (*bp)[:0]
 	var err error

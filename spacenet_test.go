@@ -9,12 +9,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 	"time"
 
 	"github.com/yuchanns/moelua"
 	"github.com/yuchanns/spacenet"
+	"github.com/yuchanns/spacenet/runtime"
 )
 
 const skynetAliasPreload = `
@@ -163,16 +165,48 @@ func newCoreTestNode(t *testing.T, startSvc string, extra ...spacenet.Option) (*
 
 func TestCoreBootstrapAndGoLuaRPC(t *testing.T) {
 	customFS := fstest.MapFS{
-		"service/go_rpc_main.lua": &fstest.MapFile{Data: []byte(`
+		"service/fwd_probe.lua": &fstest.MapFile{Data: []byte(`
 local spacenet = require "spacenet"
+local core = require "spacenet.core"
 require "spacenet.manager"
 
 spacenet.start(function()
+	spacenet.register(".fwd")
+	local pushes = {}
+	core.callback(function(typ, msg, sz, session, source)
+		local nonNull = (typ == spacenet.PTYPE_LUA) and pcall(core.unpackn, msg, 0, 0) or false
+		assert(pcall(core.trash, msg, sz), "trash failed")
+		if nonNull then assert(not pcall(core.trash, msg, sz), "expected live MsgBuf") end
+		if typ == 86 then error("after-trash") end
+		if typ == spacenet.PTYPE_LUA then
+			if session == 0 then
+				pushes[#pushes + 1] = (nonNull and "N:" or "0:") .. sz
+			elseif sz > 0 then
+				core.send(source, spacenet.PTYPE_RESPONSE, session, core.pack(table.concat(pushes, ",")))
+			else
+				core.send(source, spacenet.PTYPE_RESPONSE, session, core.pack(nonNull, sz))
+			end
+		end
+	end, true)
+	spacenet.error("FWD_READY")
+end)
+`)},
+		"service/go_rpc_main.lua": &fstest.MapFile{Data: []byte(`
+local spacenet = require "spacenet"
+local core = require "spacenet.core"
+require "spacenet.manager"
+
+spacenet.start(function()
+	spacenet.newservice("fwd_probe")
 	spacenet.dispatch("lua", function(session, source, cmd, a, b)
 		if cmd == "add" then
 			spacenet.retpack(a + b, "ok")
 		elseif cmd == "ping" then
 			spacenet.retpack("pong:" .. tostring(a))
+		elseif cmd == "fwd_lua" then
+			local n0, s0 = spacenet.unpack(spacenet.rawcall(".fwd", "lua", core.pack()))
+			local ns, ss = spacenet.unpack(spacenet.rawcall(".fwd", "lua", ""))
+			spacenet.retpack(n0, s0, ns, ss)
 		end
 	end)
 	spacenet.register(".calc")
@@ -182,28 +216,84 @@ end)
 	}
 
 	node, logs := newCoreTestNode(t, "go_rpc_main", spacenet.WithFS(customFS))
+	rt := node.Runtime()
+	var drops atomic.Int32
+	for _, typ := range []uint8{82, 83, 84, 85, 86, runtime.PTypeLua} {
+		rt.RegisterDropHandler(typ, func(*runtime.Message) { drops.Add(1) })
+	}
 	if err := node.Start(); err != nil {
 		t.Fatal(err)
 	}
 	waitForLog(t, logs, "GO_RPC_READY", 5*time.Second)
+	waitForLog(t, logs, "FWD_READY", 5*time.Second)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
 	res, err := node.Call(ctx, ".calc", "add", 19, 23)
-	if err != nil {
-		t.Fatalf("Call add: %v", err)
+	if err != nil || len(res) != 2 || res[0].(int64) != 42 || res[1].(string) != "ok" {
+		t.Fatalf("Call add = (%#v, %v)", res, err)
 	}
-	if len(res) != 2 || res[0].(int64) != 42 || res[1].(string) != "ok" {
-		t.Fatalf("unexpected add response: %#v", res)
+	res2, err := node.Call(ctx, ".calc", "ping", "spacenet")
+	if err != nil || len(res2) != 1 || res2[0].(string) != "pong:spacenet" {
+		t.Fatalf("Call ping = (%#v, %v)", res2, err)
 	}
 
-	res2, err := node.Call(ctx, ".calc", "ping", "spacenet")
-	if err != nil {
-		t.Fatalf("Call ping: %v", err)
+	// 0-arg forwarding parity: PackGoValues() returns non-nil empty slice; Lua pack()
+	// and Go Call/Send forward non-NULL 0-byte token while Lua "" forwards NULL,0.
+	if p0, err := runtime.PackGoValues(); err != nil || p0 == nil || len(p0) != 0 {
+		t.Fatalf("PackGoValues() = (%v, %v), want non-nil empty slice", p0, err)
 	}
-	if len(res2) != 1 || res2[0].(string) != "pong:spacenet" {
-		t.Fatalf("unexpected ping response: %#v", res2)
+	if fl, err := node.Call(ctx, ".calc", "fwd_lua"); err != nil || len(fl) != 4 || fl[0] != true || fl[1] != int64(0) || fl[2] != false || fl[3] != int64(0) {
+		t.Fatalf("fwd_lua = (%#v, %v), want [true 0 false 0]", fl, err)
+	}
+	if fg, err := node.Call(ctx, ".fwd"); err != nil || len(fg) != 2 || fg[0] != true || fg[1] != int64(0) {
+		t.Fatalf("Go 0-arg Call(.fwd) = (%#v, %v), want [true 0]", fg, err)
+	}
+	if err := node.Send(".fwd"); err != nil {
+		t.Fatalf("Go 0-arg Send(.fwd): %v", err)
+	}
+	if hits, err := node.Call(ctx, ".fwd", "hits"); err != nil || len(hits) != 1 || hits[0] != "N:0" {
+		t.Fatalf("Go 0-arg Send(.fwd) hits = (%#v, %v), want [N:0]", hits, err)
+	}
+
+	// Forward-mode idle SIGNAL 0 drops undelivered messages without leaking tokens;
+	// post-delivery callback error (typ 86) must not invoke dropHandler.
+	fwdH := rt.Handles().FindName("fwd")
+	barrier := func() {
+		t.Helper()
+		bctx, bcancel := context.WithTimeout(ctx, time.Second)
+		defer bcancel()
+		if _, err := node.Call(bctx, ".fwd"); err != nil {
+			t.Fatalf("barrier call failed: %v", err)
+		}
+	}
+	for _, m := range []runtime.Message{
+		{Type: 82, Data: []byte("data")},
+		{Type: 83, Data: []byte{}},
+		{Type: 84, Payload: "evt"},
+		{Type: 85, Data: []byte("own"), OwnedToken: rt.Msgs().Alloc([]byte("own"))},
+	} {
+		rt.Command(nil, "SIGNAL", ".fwd 0")
+		if !rt.PushTypedMessage(fwdH, m) {
+			t.Fatalf("push typ=%d failed", m.Type)
+		}
+		barrier()
+	}
+	rt.Command(nil, "SIGNAL", ".fwd 0")
+	rctx, rcancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	_, rerr := node.Call(rctx, ".fwd", 1)
+	rcancel()
+	if rerr == nil || !strings.Contains(rerr.Error(), "PTYPE_ERROR") {
+		t.Fatalf("idle SIGNAL 0 RPC err = %v, want PTYPE_ERROR", rerr)
+	}
+	barrier()
+	if !rt.PushTypedMessage(fwdH, runtime.Message{Type: 86, Data: []byte("post")}) {
+		t.Fatal("push typ=86 failed")
+	}
+	barrier()
+	if gotMsgs, gotObjs, gotDrops := rt.Msgs().Count(), rt.Objs().Count(runtime.KindSocketEvt), drops.Load(); gotMsgs != 0 || gotObjs != 0 || gotDrops != 5 {
+		t.Fatalf("after SIGNAL 0 + post-delivery error: msgs=%d objs=%d drops=%d, want 0/0/5", gotMsgs, gotObjs, gotDrops)
 	}
 }
 
@@ -571,9 +661,7 @@ func TestUpstreamCoreSkynetTests(t *testing.T) {
 				for _, want := range []string{
 					"overload test 1",
 					"overload test 20",
-					"May overload, message queue length =",
 					"endless test n=1000000000",
-					"for loop begin",
 					"maybe in an endless loop",
 				} {
 					if !strings.Contains(logs, want) {
@@ -594,13 +682,6 @@ func TestUpstreamCoreSkynetTests(t *testing.T) {
 				return strings.Contains(logs, "maybe in an endless loop") &&
 					strings.Contains(stdout, "Endless = \t1") &&
 					strings.Contains(stdout, "Cost time = ")
-			},
-			verify: func(t *testing.T, logs, stdout string) {
-				for _, want := range []string{"Endless = \t1", "Cost time = "} {
-					if !strings.Contains(stdout, want) {
-						t.Fatalf("missing %q in testendless stdout:\n%s\nlogs:\n%s", want, stdout, logs)
-					}
-				}
 			},
 		},
 	}

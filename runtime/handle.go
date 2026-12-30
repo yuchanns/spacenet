@@ -200,17 +200,17 @@ func (h *HandleRegistry) FindName(name string) uint32 {
 }
 
 // NameHandle binds a local name (without leading '.') to handle if unused.
-// Returns the registered name on success, or "" if already bound.
-func (h *HandleRegistry) NameHandle(handle uint32, name string) string {
+// Returns (name, true) on success, or ("", false) if already bound.
+func (h *HandleRegistry) NameHandle(handle uint32, name string) (string, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if _, exists := h.names[name]; exists {
-		return ""
+		return "", false
 	}
 	h.names[name] = handle
 	h.handleNames[handle] = append(h.handleNames[handle], name)
 	h.publishNamesLocked()
-	return name
+	return name, true
 }
 
 // FormatHandle formats handle as Skynet's ":xxxxxxxx" hex string.

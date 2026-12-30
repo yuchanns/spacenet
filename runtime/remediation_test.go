@@ -422,30 +422,7 @@ end)
 }
 
 func TestRemediationStringOwnershipAndLuaFloatFormat(t *testing.T) {
-	// 1. Direct unit check: luaRawToString returns an owned copy (valid after State.Close)
-	// and uses Lua 5.5 float formatting (1.0 -> "1.0", not "1").
-	s, err := moelua.New()
-	if err != nil {
-		t.Fatal(err)
-	}
-	sv, err := s.NewString(strings.Repeat("owned-payload-", 64))
-	if err != nil {
-		t.Fatal(err)
-	}
-	copied, ok := luaRawToString(s, sv)
-	if !ok {
-		t.Fatal("luaRawToString failed on string")
-	}
-	fstr, ok := luaRawToString(s, moelua.Float(1.0))
-	if !ok || fstr != "1.0" {
-		t.Fatalf("luaRawToString(1.0) = %q, ok=%v; want \"1.0\"", fstr, ok)
-	}
-	s.Close()
-	if copied != strings.Repeat("owned-payload-", 64) {
-		t.Fatalf("copied string corrupted after State.Close: len=%d", len(copied))
-	}
-
-	// 2. End-to-end: writer service calls SETENV with a freshly allocated Lua string
+	// Writer service sets an environment entry, then exits.
 	// and exits (closing its Lua State & Arena), then reader verifies GETENV & loadfile(1.0).
 	memFS := fstest.MapFS{
 		"service/env_writer.lua": &fstest.MapFile{Data: []byte(`

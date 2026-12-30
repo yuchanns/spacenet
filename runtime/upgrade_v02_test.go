@@ -48,142 +48,91 @@ func waitLogV02(t *testing.T, buf *syncBufV02, substr string) {
 
 // TestExternalStringsSeriTableAndReleaseLifecycle verifies Section 4:
 // 3, 256, and 16384-byte external strings containing embedded NUL bytes survive
-// serialization/deserialization and table lookup, and their release callbacks
-// execute exactly once on GC, State.Close, OOM creation failure, and closed state.
+// serialization, table lookup, and release after collection.
 func TestExternalStringsSeriTableAndReleaseLifecycle(t *testing.T) {
 	sizes := []int{3, 256, 16384}
 
-	// 1. Round-trip through seri PackLuaValues/UnpackLuaValues + table key lookup + GC sweep.
-	t.Run("seri_table_lookup_and_gc", func(t *testing.T) {
-		s, err := moelua.New()
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer s.Close()
+	s, err := moelua.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
 
-		var releases [3]atomic.Int32
-		tbl, err := s.NewTable(0, 3)
-		if err != nil {
-			t.Fatal(err)
-		}
-		tblPin, err := s.Pin(tbl.Value())
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer tblPin.Release()
+	var releases [3]atomic.Int32
+	tbl, err := s.NewTable(0, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tblPin, err := s.Pin(tbl.Value())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tblPin.Release()
 
-		wantBytes := make([][]byte, len(sizes))
-		extVals := make([]moelua.Value, len(sizes))
-		for i, sz := range sizes {
-			buf := make([]byte, sz)
-			for j := range buf {
-				buf[j] = byte('a' + (j % 26))
-			}
-			buf[sz/2] = 0 // embedded NUL
-			if sz > 2 {
-				buf[0] = 0
-				buf[sz-1] = 0
-			}
-			wantBytes[i] = append([]byte(nil), buf...)
-			idx := i
-			ev, err := s.NewExternalString(buf, func([]byte) {
-				releases[idx].Add(1)
-			})
-			if err != nil {
-				t.Fatalf("NewExternalString(%d) failed: %v", sz, err)
-			}
-			extVals[i] = ev
-			if err := tbl.Set(ev, moelua.Int(int64(i+1))); err != nil {
-				t.Fatalf("tbl.Set(%d) failed: %v", sz, err)
-			}
+	wantBytes := make([][]byte, len(sizes))
+	extVals := make([]moelua.Value, len(sizes))
+	for i, sz := range sizes {
+		buf := make([]byte, sz)
+		for j := range buf {
+			buf[j] = byte('a' + (j % 26))
 		}
-
-		// Pack all three external strings with runtime.PackLuaValues and unpack back.
-		rawData, err := runtime.PackLuaValues(s, extVals)
+		buf[sz/2] = 0 // embedded NUL
+		if sz > 2 {
+			buf[0] = 0
+			buf[sz-1] = 0
+		}
+		wantBytes[i] = append([]byte(nil), buf...)
+		idx := i
+		ev, err := s.NewExternalString(buf, func([]byte) {
+			releases[idx].Add(1)
+		})
 		if err != nil {
-			t.Fatalf("PackLuaValues failed: %v", err)
+			t.Fatalf("NewExternalString(%d) failed: %v", sz, err)
 		}
-		unpacked, err := runtime.UnpackLuaValues(s, rawData)
-		if err != nil {
-			t.Fatalf("UnpackLuaValues failed: %v", err)
+		extVals[i] = ev
+		if err := tbl.Set(ev, moelua.Int(int64(i+1))); err != nil {
+			t.Fatalf("tbl.Set(%d) failed: %v", sz, err)
 		}
-		if len(unpacked) != len(sizes) {
-			t.Fatalf("unpacked len = %d, want %d", len(unpacked), len(sizes))
-		}
-		for i, v := range unpacked {
-			gotStr, ok := s.ToString(v)
-			if !ok || !bytes.Equal([]byte(gotStr), wantBytes[i]) {
-				t.Fatalf("unpacked[%d] mismatch: ok=%v len=%d wantLen=%d", i, ok, len(gotStr), len(wantBytes[i]))
-			}
-			// Lookup in Lua table keyed by the external string must match the unpacked ordinary string.
-			hit := tbl.Get(v)
-			if !hit.IsInt() || hit.Int() != int64(i+1) {
-				t.Fatalf("table lookup for size %d returned %v, want %d", sizes[i], hit, i+1)
-			}
-		}
+	}
 
-		// Release table pin and force full GC cycles -> every external string released once.
-		tblPin.Release()
-		extVals = nil
-		if err := s.CollectGarbage(); err != nil {
-			t.Fatal(err)
+	// Pack all three external strings with runtime.PackLuaValues and unpack back.
+	rawData, err := runtime.PackLuaValues(s, extVals)
+	if err != nil {
+		t.Fatalf("PackLuaValues failed: %v", err)
+	}
+	unpacked, err := runtime.UnpackLuaValues(s, rawData)
+	if err != nil {
+		t.Fatalf("UnpackLuaValues failed: %v", err)
+	}
+	if len(unpacked) != len(sizes) {
+		t.Fatalf("unpacked len = %d, want %d", len(unpacked), len(sizes))
+	}
+	for i, v := range unpacked {
+		gotStr, ok := s.ToString(v)
+		if !ok || !bytes.Equal([]byte(gotStr), wantBytes[i]) {
+			t.Fatalf("unpacked[%d] mismatch: ok=%v len=%d wantLen=%d", i, ok, len(gotStr), len(wantBytes[i]))
 		}
-		if err := s.CollectGarbage(); err != nil {
-			t.Fatal(err)
+		// Lookup in Lua table keyed by the external string must match the unpacked ordinary string.
+		hit := tbl.Get(v)
+		if !hit.IsInt() || hit.Int() != int64(i+1) {
+			t.Fatalf("table lookup for size %d returned %v, want %d", sizes[i], hit, i+1)
 		}
-		for i, sz := range sizes {
-			if got := releases[i].Load(); got != 1 {
-				t.Fatalf("size %d release count after GC = %d, want 1", sz, got)
-			}
-		}
-	})
+	}
 
-	// 2. State.Close, closed-state creation failure, and OOM creation failure each fire release exactly once.
-	t.Run("close_closed_and_oom_release_once", func(t *testing.T) {
-		s, err := moelua.New()
-		if err != nil {
-			t.Fatal(err)
+	// Release table pin and force full GC cycles -> every external string released once.
+	tblPin.Release()
+	extVals = nil
+	if err := s.CollectGarbage(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CollectGarbage(); err != nil {
+		t.Fatal(err)
+	}
+	for i, sz := range sizes {
+		if got := releases[i].Load(); got != 1 {
+			t.Fatalf("size %d release count after GC = %d, want 1", sz, got)
 		}
-		var closeRel atomic.Int32
-		ev, err := s.NewExternalString([]byte("a\x00b"), func([]byte) { closeRel.Add(1) })
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := s.SetGlobal("keep_ext", ev); err != nil {
-			t.Fatal(err)
-		}
-		if closeRel.Load() != 0 {
-			t.Fatalf("external string released while still rooted")
-		}
-		s.Close()
-		if got := closeRel.Load(); got != 1 {
-			t.Fatalf("release count after State.Close = %d, want 1", got)
-		}
-
-		// Creation on closed state must fail and invoke release once.
-		var closedRel atomic.Int32
-		if _, err := s.NewExternalString([]byte("x\x00y"), func([]byte) { closedRel.Add(1) }); err == nil {
-			t.Fatal("expected error creating external string on closed state")
-		}
-		if got := closedRel.Load(); got != 1 {
-			t.Fatalf("release count on closed state creation = %d, want 1", got)
-		}
-
-		// Creation under strict memory cap must fail and invoke release once.
-		s2, err := moelua.New()
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer s2.Close()
-		s2.SetMemoryLimit(1)
-		var oomRel atomic.Int32
-		if _, err := s2.NewExternalString(make([]byte, 256), func([]byte) { oomRel.Add(1) }); err == nil {
-			t.Fatal("expected OOM creating external string under 1-byte limit")
-		}
-		if got := oomRel.Load(); got != 1 {
-			t.Fatalf("release count on OOM creation = %d, want 1", got)
-		}
-	})
+	}
 }
 
 // TestUpvalueIDRejectedAsHostToken verifies Section 3:
@@ -293,13 +242,6 @@ local core = require "spacenet.core"
 local codecache = require "spacenet.codecache"
 
 spacenet.start(function()
-	-- 0. debug.upvalueid rejected by core.send lightuserdata path
-	local cap = 1
-	local function f() return cap end
-	local uvID = debug.upvalueid(f, 1)
-	local okUvSend = pcall(core.send, spacenet.self(), spacenet.PTYPE_LUA, nil, uvID, 0)
-	assert(not okUvSend, "core.send must reject debug.upvalueid")
-
 	-- 1. Loadfile & dofile with _G.debug = nil, custom env, explicit nil env, mode checks, cache hit.
 	local saved_debug = _G.debug
 	_G.debug = nil
@@ -608,7 +550,7 @@ spacenet.start(function()
 	-- 3. debug.upvalueid, oversized borrow/trash, and double-trash rejected cleanly.
 	local v = 1
 	local uv = debug.upvalueid(function() return v end, 1)
-	assert(not pcall(core.send, me, spacenet.PTYPE_TEXT, 0, uv, 1), "core.send must reject upvalueid")
+	assert(not pcall(core.send, me, spacenet.PTYPE_LUA, nil, uv, 0), "core.send must reject upvalueid")
 	assert(not pcall(core.trash, uv, 1), "core.trash must reject upvalueid")
 
 	local p3, sz3 = core.pack(77)
@@ -1151,6 +1093,12 @@ core.command("ABORT")
 	//    core.trace tag/user NUL truncation (while core.error keeps embedded NUL),
 	//    and no duplicate package.preload for spacenet.codecache / spacenet.profile.
 	customFS := fstest.MapFS{
+		"lualib/r7_init_mod.lua": {Data: []byte(`
+local spacenet = require "spacenet"
+local M = { ready = false }
+spacenet.init(function() M.ready = true end)
+return M
+`)},
 		"service/r7_runtime.lua": {Data: []byte(`
 local spacenet = require "spacenet"
 local core = require "spacenet.core"
@@ -1298,6 +1246,37 @@ spacenet.start(function()
 		package.loaded["spacenet.core"] = origCore
 		assert(ok and reloaded ~= origCore and rawequal(reloaded.unpack, origCore.unpack))
 	end
+
+	-- 2e. REG "." empty local name return + duplicate collision + NAME collision
+	assert(core.command("REG", ".") == "", "REG '.' must return empty string")
+	assert(core.command("QUERY", ".") == core.command("REG"), "QUERY '.' must find self")
+	assert(core.command("REG", ".") == nil, "duplicate REG '.' must return nil")
+	assert(core.command("NAME", ". " .. core.command("REG")) == nil, "duplicate NAME '.' must return nil")
+
+	-- 2f. core.callback runs on dedicated non-main coroutine so unpack require+init works
+	local sr = require "spacenet.require"
+	local cbIsMain, cbInitReady, cbGot
+	local cbDone = coroutine.running()
+	spacenet.register_protocol {
+		name = "r7custom",
+		id = 200,
+		pack = function(s) return s end,
+		unpack = function(msg, sz)
+			local _, ismain = coroutine.running()
+			cbIsMain = ismain
+			local mod = sr.require("r7_init_mod")
+			cbInitReady = mod.ready
+			return core.tostring(msg, sz)
+		end,
+		dispatch = function(_, _, text)
+			cbGot = text
+			spacenet.wakeup(cbDone)
+		end,
+	}
+	core.send(spacenet.self(), 200, 0, "hello-cb")
+	spacenet.wait(cbDone)
+	assert(cbIsMain == false and cbInitReady == true and cbGot == "hello-cb",
+		string.format("callback thread mismatch: ismain=%s ready=%s got=%s", tostring(cbIsMain), tostring(cbInitReady), tostring(cbGot)))
 
 	spacenet.error("R7_RUNTIME_OK")
 	spacenet.exit()

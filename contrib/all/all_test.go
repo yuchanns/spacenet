@@ -19,7 +19,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	stdruntime "runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -538,7 +537,6 @@ spacenet.start(function()
 	spacenet.error("SPAWN_1000_DONE")
 
 	-- Fan out concurrent RPCs to all 1,000 isolated Lua VM actors
-	local rpc_t0 = spacenet.hpc()
 	local done = 0
 	local main_co = coroutine.running()
 	for i = 1, %d do
@@ -554,8 +552,7 @@ spacenet.start(function()
 	if done < %d then
 		spacenet.wait(main_co)
 	end
-	local rpc_ms = (spacenet.hpc() - rpc_t0) / 1e6
-	spacenet.error(string.format("RPC_1000_DONE %%.2fms", rpc_ms))
+	spacenet.error("RPC_1000_DONE")
 
 	for i = 1, %d do
 		spacenet.call(agents[i], "lua", "stop")
@@ -566,12 +563,7 @@ end)
 `, numAgents, numAgents, numAgents, numAgents, numAgents))},
 	}
 
-	stdruntime.GC()
-	var before, after stdruntime.MemStats
-	stdruntime.ReadMemStats(&before)
-
 	logs := &syncBuf{}
-	start := time.Now()
 	node, err := spacenet.New(
 		spacenet.WithThreads(8),
 		spacenet.WithLogOutput(logs),
@@ -588,24 +580,6 @@ end)
 	}
 
 	waitLog(t, logs, "SPAWN_1000_DONE", 90*time.Second)
-	spawnDur := time.Since(start)
-	stdruntime.GC()
-	stdruntime.ReadMemStats(&after)
-
 	waitLog(t, logs, "RPC_1000_DONE", 90*time.Second)
 	waitLog(t, logs, "STOP_1000_DONE", 90*time.Second)
-
-	var rpcLine string
-	for _, line := range strings.Split(logs.String(), "\n") {
-		if idx := strings.Index(line, "RPC_1000_DONE "); idx >= 0 {
-			rpcLine = strings.TrimSpace(line[idx+len("RPC_1000_DONE "):])
-			break
-		}
-	}
-	var deltaKB float64
-	if after.HeapAlloc > before.HeapAlloc {
-		deltaKB = float64(after.HeapAlloc-before.HeapAlloc) / 1024.0
-	}
-	t.Logf("1,000 Game Agents: spawn=%v (%.2f ms/agent), 1k concurrent RPC=%s, live HeapAlloc delta=%.1f MiB (%.1f KiB/agent)",
-		spawnDur, float64(spawnDur.Milliseconds())/numAgents, rpcLine, deltaKB/1024.0, deltaKB/numAgents)
 }

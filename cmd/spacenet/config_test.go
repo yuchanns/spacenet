@@ -9,7 +9,6 @@ import (
 	"reflect"
 	stdruntime "runtime"
 	"strings"
-	"sync"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -94,23 +93,6 @@ custom_key = "custom_val"
 	}
 }
 
-type syncLogBuf struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncLogBuf) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncLogBuf) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
 func TestLoadConfigFileNULTruncatedLuaLoaderBootsService(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "launch_nul.conf")
@@ -128,7 +110,7 @@ lualoader = "./lualib/loader.lua\0suffix"
 	if err != nil {
 		t.Fatalf("loadConfigFile failed: %v", err)
 	}
-	logs := &syncLogBuf{}
+	logs := &syncBuf{}
 	fs := fstest.MapFS{
 		"service/boot_nul.lua": {Data: []byte(`
 local core = require "spacenet.core"
@@ -191,7 +173,7 @@ count = 42
 	if err != nil {
 		t.Fatalf("loadConfigFile(num.conf): %v", err)
 	}
-	logs := &syncLogBuf{}
+	logs := &syncBuf{}
 	fs := fstest.MapFS{
 		"service/check_num.lua": {Data: []byte(`
 local core = require "spacenet.core"
@@ -262,7 +244,7 @@ core.command("ABORT")
 		if err != nil {
 			t.Fatalf("%s loadConfigFile: %v", tc.name, err)
 		}
-		plogs := &syncLogBuf{}
+		plogs := &syncBuf{}
 		pfs := fstest.MapFS{
 			"pre8.lua": {Data: []byte(`local core = require "spacenet.core"; core.error("PRE8_LOADED")`)},
 			"service/svc_pre.lua": {Data: []byte(`
@@ -342,7 +324,7 @@ func TestLoadConfigFileThreadAndHarborOptIntAndCLIOverride(t *testing.T) {
 		if tc.overrideThread > 0 {
 			opts = append(opts, spacenet.WithThreads(tc.overrideThread))
 		}
-		logs := &syncLogBuf{}
+		logs := &syncBuf{}
 		fs := fstest.MapFS{
 			"service/svc_cfg.lua": {Data: []byte(fmt.Sprintf(`
 local core = require "spacenet.core"
@@ -476,7 +458,7 @@ func TestLoadConfigFileTimeoutDecimalPrefixAndProfileOptBoolean(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s loadConfigFile: %v", tc.name, err)
 		}
-		logs := &syncLogBuf{}
+		logs := &syncBuf{}
 		fs := fstest.MapFS{
 			"service/svc_cmd9.lua": {Data: []byte(fmt.Sprintf(`
 local core = require "spacenet.core"

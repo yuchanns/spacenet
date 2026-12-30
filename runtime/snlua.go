@@ -16,6 +16,7 @@ const (
 	ansiNormal            = "\x1B[0m"
 
 	regCodeCacheModeKey = "_spacenet_codecache_mode"
+	regCallbackLoopKey  = "_spacenet_cb_loop"
 )
 
 // ActorFromState retrieves the *Actor bound to a MoeLua State via LUA_REGISTRYINDEX["spacenet_context"].
@@ -72,6 +73,98 @@ func (w *actorWarnState) warn(msg string, toCont bool) {
 	}
 }
 
+// cbContext holds a service's reusable dedicated callback coroutine (matching
+// lua-skynet.c:128-137 cb_ctx->L = lua_newthread(L)) so coroutine.running()
+// reports ismain == false during message dispatch (e.g., skynet.require inside
+// protocol unpack/filter callbacks) without allocating a thread per message.
+type cbContext struct {
+	co      *moelua.Thread
+	coPin   *moelua.Handle
+	fnPin   *moelua.Handle
+	forward bool
+
+	armed      bool
+	hasErr     bool
+	errKind    moelua.ErrorKind
+	hasErrKind bool
+	errMsg     string
+}
+
+func (c *cbContext) closeThread() {
+	if c.co != nil {
+		_ = c.co.Close()
+		c.co = nil
+	}
+	if c.coPin != nil {
+		c.coPin.Release()
+		c.coPin = nil
+	}
+}
+
+func (c *cbContext) close() {
+	c.closeThread()
+	if c.fnPin != nil {
+		c.fnPin.Release()
+		c.fnPin = nil
+	}
+}
+
+func initCallbackThread(s *moelua.State, entry *cbContext, fnVal moelua.Value) error {
+	raw := s.Raw()
+	mark := raw.PinTempMark()
+	defer raw.UnpinTemp(mark)
+
+	if err := raw.PinTemp(fnVal); err != nil {
+		return err
+	}
+	loopFn := s.Registry().GetString(regCallbackLoopKey)
+	if !loopFn.IsFunction() {
+		return errors.New("spacenet: callback loop not initialized")
+	}
+	runFn, err := s.NewFunc("spacenet.callback_runner", func(st *moelua.State, rargs []moelua.Value) ([]moelua.Value, error) {
+		if !entry.armed {
+			return nil, nil
+		}
+		entry.armed = false
+		cbFnVal, _ := st.Upvalue(1)
+		if _, callErr := st.CallProtectedWithHandler(cbFnVal, snluaTracebackHandler, rargs...); callErr != nil {
+			entry.hasErr = true
+			entry.errKind, entry.hasErrKind = moelua.ErrorKindOf(callErr)
+			entry.errMsg = formatProtectedLuaError(st, callErr)
+		}
+		return nil, nil
+	}, fnVal)
+	if err != nil {
+		return err
+	}
+	if err := raw.PinTemp(runFn); err != nil {
+		return err
+	}
+	co, err := s.NewThread(loopFn)
+	if err != nil {
+		return err
+	}
+	coPin, err := s.Pin(co.Value())
+	if err != nil {
+		_ = co.Close()
+		return err
+	}
+	_, yielded, err := co.Resume(runFn)
+	if err != nil {
+		_ = co.Close()
+		coPin.Release()
+		return err
+	}
+	if !yielded {
+		_ = co.Close()
+		coPin.Release()
+		return errors.New("spacenet: callback thread failed to suspend")
+	}
+	entry.co = co
+	entry.coPin = coPin
+	return nil
+}
+
 // snluaService implements Skynet's "snlua" service backed by a per-actor MoeLua VM
 // cloned from Node's shared compacted *moelua.Template.
 type snluaService struct {
@@ -79,9 +172,9 @@ type snluaService struct {
 	state *moelua.State
 
 	launched   bool
-	cbFn       *moelua.Handle
+	cb         *cbContext
+	activeCB   *cbContext
 	coreUnpack *moelua.Handle
-	forward    bool
 	warn       actorWarnState
 
 	memReport        int64
@@ -121,7 +214,25 @@ func (n *Node) buildLuaTemplate(pluginPreloads map[string]moelua.GoFunc) (*moelu
 	}
 
 	return moelua.NewTemplate(func(s *moelua.State) error {
-		return n.InstallVFSLoaders(s)
+		if err := n.InstallVFSLoaders(s); err != nil {
+			return err
+		}
+		// Precompile the reusable callback coroutine loop once per Node while
+		// coroutine.yield is untampered, storing it in LUA_REGISTRYINDEX.
+		res, err := s.DoStringNamed("=(spacenet.callback)", `
+local yield = coroutine.yield
+return function(run)
+	while true do
+		run(yield())
+	end
+end`)
+		if err != nil {
+			return err
+		}
+		if len(res) == 0 || !res[0].IsFunction() {
+			return errors.New("spacenet: failed to initialize callback loop")
+		}
+		return s.Registry().SetString(regCallbackLoopKey, res[0])
 	}, opts...)
 }
 
@@ -678,6 +789,20 @@ func (l *snluaService) reportLauncherError() {
 	l.actor.node.SendName(l.actor, 0, ".launcher", PTypeText, 0, []byte("ERROR"))
 }
 
+func logDispatchError(actor *Actor, msg *Message, sz int, kind moelua.ErrorKind, hasKind bool, errMsg string) {
+	switch {
+	case hasKind && kind == moelua.ErrorMemory:
+		actor.node.Error(actor.handle, "lua memory error : [%x to :%x : %d]",
+			msg.Source, actor.handle, msg.Session)
+	case hasKind && kind == moelua.ErrorHandler:
+		actor.node.Error(actor.handle, "lua error in error : [%x to :%x : %d]",
+			msg.Source, actor.handle, msg.Session)
+	default:
+		actor.node.Error(actor.handle, "lua call [%x to :%x : %d msgsz = %d] error : %s%s%s",
+			msg.Source, actor.handle, msg.Session, sz, ansiRed, errMsg, ansiNormal)
+	}
+}
+
 func (l *snluaService) Dispatch(actor *Actor, msg *Message) error {
 	defer l.unlockProfileThread()
 	if !l.launched {
@@ -685,25 +810,47 @@ func (l *snluaService) Dispatch(actor *Actor, msg *Message) error {
 		l.launch(string(msg.Data))
 		return nil
 	}
-	if l.cbFn == nil || l.state == nil {
+	entry := l.cb
+	if entry == nil || l.state == nil {
 		actor.node.dropMessage(actor.handle, *msg)
 		return nil
 	}
 
+	if entry.co == nil || entry.co.Status() == moelua.ThreadDead {
+		entry.closeThread()
+		if err := initCallbackThread(l.state, entry, entry.fnPin.Value()); err != nil {
+			kind, hasKind := moelua.ErrorKindOf(err)
+			logDispatchError(actor, msg, len(msg.Data), kind, hasKind, formatProtectedLuaError(l.state, err))
+			actor.node.dropMessage(actor.handle, *msg)
+			l.checkMemWarning()
+			return nil
+		}
+	}
+
 	var tok uint64
+	var newMsgTok bool
+	var newEvtTok bool
+	var deferFreeOwned bool
 	sz := len(msg.Data)
 
 	if msg.OwnedToken != 0 {
 		tok = msg.OwnedToken
-		if !l.forward {
-			defer actor.node.msgs.Free(tok)
+		if !entry.forward {
+			deferFreeOwned = true
+			defer func() {
+				if deferFreeOwned {
+					actor.node.msgs.Free(tok)
+				}
+			}()
 		}
-	} else if len(msg.Data) > 0 || msg.Payload != nil {
-		if l.forward {
+	} else if msg.Data != nil || msg.Payload != nil {
+		if entry.forward {
 			if msg.Payload != nil {
 				tok = actor.node.objs.Put(KindSocketEvt, msg.Payload)
+				newEvtTok = true
 			} else {
 				tok = actor.node.msgs.Alloc(msg.Data)
+				newMsgTok = true
 			}
 		} else {
 			tok = actor.borrow.Bind(actor.handle, msg.Data, msg.Payload)
@@ -713,28 +860,50 @@ func (l *snluaService) Dispatch(actor *Actor, msg *Message) error {
 
 	msgVal := LightUDToken(tok)
 
-	if _, err := l.state.CallProtectedWithHandler(
-		l.cbFn.Value(),
-		snluaTracebackHandler,
+	l.activeCB = entry
+	defer func() {
+		entry.armed = false
+		l.activeCB = nil
+		if entry != l.cb {
+			entry.close()
+		}
+	}()
+
+	entry.armed = true
+	entry.hasErr = false
+	entry.errKind = 0
+	entry.hasErrKind = false
+	entry.errMsg = ""
+
+	_, yielded, rerr := entry.co.Resume(
 		moelua.Int(int64(msg.Type)),
 		msgVal,
 		moelua.Int(int64(sz)),
 		moelua.Int(int64(msg.Session)),
 		moelua.Int(int64(msg.Source)),
-	); err != nil {
-		kind, hasKind := moelua.ErrorKindOf(err)
-		switch {
-		case hasKind && kind == moelua.ErrorMemory:
-			actor.node.Error(actor.handle, "lua memory error : [%x to :%x : %d]",
-				msg.Source, actor.handle, msg.Session)
-		case hasKind && kind == moelua.ErrorHandler:
-			actor.node.Error(actor.handle, "lua error in error : [%x to :%x : %d]",
-				msg.Source, actor.handle, msg.Session)
-		default:
-			errMsg := formatProtectedLuaError(l.state, err)
-			actor.node.Error(actor.handle, "lua call [%x to :%x : %d msgsz = %d] error : %s%s%s",
-				msg.Source, actor.handle, msg.Session, sz, ansiRed, errMsg, ansiNormal)
+	)
+	if rerr != nil {
+		kind, hasKind := moelua.ErrorKindOf(rerr)
+		logDispatchError(actor, msg, sz, kind, hasKind, formatProtectedLuaError(l.state, rerr))
+		entry.closeThread()
+	} else if entry.hasErr {
+		logDispatchError(actor, msg, sz, entry.errKind, entry.hasErrKind, entry.errMsg)
+	}
+	if entry.armed {
+		// Resume aborted (e.g. idle SIGNAL 0 interrupt or OOM) before
+		// callback_runner ever invoked the Lua callback, so Lua never
+		// received ownership of the message or any newly allocated token.
+		entry.armed = false
+		if newEvtTok {
+			actor.node.objs.Delete(KindSocketEvt, tok)
+		} else if newMsgTok {
+			actor.node.msgs.Free(tok)
 		}
+		deferFreeOwned = false
+		actor.node.dropMessage(actor.handle, *msg)
+	}
+	if !yielded && entry.co != nil {
+		entry.closeThread()
 	}
 	l.checkMemWarning()
 	return nil
@@ -768,9 +937,13 @@ func (l *snluaService) Signal(actor *Actor, sig int) {
 }
 
 func (l *snluaService) Close(_ *Actor) {
-	if l.cbFn != nil {
-		l.cbFn.Release()
-		l.cbFn = nil
+	if l.cb != nil {
+		l.cb.close()
+		l.cb = nil
+	}
+	if l.activeCB != nil {
+		l.activeCB.close()
+		l.activeCB = nil
 	}
 	if l.coreUnpack != nil {
 		l.coreUnpack.Release()
@@ -1368,15 +1541,22 @@ func (n *Node) coreCallback(s *moelua.State, l *snluaService, args []moelua.Valu
 		return nil, err
 	}
 	forward := len(args) >= 2 && !args[1].IsFalsy()
-	newPin, err := s.Pin(fnVal)
+	fnPin, err := s.Pin(fnVal)
 	if err != nil {
 		return nil, err
 	}
-	oldPin := l.cbFn
-	l.cbFn = newPin
-	l.forward = forward
-	if oldPin != nil {
-		oldPin.Release()
+	entry := &cbContext{
+		fnPin:   fnPin,
+		forward: forward,
+	}
+	if err := initCallbackThread(s, entry, fnVal); err != nil {
+		fnPin.Release()
+		return nil, err
+	}
+	old := l.cb
+	l.cb = entry
+	if old != nil && old != l.activeCB {
+		old.close()
 	}
 	return nil, nil
 }
@@ -1631,7 +1811,11 @@ func (n *Node) sendLuaMessage(s *moelua.State, actor *Actor, args []moelua.Value
 				if !ok {
 					return nil, s.ArgError(argType+2, "invalid or freed message buffer")
 				}
-				data = buf[:szVal]
+				if szVal == 0 {
+					data = emptyMsgData
+				} else {
+					data = buf[:szVal]
+				}
 			case KindSocketEvt:
 				evt, ok := n.objs.Take[any](KindSocketEvt, tok)
 				if !ok {
@@ -1650,6 +1834,8 @@ func (n *Node) sendLuaMessage(s *moelua.State, actor *Actor, args []moelua.Value
 					cp := make([]byte, min(int(szVal), len(borrowed)))
 					copy(cp, borrowed)
 					data = cp
+				} else if payload == nil && szVal == 0 {
+					data = emptyMsgData
 				}
 				typedPayload = payload
 			default:

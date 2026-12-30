@@ -869,6 +869,11 @@ func (n *Node) Send(ctx *Actor, source, dest uint32, msgType int, session int32,
 	return n.SendWithPayload(ctx, source, dest, msgType, session, data, nil)
 }
 
+// emptyMsgData distinguishes an owned/non-NULL 0-byte payload (such as
+// skynet.pack() with 0 args) from a nil/NULL message pointer (NULL, 0),
+// matching Skynet's skynet_malloc(0) semantics across forwarded sends.
+var emptyMsgData = []byte{}
+
 // SendWithPayload delivers a message with an optional typed Go payload (e.g. forwarded
 // socket event) to destination handle.
 func (n *Node) SendWithPayload(ctx *Actor, source, dest uint32, msgType int, session int32, data []byte, typedPayload any) int32 {
@@ -892,7 +897,7 @@ func (n *Node) SendWithPayload(ctx *Actor, source, dest uint32, msgType int, ses
 		source = ctx.handle
 	}
 	if dest == 0 {
-		if len(data) > 0 || typedPayload != nil {
+		if data != nil || typedPayload != nil {
 			n.Error(source, "error: Destination address can't be 0")
 			n.invokeDropHandler(&Message{Source: source, Session: session, Type: ptype, Data: data, Payload: typedPayload})
 			return -1
@@ -900,8 +905,10 @@ func (n *Node) SendWithPayload(ctx *Actor, source, dest uint32, msgType int, ses
 		return session
 	}
 	var payload []byte
-	if len(data) > 0 {
-		if needCopy {
+	if data != nil {
+		if len(data) == 0 {
+			payload = emptyMsgData
+		} else if needCopy {
 			payload = make([]byte, len(data))
 			copy(payload, data)
 		} else {
@@ -984,8 +991,10 @@ func (n *Node) SendNameWithPayload(ctx *Actor, source uint32, addr string, msgTy
 		source = ctx.handle
 	}
 	var payload []byte
-	if len(data) > 0 {
-		if needCopy {
+	if data != nil {
+		if len(data) == 0 {
+			payload = emptyMsgData
+		} else if needCopy {
 			payload = make([]byte, len(data))
 			copy(payload, data)
 		} else {
@@ -1037,7 +1046,7 @@ func (n *Node) Command(actor *Actor, cmd, param string) (string, bool) {
 			return fmt.Sprintf(":%x", actor.handle), true
 		}
 		if strings.HasPrefix(param, ".") {
-			if name := n.handles.NameHandle(actor.handle, param[1:]); name != "" {
+			if name, ok := n.handles.NameHandle(actor.handle, param[1:]); ok {
 				return name, true
 			}
 			return "", false
@@ -1063,7 +1072,7 @@ func (n *Node) Command(actor *Actor, cmd, param string) (string, bool) {
 			return "", false
 		}
 		if strings.HasPrefix(fields[0], ".") {
-			if name := n.handles.NameHandle(h, fields[0][1:]); name != "" {
+			if name, ok := n.handles.NameHandle(h, fields[0][1:]); ok {
 				return name, true
 			}
 		} else {
