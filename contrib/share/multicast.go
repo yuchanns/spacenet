@@ -128,15 +128,14 @@ func preloadMulticastCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, er
 		return nil, errors.New("invalid multicast package handle")
 	}
 
-	rawInit := s.Raw()
-	initMark := rawInit.PinTempMark()
-	defer rawInit.UnpinTemp(initMark)
+	initMark := s.PinTempMark()
+	defer s.UnpinTemp(initMark)
 
 	tbl, err := s.NewTable(0, 7)
 	if err != nil {
 		return nil, err
 	}
-	if err := rawInit.PinTemp(tbl.Value()); err != nil {
+	if err := s.PinTemp(tbl.Value()); err != nil {
 		return nil, err
 	}
 

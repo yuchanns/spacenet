@@ -10,6 +10,6 @@ require (
 )
 
 require (
-	github.com/yuchanns/moelua v0.2.0-alpha.3 // indirect
+	github.com/yuchanns/moelua v0.2.0-alpha.5 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 )

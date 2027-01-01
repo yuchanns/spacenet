@@ -71,15 +71,14 @@ func decodePoolNode(s *moelua.State, pool *moelua.Table, v moelua.Value) *buffer
 }
 
 func ensureBufferPoolMeta(s *moelua.State) (*moelua.Table, error) {
-	raw := s.Raw()
-	mark := raw.PinTempMark()
-	defer raw.UnpinTemp(mark)
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
 
 	mt, created, err := s.NewMetatable(metaBufferPool)
 	if err != nil {
 		return nil, err
 	}
-	if err := raw.PinTemp(mt.Value()); err != nil {
+	if err := s.PinTemp(mt.Value()); err != nil {
 		if created {
 			if reg := s.Registry(); reg != nil {
 				_ = reg.SetString(metaBufferPool, moelua.Nil())
@@ -124,10 +123,9 @@ func ensureBufferPoolMeta(s *moelua.State) (*moelua.Table, error) {
 func (m *manager) popFreeNode(s *moelua.State, pool *moelua.Table) (*bufferNode, error) {
 	freeNode := decodePoolNode(s, pool, pool.GetInt(1))
 	if freeNode == nil {
-		raw := s.Raw()
-		mark := raw.PinTempMark()
-		defer raw.UnpinTemp(mark)
-		if err := raw.PinTemp(pool.Value()); err != nil {
+		mark := s.PinTempMark()
+		defer s.UnpinTemp(mark)
+		if err := s.PinTemp(pool.Value()); err != nil {
 			return nil, err
 		}
 
@@ -148,7 +146,7 @@ func (m *manager) popFreeNode(s *moelua.State, pool *moelua.Table) (*bufferNode,
 		if err != nil {
 			return nil, err
 		}
-		if err := raw.PinTemp(mt.Value()); err != nil {
+		if err := s.PinTemp(mt.Value()); err != nil {
 			return nil, err
 		}
 
@@ -170,7 +168,7 @@ func (m *manager) popFreeNode(s *moelua.State, pool *moelua.Table) (*bufferNode,
 		if err != nil {
 			return nil, err
 		}
-		if err := raw.PinTemp(ud); err != nil {
+		if err := s.PinTemp(ud); err != nil {
 			return nil, err
 		}
 		if err := pool.SetInt(int64(slot), ud); err != nil {

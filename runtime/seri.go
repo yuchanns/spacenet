@@ -9,7 +9,6 @@ import (
 	"sync"
 
 	"github.com/yuchanns/moelua"
-	"github.com/yuchanns/moelua/vm"
 )
 
 // Skynet lua-seri wire format constants (matching lualib-src/lua-seri.c).
@@ -50,12 +49,11 @@ func PackLuaValues(s *moelua.State, vals []moelua.Value) ([]byte, error) {
 	if len(vals) == 0 {
 		return emptyMsgData, nil
 	}
-	raw := s.Raw()
 	bp := seriBufPool.Get().(*[]byte)
 	buf := (*bp)[:0]
 	var err error
 	for _, v := range vals {
-		buf, err = packOneLua(s, raw, buf, v, 0)
+		buf, err = packOneLua(s, buf, v, 0)
 		if err != nil {
 			if cap(buf) <= 64*1024 {
 				*bp = buf[:0]
@@ -76,7 +74,7 @@ func PackLuaValues(s *moelua.State, vals []moelua.Value) ([]byte, error) {
 	return out, nil
 }
 
-func packOneLua(s *moelua.State, raw *vm.State, buf []byte, v moelua.Value, depth int) ([]byte, error) {
+func packOneLua(s *moelua.State, buf []byte, v moelua.Value, depth int) ([]byte, error) {
 	if depth > seriMaxDepth {
 		return nil, errors.New("serialize can't pack too depth table")
 	}
@@ -94,7 +92,8 @@ func packOneLua(s *moelua.State, raw *vm.State, buf []byte, v moelua.Value, dept
 	case v.IsFloat():
 		return appendSeriReal(buf, v.Float()), nil
 	case v.IsString():
-		return appendSeriString(buf, raw.StringData(raw.AsString(v))), nil
+		str, _ := s.StringView(v)
+		return appendSeriString(buf, str), nil
 	case v.IsLightUD():
 		tok, ok := ExtractToken(v)
 		if !ok {
@@ -109,7 +108,7 @@ func packOneLua(s *moelua.State, raw *vm.State, buf []byte, v moelua.Value, dept
 		}
 		return nil, fmt.Errorf("Unsupport type %s to serialize", v.TypeName())
 	case v.IsTable():
-		return packTableLua(s, raw, buf, v, s.TableOf(v), depth+1)
+		return packTableLua(s, buf, v, s.TableOf(v), depth+1)
 	default:
 		return nil, fmt.Errorf("Unsupport type %s to serialize", v.TypeName())
 	}
@@ -159,13 +158,13 @@ func appendSeriString(buf []byte, str string) []byte {
 	return append(buf, str...)
 }
 
-func packTableLua(s *moelua.State, raw *vm.State, buf []byte, tblVal moelua.Value, tbl *moelua.Table, depth int) ([]byte, error) {
+func packTableLua(s *moelua.State, buf []byte, tblVal moelua.Value, tbl *moelua.Table, depth int) ([]byte, error) {
 	if err := s.CheckStack(seriMinStack, ""); err != nil {
 		return nil, err
 	}
 	// Check __pairs metamethod first, matching lua-seri.c:wb_table.
 	if pairsFn := s.GetMetafield(tblVal, "__pairs"); !pairsFn.IsNil() {
-		return packTableMetaPairs(s, raw, buf, pairsFn, tblVal, depth)
+		return packTableMetaPairs(s, buf, pairsFn, tblVal, depth)
 	}
 
 	arrSize := tbl.Len()
@@ -180,24 +179,24 @@ func packTableLua(s *moelua.State, raw *vm.State, buf []byte, tblVal moelua.Valu
 	// Pin each array element across recursive packOneLua so weak-value tables or
 	// __pairs metamethods clearing the slot cannot collect val mid-pack
 	// (matching lualib-src/lua-seri.c:218-238 wb_table_array).
-	arrMark := raw.PinTempMark()
-	defer raw.UnpinTemp(arrMark)
+	arrMark := s.PinTempMark()
+	defer s.UnpinTemp(arrMark)
 	for i := int64(1); i <= arrSize; i++ {
 		val := tbl.GetInt(i)
 		if val.IsGCObject() {
-			if perr := raw.PinTemp(val); perr != nil {
+			if perr := s.PinTemp(val); perr != nil {
 				return nil, perr
 			}
 		}
-		buf, err = packOneLua(s, raw, buf, val, depth)
-		raw.UnpinTemp(arrMark)
+		buf, err = packOneLua(s, buf, val, depth)
+		s.UnpinTemp(arrMark)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	nextMark := raw.PinTempMark()
-	defer raw.UnpinTemp(nextMark)
+	nextMark := s.PinTempMark()
+	defer s.UnpinTemp(nextMark)
 	key := moelua.Nil()
 	for {
 		nk, nv, ok, nerr := tbl.Next(key)
@@ -207,8 +206,8 @@ func packTableLua(s *moelua.State, raw *vm.State, buf []byte, tblVal moelua.Valu
 		if !ok {
 			break
 		}
-		raw.UnpinTemp(nextMark)
-		if err := raw.PinTemp(nk, nv); err != nil {
+		s.UnpinTemp(nextMark)
+		if err := s.PinTemp(nk, nv); err != nil {
 			return nil, err
 		}
 		key = nk
@@ -218,11 +217,11 @@ func packTableLua(s *moelua.State, raw *vm.State, buf []byte, tblVal moelua.Valu
 				continue
 			}
 		}
-		buf, err = packOneLua(s, raw, buf, nk, depth)
+		buf, err = packOneLua(s, buf, nk, depth)
 		if err != nil {
 			return nil, err
 		}
-		buf, err = packOneLua(s, raw, buf, nv, depth)
+		buf, err = packOneLua(s, buf, nv, depth)
 		if err != nil {
 			return nil, err
 		}
@@ -230,7 +229,7 @@ func packTableLua(s *moelua.State, raw *vm.State, buf []byte, tblVal moelua.Valu
 	return append(buf, seriTypeNil), nil
 }
 
-func packTableMetaPairs(s *moelua.State, raw *vm.State, buf []byte, pairsFn, tblVal moelua.Value, depth int) ([]byte, error) {
+func packTableMetaPairs(s *moelua.State, buf []byte, pairsFn, tblVal moelua.Value, depth int) ([]byte, error) {
 	buf = append(buf, combineType(seriTypeTable, 0))
 	iterRes, err := s.Call(pairsFn, tblVal)
 	if err != nil {
@@ -250,9 +249,9 @@ func packTableMetaPairs(s *moelua.State, raw *vm.State, buf []byte, pairsFn, tbl
 	// post-call GC steps cannot sweep fresh closures/tables returned by __pairs.
 	// Release the previous control value immediately after each iterator call
 	// and release v immediately after packing v, matching lua-seri.c:259-277.
-	baseMark := raw.PinTempMark()
-	defer raw.UnpinTemp(baseMark)
-	if err := raw.PinTemp(iterFn, stateVal, ctrlVal); err != nil {
+	baseMark := s.PinTempMark()
+	defer s.UnpinTemp(baseMark)
+	if err := s.PinTemp(iterFn, stateVal, ctrlVal); err != nil {
 		return nil, err
 	}
 	for {
@@ -260,7 +259,7 @@ func packTableMetaPairs(s *moelua.State, raw *vm.State, buf []byte, pairsFn, tbl
 		if err != nil {
 			return nil, err
 		}
-		raw.UnpinTemp(baseMark)
+		s.UnpinTemp(baseMark)
 		if len(pair) == 0 || pair[0].IsNil() {
 			break
 		}
@@ -269,18 +268,18 @@ func packTableMetaPairs(s *moelua.State, raw *vm.State, buf []byte, pairsFn, tbl
 		if len(pair) > 1 {
 			v = pair[1]
 		}
-		if err := raw.PinTemp(iterFn, stateVal, k, v); err != nil {
+		if err := s.PinTemp(iterFn, stateVal, k, v); err != nil {
 			return nil, err
 		}
-		buf, err = packOneLua(s, raw, buf, k, depth)
+		buf, err = packOneLua(s, buf, k, depth)
 		if err == nil {
-			buf, err = packOneLua(s, raw, buf, v, depth)
+			buf, err = packOneLua(s, buf, v, depth)
 		}
 		if err != nil {
 			return nil, err
 		}
-		raw.UnpinTemp(baseMark)
-		if err := raw.PinTemp(iterFn, stateVal, k); err != nil {
+		s.UnpinTemp(baseMark)
+		if err := s.PinTemp(iterFn, stateVal, k); err != nil {
 			return nil, err
 		}
 		ctrlVal = k
@@ -342,16 +341,15 @@ func (r *seriReader) readInt(cookie byte) (int64, error) {
 }
 
 // UnpackLuaValues decodes all values from a Skynet lua-seri byte stream.
-// All decoded GC-managed Lua values remain rooted on raw's tempRoots stack for
+// All decoded GC-managed Lua values remain rooted on s's tempRoots stack for
 // the entire unpack batch so emergency GC triggered by later elements cannot
 // sweep earlier results (matching lua-seri.c stack rooting).
 func UnpackLuaValues(s *moelua.State, data []byte) ([]moelua.Value, error) {
 	if len(data) == 0 {
 		return nil, nil
 	}
-	raw := s.Raw()
-	mark := raw.PinTempMark()
-	defer raw.UnpinTemp(mark)
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
 
 	r := seriReader{buf: data}
 	out := make([]moelua.Value, 0, 4)
@@ -361,12 +359,12 @@ func UnpackLuaValues(s *moelua.State, data []byte) ([]moelua.Value, error) {
 				return nil, err
 			}
 		}
-		v, err := unpackOneLua(s, raw, &r)
+		v, err := unpackOneLua(s, &r)
 		if err != nil {
 			return nil, err
 		}
 		if v.IsGCObject() {
-			if err := raw.PinTemp(v); err != nil {
+			if err := s.PinTemp(v); err != nil {
 				return nil, err
 			}
 		}
@@ -382,9 +380,8 @@ func UnpackLuaValuesN(s *moelua.State, data []byte, offset int, limit int) (int,
 	if offset < 0 || offset > len(data) {
 		return 0, nil, fmt.Errorf("invalid offset %d (length %d)", offset, len(data))
 	}
-	raw := s.Raw()
-	mark := raw.PinTempMark()
-	defer raw.UnpinTemp(mark)
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
 
 	r := seriReader{buf: data, pos: offset}
 	initCap := 8
@@ -398,12 +395,12 @@ func UnpackLuaValuesN(s *moelua.State, data []byte, offset int, limit int) (int,
 				return 0, nil, err
 			}
 		}
-		v, err := unpackOneLua(s, raw, &r)
+		v, err := unpackOneLua(s, &r)
 		if err != nil {
 			return 0, nil, err
 		}
 		if v.IsGCObject() {
-			if err := raw.PinTemp(v); err != nil {
+			if err := s.PinTemp(v); err != nil {
 				return 0, nil, err
 			}
 		}
@@ -427,9 +424,9 @@ type luaUnpackFrame struct {
 // no Go call-stack recursion, no artificial 32-level depth or 1<<24 array caps),
 // matching lua-seri.c:push_value/unpack_table with Lua CheckStack and remaining-byte
 // lower-bound guards against forged sizes.
-func unpackOneLua(s *moelua.State, raw *vm.State, r *seriReader) (moelua.Value, error) {
-	entryMark := raw.PinTempMark()
-	defer raw.UnpinTemp(entryMark)
+func unpackOneLua(s *moelua.State, r *seriReader) (moelua.Value, error) {
+	entryMark := s.PinTempMark()
+	defer s.UnpinTemp(entryMark)
 
 	var frames []luaUnpackFrame
 
@@ -529,11 +526,11 @@ func unpackOneLua(s *moelua.State, raw *vm.State, r *seriReader) (moelua.Value, 
 				return moelua.Nil(), err
 			}
 			tblVal := tbl.Value()
-			tempMark := raw.PinTempMark()
-			if err := raw.PinTemp(tblVal); err != nil {
+			tempMark := s.PinTempMark()
+			if err := s.PinTemp(tblVal); err != nil {
 				return moelua.Nil(), err
 			}
-			kvMark := raw.PinTempMark()
+			kvMark := s.PinTempMark()
 			frames = append(frames, luaUnpackFrame{
 				tbl:      tbl,
 				tblVal:   tblVal,
@@ -555,12 +552,12 @@ func unpackOneLua(s *moelua.State, raw *vm.State, r *seriReader) (moelua.Value, 
 			top := &frames[len(frames)-1]
 			if top.arrIdx <= top.arrSize {
 				if val.IsGCObject() {
-					if err := raw.PinTemp(val); err != nil {
+					if err := s.PinTemp(val); err != nil {
 						return moelua.Nil(), err
 					}
 				}
 				err := top.tbl.SetInt(top.arrIdx, val)
-				raw.UnpinTemp(top.kvMark)
+				s.UnpinTemp(top.kvMark)
 				if err != nil {
 					return moelua.Nil(), err
 				}
@@ -570,13 +567,13 @@ func unpackOneLua(s *moelua.State, raw *vm.State, r *seriReader) (moelua.Value, 
 			if !top.hasKey {
 				if val.IsNil() {
 					completed := top.tblVal
-					raw.UnpinTemp(top.tempMark)
+					s.UnpinTemp(top.tempMark)
 					frames = frames[:len(frames)-1]
 					val = completed
 					continue
 				}
 				if val.IsGCObject() {
-					if err := raw.PinTemp(val); err != nil {
+					if err := s.PinTemp(val); err != nil {
 						return moelua.Nil(), err
 					}
 				}
@@ -585,12 +582,12 @@ func unpackOneLua(s *moelua.State, raw *vm.State, r *seriReader) (moelua.Value, 
 				break
 			}
 			if val.IsGCObject() {
-				if err := raw.PinTemp(val); err != nil {
+				if err := s.PinTemp(val); err != nil {
 					return moelua.Nil(), err
 				}
 			}
 			err := top.tbl.Set(top.key, val)
-			raw.UnpinTemp(top.kvMark)
+			s.UnpinTemp(top.kvMark)
 			top.key = moelua.Nil()
 			top.hasKey = false
 			if err != nil {

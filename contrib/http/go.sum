@@ -1,5 +1,7 @@
 github.com/yuchanns/moelua v0.2.0-alpha.3 h1:uMwySXS6yh4WHXhdXcnHqMuBvTBbHEpwzGKvbVk20xs=
 github.com/yuchanns/moelua v0.2.0-alpha.3/go.mod h1:ezhZR6E+sTXsytPbRMafK4S26Hj3vEYmrehPIf8eFmU=
+github.com/yuchanns/moelua v0.2.0-alpha.5 h1:e5LPMMAN3lL7gZlfDjJgVoUdhO9OeA9L5+rw6sLAKME=
+github.com/yuchanns/moelua v0.2.0-alpha.5/go.mod h1:ezhZR6E+sTXsytPbRMafK4S26Hj3vEYmrehPIf8eFmU=
 github.com/yuchanns/spacenet v0.1.0-alpha.2 h1:2bfBLh5/Zf41d0U/Pas9kPBrtBE8u0K05N0gCOxc4vY=
 github.com/yuchanns/spacenet v0.1.0-alpha.2/go.mod h1:Qcj4WDZzXEegagkjs4n7Xpy+oGTvmuy30KyMWztfj18=
 github.com/yuchanns/spacenet/contrib/crypt v0.1.0-alpha.2 h1:wEuQ+dyQifOx/ZuIU91kM2Tji67pj25OlR8jw04oVb4=

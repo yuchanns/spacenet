@@ -65,22 +65,21 @@ func getStateCache(s *moelua.State) (*stStateCache, error) {
 		}
 	}
 	newWeak := func(mode string) (*moelua.Handle, error) {
-		raw := s.Raw()
-		mark := raw.PinTempMark()
-		defer raw.UnpinTemp(mark)
+		mark := s.PinTempMark()
+		defer s.UnpinTemp(mark)
 
 		t, err := s.NewTable(0, 16)
 		if err != nil {
 			return nil, err
 		}
-		if err := raw.PinTemp(t.Value()); err != nil {
+		if err := s.PinTemp(t.Value()); err != nil {
 			return nil, err
 		}
 		mt, err := s.NewTable(0, 1)
 		if err != nil {
 			return nil, err
 		}
-		if err := raw.PinTemp(mt.Value()); err != nil {
+		if err := s.PinTemp(mt.Value()); err != nil {
 			return nil, err
 		}
 		modeVal, err := s.NewString(mode)
@@ -264,8 +263,8 @@ func (td *stTableData) lookupIndex(st *moelua.State, k moelua.Value) (int, bool,
 		if td.strMap == nil {
 			return -1, false, nil
 		}
-		raw := st.Raw()
-		idx, ok := td.strMap[raw.StringData(raw.AsString(k))]
+		str, _ := st.StringView(k)
+		idx, ok := td.strMap[str]
 		return idx, ok, nil
 	case k.IsInt():
 		if td.intMap == nil {
@@ -529,16 +528,15 @@ func getOrCreateSharedProxy(st *moelua.State, td *stTableData) (moelua.Value, er
 		}
 	}
 
-	raw := st.Raw()
-	mark := raw.PinTempMark()
-	defer raw.UnpinTemp(mark)
+	mark := st.PinTempMark()
+	defer st.UnpinTemp(mark)
 
 	t, err := st.NewTable(0, 0)
 	if err != nil {
 		return moelua.Nil(), err
 	}
 	tVal := t.Value()
-	if err := raw.PinTemp(tVal); err != nil {
+	if err := st.PinTemp(tVal); err != nil {
 		return moelua.Nil(), err
 	}
 
@@ -550,7 +548,7 @@ func getOrCreateSharedProxy(st *moelua.State, td *stTableData) (moelua.Value, er
 	if err != nil {
 		return moelua.Nil(), err
 	}
-	if err := raw.PinTemp(ud); err != nil {
+	if err := st.PinTemp(ud); err != nil {
 		return moelua.Nil(), err
 	}
 
@@ -611,10 +609,9 @@ func materializeProxyVal(st *moelua.State, sv stValue) (moelua.Value, error) {
 		if err != nil {
 			return moelua.Nil(), err
 		}
-		raw := st.Raw()
-		mark := raw.PinTempMark()
-		defer raw.UnpinTemp(mark)
-		if err := raw.PinTemp(fn); err != nil {
+		mark := st.PinTempMark()
+		defer st.UnpinTemp(mark)
+		if err := st.PinTemp(fn); err != nil {
 			return moelua.Nil(), err
 		}
 		if fnCache != nil {
@@ -651,10 +648,9 @@ func ensureSharedTableMeta(s *moelua.State) (*moelua.Table, error) {
 		return nil, err
 	}
 
-	raw := s.Raw()
-	mark := raw.PinTempMark()
-	defer raw.UnpinTemp(mark)
-	if err := raw.PinTemp(mt.Value()); err != nil {
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
+	if err := s.PinTemp(mt.Value()); err != nil {
 		return rollback(err)
 	}
 
@@ -746,16 +742,15 @@ func ensureSharedTableMeta(s *moelua.State) (*moelua.Table, error) {
 		if nextIdx >= len(td.entries) {
 			return []moelua.Value{moelua.Nil()}, nil
 		}
-		raw := st.Raw()
-		mark := raw.PinTempMark()
-		defer raw.UnpinTemp(mark)
+		mark := st.PinTempMark()
+		defer st.UnpinTemp(mark)
 		kv := td.entries[nextIdx]
 		kVal, err := materializeProxyVal(st, kv.k)
 		if err != nil {
 			return nil, err
 		}
 		if kVal.IsGCObject() {
-			if err := raw.PinTemp(kVal); err != nil {
+			if err := st.PinTemp(kVal); err != nil {
 				return nil, err
 			}
 		}
@@ -768,7 +763,7 @@ func ensureSharedTableMeta(s *moelua.State) (*moelua.Table, error) {
 	if err != nil {
 		return rollback(err)
 	}
-	if err := raw.PinTemp(iterFn); err != nil {
+	if err := s.PinTemp(iterFn); err != nil {
 		return rollback(err)
 	}
 
@@ -843,15 +838,14 @@ func preloadShareTableCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, e
 		return nil, err
 	}
 
-	rawInit := s.Raw()
-	initMark := rawInit.PinTempMark()
-	defer rawInit.UnpinTemp(initMark)
+	initMark := s.PinTempMark()
+	defer s.UnpinTemp(initMark)
 
 	tbl, err := s.NewTable(0, 4)
 	if err != nil {
 		return nil, err
 	}
-	if err := rawInit.PinTemp(tbl.Value()); err != nil {
+	if err := s.PinTemp(tbl.Value()); err != nil {
 		return nil, err
 	}
 
@@ -884,9 +878,9 @@ func preloadShareTableCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, e
 		if err != nil {
 			return nil, err
 		}
-		mL.Raw().SetInterruptFlag(actor.InterruptFlag())
+		mL.SetInterruptFlag(actor.InterruptFlag())
 		defer func() {
-			mL.Raw().SetInterruptFlag(nil)
+			mL.SetInterruptFlag(nil)
 			mL.Close()
 		}()
 		if err := node.InstallFreshVFSLoaders(mL); err != nil {
@@ -921,9 +915,8 @@ func preloadShareTableCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, e
 			}
 		}
 
-		mRaw := mL.Raw()
-		mMark := mRaw.PinTempMark()
-		defer mRaw.UnpinTemp(mMark)
+		mMark := mL.PinTempMark()
+		defer mL.UnpinTemp(mMark)
 
 		// Match locked Skynet lualib-src/lua-sharetable.c:208-234: validate all extra
 		// arguments BEFORE compiling/loading source in mL. Only boolean, number,
@@ -954,8 +947,7 @@ func preloadShareTableCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, e
 							return nil, nil
 						}
 						if uargs[0].IsString() {
-							raw := ms.Raw()
-							str := raw.StringData(raw.AsString(uargs[0]))
+							str, _ := ms.StringView(uargs[0])
 							if len(str) == 0 {
 								return nil, nil
 							}
@@ -1008,7 +1000,7 @@ func preloadShareTableCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, e
 					if err != nil {
 						return nil, translateMatrixErr(st, mL, err)
 					}
-					if err := mRaw.PinTemp(uFn); err != nil {
+					if err := mL.PinTemp(uFn); err != nil {
 						return nil, translateMatrixErr(st, mL, err)
 					}
 					callArgs = append(callArgs, uFn)
@@ -1036,7 +1028,7 @@ func preloadShareTableCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, e
 		if err != nil {
 			return nil, translateMatrixErr(st, mL, err)
 		}
-		if err := mRaw.PinTemp(fn); err != nil {
+		if err := mL.PinTemp(fn); err != nil {
 			return nil, translateMatrixErr(st, mL, err)
 		}
 
@@ -1052,7 +1044,7 @@ func preloadShareTableCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, e
 			return nil, fmt.Errorf("Not a table, it's a %s.", got)
 		}
 
-		if err := mRaw.PinTemp(res[0]); err != nil {
+		if err := mL.PinTemp(res[0]); err != nil {
 			return nil, translateMatrixErr(st, mL, err)
 		}
 		cs := &captureState{
@@ -1084,10 +1076,9 @@ func preloadShareTableCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, e
 				ms.close()
 				return nil, err
 			}
-			stRaw := st.Raw()
-			mtMark := stRaw.PinTempMark()
-			if err := stRaw.PinTemp(mt.Value()); err != nil {
-				stRaw.UnpinTemp(mtMark)
+			mtMark := st.PinTempMark()
+			if err := st.PinTemp(mt.Value()); err != nil {
+				st.UnpinTemp(mtMark)
 				return rollbackMatrixMT(err)
 			}
 			setMTMethod := func(field, name string, fn moelua.GoFunc) error {
@@ -1098,7 +1089,7 @@ func preloadShareTableCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, e
 				return mt.SetString(field, f)
 			}
 			if err := mt.SetString("__index", mt.Value()); err != nil {
-				stRaw.UnpinTemp(mtMark)
+				st.UnpinTemp(mtMark)
 				return rollbackMatrixMT(err)
 			}
 			if err := setMTMethod("close", "matrix.close", func(cst *moelua.State, cargs []moelua.Value) ([]moelua.Value, error) {
@@ -1109,7 +1100,7 @@ func preloadShareTableCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, e
 				m.close()
 				return nil, nil
 			}); err != nil {
-				stRaw.UnpinTemp(mtMark)
+				st.UnpinTemp(mtMark)
 				return rollbackMatrixMT(err)
 			}
 			if err := setMTMethod("getptr", "matrix.getptr", func(cst *moelua.State, cargs []moelua.Value) ([]moelua.Value, error) {
@@ -1126,7 +1117,7 @@ func preloadShareTableCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, e
 				}
 				return []moelua.Value{runtime.LightUDToken(tok)}, nil
 			}); err != nil {
-				stRaw.UnpinTemp(mtMark)
+				st.UnpinTemp(mtMark)
 				return rollbackMatrixMT(err)
 			}
 			if err := setMTMethod("size", "matrix.size", func(cst *moelua.State, cargs []moelua.Value) ([]moelua.Value, error) {
@@ -1142,7 +1133,7 @@ func preloadShareTableCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, e
 				m.mu.Unlock()
 				return []moelua.Value{moelua.Int(sz)}, nil
 			}); err != nil {
-				stRaw.UnpinTemp(mtMark)
+				st.UnpinTemp(mtMark)
 				return rollbackMatrixMT(err)
 			}
 			if err := setMTMethod("__gc", "matrix.__gc", func(cst *moelua.State, cargs []moelua.Value) ([]moelua.Value, error) {
@@ -1158,10 +1149,10 @@ func preloadShareTableCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, e
 				}
 				return nil, nil
 			}); err != nil {
-				stRaw.UnpinTemp(mtMark)
+				st.UnpinTemp(mtMark)
 				return rollbackMatrixMT(err)
 			}
-			stRaw.UnpinTemp(mtMark)
+			st.UnpinTemp(mtMark)
 		}
 		ud, err := st.NewUserdataWithMeta(ms, mt)
 		if err != nil {
@@ -1215,20 +1206,32 @@ func preloadShareTableCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, e
 		if th == nil {
 			return nil, st.ArgError(1, "thread expected")
 		}
-		// Match lualib-src/lua-sharetable.c:lco_stackvalues: return 0 directly for
-		// the currently running coroutine (without consulting _G.coroutine.running).
-		if th.StatusString() == "running" {
+		// Match lualib-src/lua-sharetable.c:88-110 lco_stackvalues: return 0
+		// directly when cL == L without checking arg 2.
+		if cur, _ := st.CurrentThread(); cur != nil && st.RawEqual(cur.Value(), args[0]) {
 			return []moelua.Value{moelua.Int(0)}, nil
 		}
 		if _, err := st.CheckType(args, 2, moelua.TypeTable); err != nil {
 			return nil, err
 		}
-		// Gap: upstream lco_stackvalues transfers raw thread stack slots via
-		// lua_gettop + lua_xmove + lua_seti + lua_xmove. MoeLua v0.2.0-alpha.3
-		// exposes debug frame APIs (StackDepth/GetStackInfo/GetLocal) but no public
-		// raw stack-slot transfer API, and sharetable.lua already performs frame
-		// traversal separately. Do not substitute debug-frame walking here.
-		return []moelua.Value{moelua.Int(0)}, nil
+		vals, err := th.StackValues()
+		if err != nil {
+			return nil, err
+		}
+		if len(vals) == 0 {
+			return []moelua.Value{moelua.Int(0)}, nil
+		}
+		mark := st.PinTempMark()
+		defer st.UnpinTemp(mark)
+		if err := st.PinTemp(vals...); err != nil {
+			return nil, err
+		}
+		for i, v := range vals {
+			if err := st.SetIndex(args[1], int64(i+1), v); err != nil {
+				return nil, err
+			}
+		}
+		return []moelua.Value{moelua.Int(int64(len(vals)))}, nil
 	}); err != nil {
 		return nil, err
 	}
