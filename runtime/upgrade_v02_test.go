@@ -2,6 +2,7 @@ package runtime_test
 
 import (
 	"bytes"
+	"io/fs"
 	"os"
 	"path/filepath"
 	stdruntime "runtime"
@@ -1308,5 +1309,107 @@ end)
 	}
 	if !strings.Contains(out, "log7a\x00tail") || !strings.Contains(out, "log7b\x00tail end") {
 		t.Fatalf("core.error must preserve embedded NUL bytes:\n%q", out)
+	}
+}
+
+func TestLoadFileStdin(t *testing.T) {
+	vfs := fstest.MapFS{
+		"yield_named.lua": &fstest.MapFile{Data: []byte(`local msg = coroutine.yield("tick"); return msg, nil, 42`)},
+	}
+	node, err := runtime.NewNode(runtime.Config{
+		FS: []fs.FS{vfs},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.Close()
+
+	s, err := moelua.New(moelua.WithNoEnv(), moelua.WithLibs(moelua.LibAll))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := node.InstallVFSLoaders(s); err != nil {
+		t.Fatal(err)
+	}
+
+	// UTF-8 BOM + shebang + custom env via loadfile(nil, "t", env)
+	s.SetInput(strings.NewReader("\xEF\xBB\xBF#!/usr/bin/env lua\nreturn tag .. ':' .. debug.getinfo(1, 'S').source\n"))
+	res, err := s.DoString(`local fn = assert(loadfile(nil, "t", { tag = "ok", debug = debug })); return fn()`)
+	if err != nil || len(res) != 1 {
+		t.Fatalf("loadfile(nil) failed: res=%v err=%v", res, err)
+	}
+	if got, _ := s.ToString(res[0]); got != "ok:=stdin" {
+		t.Fatalf("loadfile(nil) = %q, want %q", got, "ok:=stdin")
+	}
+
+	// Mode rejection on stdin
+	s.SetInput(strings.NewReader("return 1\n"))
+	res, err = s.DoString(`local fn, msg = loadfile(nil, "b"); return fn == nil and msg ~= nil`)
+	if err != nil || len(res) != 1 || !res[0].IsTrue() {
+		t.Fatalf("loadfile(nil, 'b') mode check failed: res=%v err=%v", res, err)
+	}
+
+	// dofile() without filename executes stdin (and ignores extra arguments)
+	s.SetInput(strings.NewReader("return 21 + 21\n"))
+	res, err = s.DoString(`return dofile(nil, "b")`)
+	if err != nil || len(res) != 1 || res[0].Int() != 42 {
+		t.Fatalf("dofile() stdin = (%v, %v), want 42", res, err)
+	}
+
+	// Yieldable dofile() via State.CallK on both stdin and named VFS files
+	s.SetInput(strings.NewReader(`local msg = coroutine.yield("tick"); return msg, nil, 42`))
+	if _, err := s.DoString(`
+		for _, call in ipairs({ function() return dofile() end, function() return dofile("yield_named.lua") end }) do
+			local co = coroutine.create(call)
+			local ok1, v1 = coroutine.resume(co)
+			assert(ok1 and v1 == "tick", "first yield mismatch: " .. tostring(v1))
+			local ok2, a, b, c = coroutine.resume(co, "back")
+			assert(ok2 and a == "back" and b == nil and c == 42, "resume returns mismatch")
+		end
+	`); err != nil {
+		t.Fatalf("yieldable dofile failed: %v", err)
+	}
+
+	// Closed stdin stream returns "cannot read stdin" for both loadfile() and dofile()
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = pw.Close()
+	_ = pr.Close()
+	s.SetInput(pr)
+	if _, err := s.DoString(`
+		local fn, lerr = loadfile()
+		assert(fn == nil and lerr == "cannot read stdin", "loadfile err: " .. tostring(lerr))
+		local ok, derr = pcall(dofile)
+		assert(not ok and derr == "cannot read stdin", "dofile err: " .. tostring(derr))
+	`); err != nil {
+		t.Fatalf("closed stdin error check failed: %v", err)
+	}
+
+	// Stdin compile OOM: loadfile() returns (nil, "not enough memory"), dofile() raises it
+	bigSrc := "return '" + strings.Repeat("a", 64*1024) + "'\n"
+	prevLim := s.MemoryLimit()
+	s.SetMemoryLimit(s.MemoryUsage() + 8*1024)
+	s.SetInput(strings.NewReader(bigSrc))
+	res, err = s.DoString(`local ok, fn, why = pcall(loadfile); return ok, fn, why`)
+	s.SetMemoryLimit(prevLim)
+	if err != nil || len(res) != 3 || !res[0].IsTrue() || !res[1].IsNil() {
+		t.Fatalf("stdin OOM loadfile = (%v, %v), want (true, nil, not enough memory)", res, err)
+	}
+	if got, _ := s.ToString(res[2]); got != "not enough memory" {
+		t.Fatalf("stdin OOM loadfile msg = %q, want %q", got, "not enough memory")
+	}
+
+	s.SetMemoryLimit(s.MemoryUsage() + 8*1024)
+	s.SetInput(strings.NewReader(bigSrc))
+	res, err = s.DoString(`local ok, why = pcall(dofile); return ok, why`)
+	s.SetMemoryLimit(prevLim)
+	if err != nil || len(res) != 2 || res[0].IsTrue() {
+		t.Fatalf("stdin OOM dofile = (%v, %v), want (false, not enough memory)", res, err)
+	}
+	if got, _ := s.ToString(res[1]); got != "not enough memory" {
+		t.Fatalf("stdin OOM dofile msg = %q, want %q", got, "not enough memory")
 	}
 }

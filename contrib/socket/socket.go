@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/yuchanns/moelua"
-	"github.com/yuchanns/moelua/vm"
 	"github.com/yuchanns/spacenet/runtime"
 	"github.com/yuchanns/spacenet/runtime/contrib"
 )
@@ -917,9 +916,9 @@ func parseHostPort(s *moelua.State, args []moelua.Value, addrIdx, portIdx int) (
 // luaSendElemView returns a transient string view for elem (valid only until
 // the next Lua VM call or GC), avoiding per-element string clones while matching
 // lua-socket.c's lua_tolstring handling of strings and numbers.
-func luaSendElemView(s *moelua.State, raw *vm.State, v moelua.Value) (string, bool) {
+func luaSendElemView(s *moelua.State, v moelua.Value) (string, bool) {
 	if v.IsString() {
-		return raw.StringData(raw.AsString(v)), true
+		return s.StringView(v)
 	}
 	if v.IsNumber() {
 		return s.FormatValue(v), true
@@ -935,9 +934,8 @@ func extractSendPayload(node *runtime.Node, actor *runtime.Actor, s *moelua.Stat
 	switch {
 	case v.IsTable():
 		// Match lua-socket.c:519-552 two-pass count_size + concat_table without
-		// cloning each Lua string; transient StringData views are consumed before
+		// cloning each Lua string; transient StringView slices are consumed before
 		// the next GetIndex call.
-		raw := s.Raw()
 		totalLen := 0
 		for i := int64(1); ; i++ {
 			elem, err := s.GetIndex(v, i)
@@ -947,7 +945,7 @@ func extractSendPayload(node *runtime.Node, actor *runtime.Actor, s *moelua.Stat
 			if elem.IsNil() {
 				break
 			}
-			str, ok := luaSendElemView(s, raw, elem)
+			str, ok := luaSendElemView(s, elem)
 			if !ok {
 				return nil, fmt.Errorf("string expected, got %s", elem.TypeName())
 			}
@@ -967,7 +965,7 @@ func extractSendPayload(node *runtime.Node, actor *runtime.Actor, s *moelua.Stat
 			if elem.IsNil() {
 				break
 			}
-			str, ok := luaSendElemView(s, raw, elem)
+			str, ok := luaSendElemView(s, elem)
 			if !ok || rem < len(str) {
 				break
 			}
@@ -1051,15 +1049,14 @@ func preloadSocketDriver(s *moelua.State, _ []moelua.Value) ([]moelua.Value, err
 		return nil, err
 	}
 
-	raw := s.Raw()
-	mark := raw.PinTempMark()
-	defer raw.UnpinTemp(mark)
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
 
 	tbl, err := s.NewTable(0, 30)
 	if err != nil {
 		return nil, err
 	}
-	if err := raw.PinTemp(tbl.Value()); err != nil {
+	if err := s.PinTemp(tbl.Value()); err != nil {
 		return nil, err
 	}
 	funcs := []struct {
@@ -1854,15 +1851,14 @@ func (m *manager) lResolve(s *moelua.State, args []moelua.Value) ([]moelua.Value
 	if err != nil {
 		return nil, err
 	}
-	raw := s.Raw()
-	mark := raw.PinTempMark()
-	defer raw.UnpinTemp(mark)
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
 
 	tbl, err := s.NewTable(len(ips), 0)
 	if err != nil {
 		return nil, err
 	}
-	if err := raw.PinTemp(tbl.Value()); err != nil {
+	if err := s.PinTemp(tbl.Value()); err != nil {
 		return nil, err
 	}
 	for i, ip := range ips {
@@ -1924,15 +1920,14 @@ func (m *manager) lInfo(s *moelua.State, _ []moelua.Value) ([]moelua.Value, erro
 		e.mu.Unlock()
 	}
 
-	raw := s.Raw()
-	mark := raw.PinTempMark()
-	defer raw.UnpinTemp(mark)
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
 
 	out, err := s.NewTable(len(snaps), 0)
 	if err != nil {
 		return nil, err
 	}
-	if err := raw.PinTemp(out.Value()); err != nil {
+	if err := s.PinTemp(out.Value()); err != nil {
 		return nil, err
 	}
 	setStr := func(row *moelua.Table, k, v string) error {
@@ -1943,14 +1938,14 @@ func (m *manager) lInfo(s *moelua.State, _ []moelua.Value) ([]moelua.Value, erro
 		return row.SetString(k, sv)
 	}
 
-	rowMark := raw.PinTempMark()
+	rowMark := s.PinTempMark()
 	for i, sn := range snaps {
-		raw.UnpinTemp(rowMark)
+		s.UnpinTemp(rowMark)
 		row, err := s.NewTable(0, 12)
 		if err != nil {
 			return nil, err
 		}
-		if err := raw.PinTemp(row.Value()); err != nil {
+		if err := s.PinTemp(row.Value()); err != nil {
 			return nil, err
 		}
 		if err := row.SetString("id", moelua.Int(int64(sn.id))); err != nil {

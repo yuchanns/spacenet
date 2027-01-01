@@ -134,15 +134,14 @@ func preloadNetpack(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 	}
 	node := actor.Node()
 
-	raw := s.Raw()
-	mark := raw.PinTempMark()
-	defer raw.UnpinTemp(mark)
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
 
 	tbl, err := s.NewTable(0, 6)
 	if err != nil {
 		return nil, err
 	}
-	if err := raw.PinTemp(tbl.Value()); err != nil {
+	if err := s.PinTemp(tbl.Value()); err != nil {
 		return nil, err
 	}
 
@@ -374,7 +373,7 @@ func preloadNetpack(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 		if serr != nil {
 			return nil, serr
 		}
-		if err := raw.PinTemp(v); err != nil {
+		if err := s.PinTemp(v); err != nil {
 			return nil, err
 		}
 		typeVals[i] = v
@@ -396,9 +395,8 @@ func preloadNetpack(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 			return nil, err
 		}
 
-		stRaw := st.Raw()
-		fmark := stRaw.PinTempMark()
-		defer stRaw.UnpinTemp(fmark)
+		fmark := st.PinTempMark()
+		defer st.UnpinTemp(fmark)
 
 		qVal := args[0]
 		var q *netpackQueue
@@ -424,7 +422,7 @@ func preloadNetpack(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 			if uerr != nil {
 				return nil, uerr
 			}
-			if perr := stRaw.PinTemp(ud); perr != nil {
+			if perr := st.PinTemp(ud); perr != nil {
 				return nil, perr
 			}
 			q = nq

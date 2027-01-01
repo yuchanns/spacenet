@@ -40,15 +40,14 @@ func New() *contrib.Contrib {
 }
 
 func preloadCrypt(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
-	raw := s.Raw()
-	mark := raw.PinTempMark()
-	defer raw.UnpinTemp(mark)
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
 
 	tbl, err := s.NewTable(0, 18)
 	if err != nil {
 		return nil, err
 	}
-	if err := raw.PinTemp(tbl.Value()); err != nil {
+	if err := s.PinTemp(tbl.Value()); err != nil {
 		return nil, err
 	}
 	funcs := []struct {
@@ -85,7 +84,7 @@ func preloadCrypt(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := raw.PinTemp(pad.Value()); err != nil {
+	if err := s.PinTemp(pad.Value()); err != nil {
 		return nil, err
 	}
 	if err := pad.SetString("iso7816_4", moelua.Int(paddingISO7816_4)); err != nil {
@@ -601,15 +600,14 @@ func lXorStr(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 // ---------- md5.core ----------
 
 func preloadMD5Core(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
-	raw := s.Raw()
-	mark := raw.PinTempMark()
-	defer raw.UnpinTemp(mark)
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
 
 	tbl, err := s.NewTable(0, 8)
 	if err != nil {
 		return nil, err
 	}
-	if err := raw.PinTemp(tbl.Value()); err != nil {
+	if err := s.PinTemp(tbl.Value()); err != nil {
 		return nil, err
 	}
 	setFn := func(name string, fn moelua.GoFunc) error {

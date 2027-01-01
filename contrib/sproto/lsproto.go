@@ -10,7 +10,6 @@ import (
 	"sync"
 
 	"github.com/yuchanns/moelua"
-	"github.com/yuchanns/moelua/vm"
 	"github.com/yuchanns/spacenet/runtime"
 	"github.com/yuchanns/spacenet/runtime/contrib"
 )
@@ -147,8 +146,8 @@ func preloadSprotoCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error
 		}
 		v := args[idx]
 		if v.IsString() {
-			raw := st.Raw()
-			return []byte(raw.StringData(raw.AsString(v))), nil
+			str, _ := st.StringView(v)
+			return []byte(str), nil
 		}
 		if v.IsLightUD() {
 			if idx+1 >= len(args) {
@@ -195,15 +194,14 @@ func preloadSprotoCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error
 		return nil, errors.New("Need a string or userdata")
 	}
 
-	rawInit := s.Raw()
-	initMark := rawInit.PinTempMark()
-	defer rawInit.UnpinTemp(initMark)
+	initMark := s.PinTempMark()
+	defer s.UnpinTemp(initMark)
 
 	tbl, err := s.NewTable(0, 12)
 	if err != nil {
 		return nil, err
 	}
-	if err := rawInit.PinTemp(tbl.Value()); err != nil {
+	if err := s.PinTemp(tbl.Value()); err != nil {
 		return nil, err
 	}
 
@@ -470,9 +468,8 @@ func preloadSprotoCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error
 		if err != nil {
 			return nil, err
 		}
-		raw := st.Raw()
-		mark := raw.PinTempMark()
-		defer raw.UnpinTemp(mark)
+		mark := st.PinTempMark()
+		defer st.UnpinTemp(mark)
 		var targetVal moelua.Value
 		if args[len(args)-1].IsTable() {
 			targetVal = args[len(args)-1]
@@ -482,11 +479,11 @@ func preloadSprotoCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error
 				return nil, terr
 			}
 			targetVal = target.Value()
-			if err := raw.PinTemp(targetVal); err != nil {
+			if err := st.PinTemp(targetVal); err != nil {
 				return nil, err
 			}
 		}
-		nread, _, err := decodeTable(st, raw, tp, buf, targetVal, -1, 0)
+		nread, _, err := decodeTable(st, tp, buf, targetVal, -1, 0)
 		if err != nil {
 			var ferr *sprotoFormatError
 			if errors.As(err, &ferr) {
@@ -547,20 +544,19 @@ func preloadSprotoCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error
 		if !ok {
 			return nil, errors.New("Need a sproto_type object")
 		}
-		raw := st.Raw()
-		mark := raw.PinTempMark()
-		defer raw.UnpinTemp(mark)
+		mark := st.PinTempMark()
+		defer st.UnpinTemp(mark)
 
 		out, err := st.NewTable(0, len(tp.Fields))
 		if err != nil {
 			return nil, err
 		}
-		if err := raw.PinTemp(out.Value()); err != nil {
+		if err := st.PinTemp(out.Value()); err != nil {
 			return nil, err
 		}
 
 		// Keep raw writes for default table construction (matching lsproto.c:853, 857).
-		fieldMark := raw.PinTempMark()
+		fieldMark := st.PinTempMark()
 		for i := range tp.Fields {
 			f := &tp.Fields[i]
 			baseType := f.Type &^ TypeArray
@@ -585,7 +581,7 @@ func preloadSprotoCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error
 					if err != nil {
 						return moelua.Nil(), err
 					}
-					if err := raw.PinTemp(sub.Value()); err != nil {
+					if err := st.PinTemp(sub.Value()); err != nil {
 						return moelua.Nil(), err
 					}
 					nameVal, err := st.NewString(f.St.Name)
@@ -605,7 +601,7 @@ func preloadSprotoCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error
 				if err != nil {
 					return nil, err
 				}
-				if err := raw.PinTemp(arr.Value()); err != nil {
+				if err := st.PinTemp(arr.Value()); err != nil {
 					return nil, err
 				}
 				dv, err := defVal(true)
@@ -627,7 +623,7 @@ func preloadSprotoCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error
 					return nil, err
 				}
 			}
-			raw.UnpinTemp(fieldMark)
+			st.UnpinTemp(fieldMark)
 		}
 		return []moelua.Value{out.Value()}, nil
 	}); err != nil {
@@ -663,7 +659,6 @@ func encodeTableWithCap(s *moelua.State, tp *Type, tblVal moelua.Value, depth, b
 	}
 	rem := bufCap - headerSz
 
-	raw := s.Raw()
 	// Match lsproto.c:213-275 stack retention per struct frame:
 	// - kept holds __pairs iterator slots across array fields in this struct
 	//   (iter_func, iter_table, iter_key for normal arrays; iter_func, iter_table
@@ -672,8 +667,8 @@ func encodeTableWithCap(s *moelua.State, tp *Type, tblVal moelua.Value, depth, b
 	//   every array field (including nil array fields, which drops the prior array).
 	// - mapEntryVal is the lazily created self->map_entry table reused across all
 	//   *KV() map fields in this struct frame until the struct finishes, raises, or retries.
-	structMark := raw.PinTempMark()
-	defer raw.UnpinTemp(structMark)
+	structMark := s.PinTempMark()
+	defer s.UnpinTemp(structMark)
 
 	var keptStack [16]moelua.Value
 	kept := keptStack[:0]
@@ -681,7 +676,7 @@ func encodeTableWithCap(s *moelua.State, tp *Type, tblVal moelua.Value, depth, b
 	mapEntryVal := moelua.Nil()
 
 	repinStructRoots := func(extra ...moelua.Value) error {
-		raw.UnpinTemp(structMark)
+		s.UnpinTemp(structMark)
 		if len(kept) == 0 && curArr.IsNil() && mapEntryVal.IsNil() && len(extra) == 0 {
 			return nil
 		}
@@ -694,7 +689,7 @@ func encodeTableWithCap(s *moelua.State, tp *Type, tblVal moelua.Value, depth, b
 			all = append(all, mapEntryVal)
 		}
 		all = append(all, extra...)
-		return raw.PinTemp(all...)
+		return s.PinTemp(all...)
 	}
 
 	var recStack [16]uint16
@@ -750,7 +745,7 @@ func encodeTableWithCap(s *moelua.State, tp *Type, tblVal moelua.Value, depth, b
 			if fv.IsNil() {
 				continue
 			}
-			arrBytes, err := encodeArrayField(s, raw, tp, f, fv, depth, arrRem, bufCap, retryable, &kept, &mapEntryVal, repinStructRoots)
+			arrBytes, err := encodeArrayField(s, tp, f, fv, depth, arrRem, bufCap, retryable, &kept, &mapEntryVal, repinStructRoots)
 			if err != nil {
 				return nil, err
 			}
@@ -841,7 +836,7 @@ func encodeTableWithCap(s *moelua.State, tp *Type, tblVal moelua.Value, depth, b
 			if !fv.IsString() {
 				return nil, fmt.Errorf("%s.%s[0] is not a string (Is a %s)", tp.Name, f.Name, fv.TypeName())
 			}
-			str := raw.StringData(raw.AsString(fv))
+			str, _ := s.StringView(fv)
 			if len(str) > rem-4 {
 				return nil, bufOverflowErr(bufCap, retryable)
 			}
@@ -852,15 +847,15 @@ func encodeTableWithCap(s *moelua.State, tp *Type, tblVal moelua.Value, depth, b
 			rem -= 4 + len(str)
 
 		case TypeStruct:
-			mark := raw.PinTempMark()
+			mark := s.PinTempMark()
 			if fv.IsGCObject() {
-				if err := raw.PinTemp(fv); err != nil {
-					raw.UnpinTemp(mark)
+				if err := s.PinTemp(fv); err != nil {
+					s.UnpinTemp(mark)
 					return nil, err
 				}
 			}
 			sub, err := encodeTableWithCap(s, f.St, fv, depth+1, rem-4, retryable)
-			raw.UnpinTemp(mark)
+			s.UnpinTemp(mark)
 			if err != nil {
 				return nil, err
 			}
@@ -987,7 +982,6 @@ func forEachMapEntry(
 
 func encodeArrayField(
 	s *moelua.State,
-	raw *vm.State,
 	tp *Type,
 	f *Field,
 	arrVal moelua.Value,
@@ -1212,7 +1206,7 @@ func encodeArrayField(
 			if !elem.IsString() {
 				return nil, fmt.Errorf("%s.%s[%d] is not a string", tp.Name, f.Name, i)
 			}
-			str := raw.StringData(raw.AsString(elem))
+			str, _ := s.StringView(elem)
 			if len(str) > arrRem-4 {
 				return nil, bufOverflowErr(maxSize, retryable)
 			}
@@ -1234,15 +1228,15 @@ func encodeArrayField(
 			if elem.IsNil() {
 				break
 			}
-			mark := raw.PinTempMark()
+			mark := s.PinTempMark()
 			if elem.IsGCObject() {
-				if err := raw.PinTemp(elem); err != nil {
-					raw.UnpinTemp(mark)
+				if err := s.PinTemp(elem); err != nil {
+					s.UnpinTemp(mark)
 					return nil, err
 				}
 			}
 			sub, err := encodeTableWithCap(s, f.St, elem, depth+1, arrRem-4, retryable)
-			raw.UnpinTemp(mark)
+			s.UnpinTemp(mark)
 			if err != nil {
 				return nil, err
 			}
@@ -1265,7 +1259,7 @@ type sprotoFormatError struct {
 
 func (e *sprotoFormatError) Error() string { return e.msg }
 
-func decodeTable(s *moelua.State, raw *vm.State, tp *Type, data []byte, targetVal moelua.Value, mainindexTag int, depth int) (int, moelua.Value, error) {
+func decodeTable(s *moelua.State, tp *Type, data []byte, targetVal moelua.Value, mainindexTag int, depth int) (int, moelua.Value, error) {
 	if depth >= maxDeepLevel {
 		return 0, moelua.Nil(), errors.New("The table is too deep")
 	}
@@ -1287,10 +1281,10 @@ func decodeTable(s *moelua.State, raw *vm.State, tp *Type, data []byte, targetVa
 	// created self->map_entry (mapEntryVal) rooted for the enclosing struct frame;
 	// lastArrVal is replaced AFTER s.SetField on the next array field, and both
 	// release when decodeTable returns or errors.
-	outerMark := raw.PinTempMark()
-	defer raw.UnpinTemp(outerMark)
+	outerMark := s.PinTempMark()
+	defer s.UnpinTemp(outerMark)
 	repinDecodeRoots := func(extra ...moelua.Value) error {
-		raw.UnpinTemp(outerMark)
+		s.UnpinTemp(outerMark)
 		var allStack [8]moelua.Value
 		all := allStack[:0]
 		if !mainKeyVal.IsNil() {
@@ -1306,7 +1300,7 @@ func decodeTable(s *moelua.State, raw *vm.State, tp *Type, data []byte, targetVa
 		if len(all) == 0 {
 			return nil
 		}
-		return raw.PinTemp(all...)
+		return s.PinTemp(all...)
 	}
 
 	for i := 0; i < fn; i++ {
@@ -1356,13 +1350,13 @@ func decodeTable(s *moelua.State, raw *vm.State, tp *Type, data []byte, targetVa
 			if err := repinDecodeRoots(); err != nil {
 				return 0, moelua.Nil(), err
 			}
-			if err := decodeArrayInto(s, raw, f, fieldData, arrVal, &mapEntryVal, repinDecodeRoots, depth); err != nil {
+			if err := decodeArrayInto(s, f, fieldData, arrVal, &mapEntryVal, repinDecodeRoots, depth); err != nil {
 				return 0, moelua.Nil(), err
 			}
 			continue
 		}
 
-		fieldMark := raw.PinTempMark()
+		fieldMark := s.PinTempMark()
 		var decodedVal moelua.Value
 		if val < 0 {
 			switch f.Type {
@@ -1373,7 +1367,7 @@ func decodeTable(s *moelua.State, raw *vm.State, tp *Type, data []byte, targetVa
 				} else if len(fieldData) == 8 {
 					iv = int64(binary.LittleEndian.Uint64(fieldData))
 				} else {
-					raw.UnpinTemp(fieldMark)
+					s.UnpinTemp(fieldMark)
 					return 0, moelua.Nil(), &sprotoFormatError{msg: "invalid integer length"}
 				}
 				if f.Extra > 0 {
@@ -1383,40 +1377,40 @@ func decodeTable(s *moelua.State, raw *vm.State, tp *Type, data []byte, targetVa
 				}
 			case TypeDouble:
 				if len(fieldData) != 8 {
-					raw.UnpinTemp(fieldMark)
+					s.UnpinTemp(fieldMark)
 					return 0, moelua.Nil(), &sprotoFormatError{msg: "invalid double length"}
 				}
 				decodedVal = moelua.Float(math.Float64frombits(binary.LittleEndian.Uint64(fieldData)))
 			case TypeString:
 				sv, err := s.NewString(string(fieldData))
 				if err != nil {
-					raw.UnpinTemp(fieldMark)
+					s.UnpinTemp(fieldMark)
 					return 0, moelua.Nil(), err
 				}
 				decodedVal = sv
 			case TypeStruct:
 				sub, err := s.NewTable(0, len(f.St.Fields))
 				if err != nil {
-					raw.UnpinTemp(fieldMark)
+					s.UnpinTemp(fieldMark)
 					return 0, moelua.Nil(), err
 				}
 				subVal := sub.Value()
-				if err := raw.PinTemp(subVal); err != nil {
-					raw.UnpinTemp(fieldMark)
+				if err := s.PinTemp(subVal); err != nil {
+					s.UnpinTemp(fieldMark)
 					return 0, moelua.Nil(), err
 				}
-				nread, _, err := decodeTable(s, raw, f.St, fieldData, subVal, -1, depth+1)
+				nread, _, err := decodeTable(s, f.St, fieldData, subVal, -1, depth+1)
 				if err != nil {
-					raw.UnpinTemp(fieldMark)
+					s.UnpinTemp(fieldMark)
 					return 0, moelua.Nil(), err
 				}
 				if nread != len(fieldData) {
-					raw.UnpinTemp(fieldMark)
+					s.UnpinTemp(fieldMark)
 					return 0, moelua.Nil(), &sprotoFormatError{msg: "invalid nested struct"}
 				}
 				decodedVal = subVal
 			default:
-				raw.UnpinTemp(fieldMark)
+				s.UnpinTemp(fieldMark)
 				return 0, moelua.Nil(), &sprotoFormatError{msg: "invalid field type"}
 			}
 		} else {
@@ -1430,7 +1424,7 @@ func decodeTable(s *moelua.State, raw *vm.State, tp *Type, data []byte, targetVa
 			case TypeBoolean:
 				decodedVal = moelua.Bool(val != 0)
 			default:
-				raw.UnpinTemp(fieldMark)
+				s.UnpinTemp(fieldMark)
 				return 0, moelua.Nil(), &sprotoFormatError{msg: "inline value for non-int/bool field"}
 			}
 		}
@@ -1438,13 +1432,13 @@ func decodeTable(s *moelua.State, raw *vm.State, tp *Type, data []byte, targetVa
 		// Match lsproto.c:599-605: capture mainindex tag value and write via State.SetField.
 		keepForMainKey := mainindexTag >= 0 && f.Tag == mainindexTag
 		if decodedVal.IsGCObject() {
-			if err := raw.PinTemp(decodedVal); err != nil {
-				raw.UnpinTemp(fieldMark)
+			if err := s.PinTemp(decodedVal); err != nil {
+				s.UnpinTemp(fieldMark)
 				return 0, moelua.Nil(), err
 			}
 		}
 		if err := s.SetField(targetVal, f.Name, decodedVal); err != nil {
-			raw.UnpinTemp(fieldMark)
+			s.UnpinTemp(fieldMark)
 			return 0, moelua.Nil(), err
 		}
 		if keepForMainKey {
@@ -1453,7 +1447,7 @@ func decodeTable(s *moelua.State, raw *vm.State, tp *Type, data []byte, targetVa
 				return 0, moelua.Nil(), err
 			}
 		} else {
-			raw.UnpinTemp(fieldMark)
+			s.UnpinTemp(fieldMark)
 		}
 	}
 	return pos, mainKeyVal, nil
@@ -1461,7 +1455,6 @@ func decodeTable(s *moelua.State, raw *vm.State, tp *Type, data []byte, targetVa
 
 func decodeArrayInto(
 	s *moelua.State,
-	raw *vm.State,
 	f *Field,
 	bodyRaw []byte,
 	arrVal moelua.Value,
@@ -1543,13 +1536,13 @@ func decodeArrayInto(
 			if err != nil {
 				return err
 			}
-			sm := raw.PinTempMark()
-			if err := raw.PinTemp(sv); err != nil {
-				raw.UnpinTemp(sm)
+			sm := s.PinTempMark()
+			if err := s.PinTemp(sv); err != nil {
+				s.UnpinTemp(sm)
 				return err
 			}
 			err = s.SetIndex(arrVal, idx, sv)
-			raw.UnpinTemp(sm)
+			s.UnpinTemp(sm)
 			if err != nil {
 				return err
 			}
@@ -1608,105 +1601,105 @@ func decodeArrayInto(
 					}
 				}
 				meVal := *mapEntryVal
-				sm := raw.PinTempMark()
-				nread, _, err := decodeTable(s, raw, f.St, elemBytes, meVal, f.Key, depth+1)
+				sm := s.PinTempMark()
+				nread, _, err := decodeTable(s, f.St, elemBytes, meVal, f.Key, depth+1)
 				if err != nil {
-					raw.UnpinTemp(sm)
+					s.UnpinTemp(sm)
 					return err
 				}
 				if nread != len(elemBytes) {
-					raw.UnpinTemp(sm)
+					s.UnpinTemp(sm)
 					return &sprotoFormatError{msg: "invalid struct array element"}
 				}
 				kv, err := s.GetField(meVal, kName)
 				if err != nil {
-					raw.UnpinTemp(sm)
+					s.UnpinTemp(sm)
 					return err
 				}
 				if kv.IsNil() {
-					raw.UnpinTemp(sm)
+					s.UnpinTemp(sm)
 					return fmt.Errorf("Can't find key field in [%s]", f.Name)
 				}
 				vv, err := s.GetField(meVal, vName)
 				if err != nil {
-					raw.UnpinTemp(sm)
+					s.UnpinTemp(sm)
 					return err
 				}
 				if vv.IsNil() {
-					raw.UnpinTemp(sm)
+					s.UnpinTemp(sm)
 					return fmt.Errorf("Can't find value field in [%s]", f.Name)
 				}
 				if kv.IsGCObject() || vv.IsGCObject() {
-					if err := raw.PinTemp(kv, vv); err != nil {
-						raw.UnpinTemp(sm)
+					if err := s.PinTemp(kv, vv); err != nil {
+						s.UnpinTemp(sm)
 						return err
 					}
 				}
 				err = s.SetTable(arrVal, kv, vv)
-				raw.UnpinTemp(sm)
+				s.UnpinTemp(sm)
 				if err != nil {
 					return err
 				}
 			} else if f.Key >= 0 {
 				// Match lsproto.c:550-579: capture mainindex tag while decoding and backfill via SetTable.
-				sm := raw.PinTempMark()
+				sm := s.PinTempMark()
 				sub, err := s.NewTable(0, len(f.St.Fields))
 				if err != nil {
-					raw.UnpinTemp(sm)
+					s.UnpinTemp(sm)
 					return err
 				}
 				subVal := sub.Value()
-				if err := raw.PinTemp(subVal); err != nil {
-					raw.UnpinTemp(sm)
+				if err := s.PinTemp(subVal); err != nil {
+					s.UnpinTemp(sm)
 					return err
 				}
-				nread, mainKeyVal, err := decodeTable(s, raw, f.St, elemBytes, subVal, f.Key, depth+1)
+				nread, mainKeyVal, err := decodeTable(s, f.St, elemBytes, subVal, f.Key, depth+1)
 				if err != nil {
-					raw.UnpinTemp(sm)
+					s.UnpinTemp(sm)
 					return err
 				}
 				if nread != len(elemBytes) {
-					raw.UnpinTemp(sm)
+					s.UnpinTemp(sm)
 					return &sprotoFormatError{msg: "invalid struct array element"}
 				}
 				if mainKeyVal.IsNil() {
-					raw.UnpinTemp(sm)
+					s.UnpinTemp(sm)
 					return fmt.Errorf("Can't find main index (tag=%d) in [%s]", f.Key, f.Name)
 				}
 				if mainKeyVal.IsGCObject() {
-					if err := raw.PinTemp(mainKeyVal); err != nil {
-						raw.UnpinTemp(sm)
+					if err := s.PinTemp(mainKeyVal); err != nil {
+						s.UnpinTemp(sm)
 						return err
 					}
 				}
 				err = s.SetTable(arrVal, mainKeyVal, subVal)
-				raw.UnpinTemp(sm)
+				s.UnpinTemp(sm)
 				if err != nil {
 					return err
 				}
 			} else {
-				sm := raw.PinTempMark()
+				sm := s.PinTempMark()
 				sub, err := s.NewTable(0, len(f.St.Fields))
 				if err != nil {
-					raw.UnpinTemp(sm)
+					s.UnpinTemp(sm)
 					return err
 				}
 				subVal := sub.Value()
-				if err := raw.PinTemp(subVal); err != nil {
-					raw.UnpinTemp(sm)
+				if err := s.PinTemp(subVal); err != nil {
+					s.UnpinTemp(sm)
 					return err
 				}
-				nread, _, err := decodeTable(s, raw, f.St, elemBytes, subVal, -1, depth+1)
+				nread, _, err := decodeTable(s, f.St, elemBytes, subVal, -1, depth+1)
 				if err != nil {
-					raw.UnpinTemp(sm)
+					s.UnpinTemp(sm)
 					return err
 				}
 				if nread != len(elemBytes) {
-					raw.UnpinTemp(sm)
+					s.UnpinTemp(sm)
 					return &sprotoFormatError{msg: "invalid struct array element"}
 				}
 				err = s.SetIndex(arrVal, idx, subVal)
-				raw.UnpinTemp(sm)
+				s.UnpinTemp(sm)
 				if err != nil {
 					return err
 				}

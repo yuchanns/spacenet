@@ -161,7 +161,7 @@ func TestSprotoExternalStringsWithEmbeddedNUL(t *testing.T) {
 	}
 	defer outPin.Release()
 
-	nread, _, err := decodeTable(s, s.Raw(), msgType, enc, outTbl.Value(), -1, 0)
+	nread, _, err := decodeTable(s, msgType, enc, outTbl.Value(), -1, 0)
 	if err != nil || nread != len(enc) {
 		t.Fatalf("decodeTable failed: nread=%d len=%d err=%v", nread, len(enc), err)
 	}
@@ -228,14 +228,13 @@ func TestSprotoDecodeOOMPreservesErrorMemory(t *testing.T) {
 		if terr != nil {
 			derr = terr
 		} else {
-			raw := s.Raw()
-			m := raw.PinTempMark()
-			if perr := raw.PinTemp(target.Value()); perr != nil {
+			m := s.PinTempMark()
+			if perr := s.PinTemp(target.Value()); perr != nil {
 				derr = perr
 			} else {
-				_, _, derr = decodeTable(s, raw, msgType, wire, target.Value(), -1, 0)
+				_, _, derr = decodeTable(s, msgType, wire, target.Value(), -1, 0)
 			}
-			raw.UnpinTemp(m)
+			s.UnpinTemp(m)
 		}
 		s.SetMemoryLimit(prev)
 		if derr == nil {

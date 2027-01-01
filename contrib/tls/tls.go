@@ -137,15 +137,14 @@ func preloadLTLSInit(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) 
 	if err != nil {
 		return nil, err
 	}
-	raw := s.Raw()
-	mark := raw.PinTempMark()
-	defer raw.UnpinTemp(mark)
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
 
 	tbl, err := s.NewTable(0, 2)
 	if err != nil {
 		return nil, err
 	}
-	if err := raw.PinTemp(tbl.Value()); err != nil {
+	if err := s.PinTemp(tbl.Value()); err != nil {
 		return nil, err
 	}
 	ctor, err := s.NewFunc("ltls.init.constructor", func(_ *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
@@ -179,15 +178,14 @@ func preloadLTLS(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 	if !mgr.inited.Load() {
 		return nil, errors.New("ltls need init, Put enablessl = true in you config file.")
 	}
-	raw := s.Raw()
-	mark := raw.PinTempMark()
-	defer raw.UnpinTemp(mark)
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
 
 	tbl, err := s.NewTable(0, 2)
 	if err != nil {
 		return nil, err
 	}
-	if err := raw.PinTemp(tbl.Value()); err != nil {
+	if err := s.PinTemp(tbl.Value()); err != nil {
 		return nil, err
 	}
 	newCtxFn, err := s.NewFunc("ltls.newctx", mgr.lNewCtx)
@@ -231,15 +229,14 @@ func (m *tlsManager) lNewCtx(s *moelua.State, _ []moelua.Value) ([]moelua.Value,
 	}
 	ctx := &sslCtx{cfg: cfg}
 
-	raw := s.Raw()
-	mark := raw.PinTempMark()
-	defer raw.UnpinTemp(mark)
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
 
 	mt, created, err := s.NewMetatable(metaSSLCtx)
 	if err != nil {
 		return nil, err
 	}
-	if err := raw.PinTemp(mt.Value()); err != nil {
+	if err := s.PinTemp(mt.Value()); err != nil {
 		if created {
 			rollbackMetatable(s, metaSSLCtx)
 		}
@@ -260,15 +257,14 @@ func (m *tlsManager) lNewCtx(s *moelua.State, _ []moelua.Value) ([]moelua.Value,
 }
 
 func initSSLCtxMetatable(s *moelua.State, mt *moelua.Table) error {
-	raw := s.Raw()
-	mark := raw.PinTempMark()
-	defer raw.UnpinTemp(mark)
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
 
 	idx, err := s.NewTable(0, 2)
 	if err != nil {
 		return err
 	}
-	if err := raw.PinTemp(idx.Value()); err != nil {
+	if err := s.PinTemp(idx.Value()); err != nil {
 		return err
 	}
 	setCertFn, err := s.NewFunc("sslctx.set_cert", lCtxSetCert)
@@ -615,9 +611,8 @@ func (m *tlsManager) lNewTLS(s *moelua.State, args []moelua.Value) ([]moelua.Val
 		return nil, errors.New("tls manager is closed")
 	}
 
-	raw := s.Raw()
-	mark := raw.PinTempMark()
-	defer raw.UnpinTemp(mark)
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
 
 	// Allocate 1 uservalue slot to strongly retain the Lua ssl_ctx userdata
 	// (matching ltls.c:364-369 lua_newuserdatauv(..., 1) + lua_setiuservalue(..., 1)).
@@ -626,7 +621,7 @@ func (m *tlsManager) lNewTLS(s *moelua.State, args []moelua.Value) ([]moelua.Val
 		sess.close()
 		return nil, err
 	}
-	if err := raw.PinTemp(ud); err != nil {
+	if err := s.PinTemp(ud); err != nil {
 		sess.close()
 		return nil, err
 	}
@@ -640,7 +635,7 @@ func (m *tlsManager) lNewTLS(s *moelua.State, args []moelua.Value) ([]moelua.Val
 		sess.close()
 		return nil, err
 	}
-	if err := raw.PinTemp(mt.Value()); err != nil {
+	if err := s.PinTemp(mt.Value()); err != nil {
 		if created {
 			rollbackMetatable(s, metaTLSCtx)
 		}
@@ -662,15 +657,14 @@ func (m *tlsManager) lNewTLS(s *moelua.State, args []moelua.Value) ([]moelua.Val
 }
 
 func initTLSCtxMetatable(s *moelua.State, mt *moelua.Table) error {
-	raw := s.Raw()
-	mark := raw.PinTempMark()
-	defer raw.UnpinTemp(mark)
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
 
 	idx, err := s.NewTable(0, 6)
 	if err != nil {
 		return err
 	}
-	if err := raw.PinTemp(idx.Value()); err != nil {
+	if err := s.PinTemp(idx.Value()); err != nil {
 		return err
 	}
 	methods := []struct {

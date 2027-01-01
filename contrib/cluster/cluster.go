@@ -35,15 +35,14 @@ func preloadClusterCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, erro
 	}
 	node := actor.Node()
 
-	raw := s.Raw()
-	mark := raw.PinTempMark()
-	defer raw.UnpinTemp(mark)
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
 
 	tbl, err := s.NewTable(0, 10)
 	if err != nil {
 		return nil, err
 	}
-	if err := raw.PinTemp(tbl.Value()); err != nil {
+	if err := s.PinTemp(tbl.Value()); err != nil {
 		return nil, err
 	}
 	setFn := func(name string, fn moelua.GoFunc) error {
@@ -218,22 +217,21 @@ func packRequest(node *runtime.Node, s *moelua.State, args []moelua.Value, isPus
 	}
 
 	if multiParts > 0 {
-		raw := s.Raw()
-		mark := raw.PinTempMark()
-		defer raw.UnpinTemp(mark)
+		mark := s.PinTempMark()
+		defer s.UnpinTemp(mark)
 
 		firstVal, err := s.NewString(string(firstPkt))
 		if err != nil {
 			return nil, err
 		}
-		if err := raw.PinTemp(firstVal); err != nil {
+		if err := s.PinTemp(firstVal); err != nil {
 			return nil, err
 		}
 		tbl, err := s.NewTable(multiParts, 0)
 		if err != nil {
 			return nil, err
 		}
-		if err := raw.PinTemp(tbl.Value()); err != nil {
+		if err := s.PinTemp(tbl.Value()); err != nil {
 			return nil, err
 		}
 
@@ -515,15 +513,14 @@ func packResponse(node *runtime.Node, s *moelua.State, args []moelua.Value) ([]m
 		}
 	} else if len(msg) > multiPart {
 		parts := (len(msg)-1)/multiPart + 1
-		raw := s.Raw()
-		mark := raw.PinTempMark()
-		defer raw.UnpinTemp(mark)
+		mark := s.PinTempMark()
+		defer s.UnpinTemp(mark)
 
 		tbl, err := s.NewTable(parts+1, 0)
 		if err != nil {
 			return nil, err
 		}
-		if err := raw.PinTemp(tbl.Value()); err != nil {
+		if err := s.PinTemp(tbl.Value()); err != nil {
 			return nil, err
 		}
 

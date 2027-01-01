@@ -737,15 +737,14 @@ func encodeProtoDef(pr *astProto, allTypes map[string]indexedType) ([]byte, erro
 }
 
 func preloadSprotoParser(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
-	raw := s.Raw()
-	mark := raw.PinTempMark()
-	defer raw.UnpinTemp(mark)
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
 
 	tbl, err := s.NewTable(0, 2)
 	if err != nil {
 		return nil, err
 	}
-	if err := raw.PinTemp(tbl.Value()); err != nil {
+	if err := s.PinTemp(tbl.Value()); err != nil {
 		return nil, err
 	}
 

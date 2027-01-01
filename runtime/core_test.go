@@ -3,11 +3,15 @@ package runtime
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"io/fs"
 	"math"
+	stdruntime "runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/yuchanns/moelua"
@@ -504,5 +508,104 @@ func TestStatTimeZeroStartAndOutsideDispatch(t *testing.T) {
 	}
 	if got, ok := n.Command(actor, "STAT", "time"); !ok || got != "0" {
 		t.Fatalf("post-dispatch STAT time = (%q, %v), want (\"0\", true)", got, ok)
+	}
+}
+
+func TestDispatchForwardSignal0DuringTokenAlloc(t *testing.T) {
+	src := `
+local s = require "spacenet.manager"
+local c = require "spacenet.core"
+local hits = 0
+c.callback(function(typ, p, sz, sess, from)
+	hits = hits + 1
+	c.trash(p, sz)
+	if sess ~= 0 then
+		c.send(from, s.PTYPE_RESPONSE, sess, c.pack(hits))
+	end
+end, true)
+s.register(".fwd_sig0")
+`
+	for _, jit := range []bool{false, true} {
+		t.Run(fmt.Sprintf("jit=%v", jit), func(t *testing.T) {
+			n, err := NewNode(Config{
+				JIT:       jit,
+				Threads:   3,
+				Bootstrap: "snlua fwd_sig0",
+				FS:        []fs.FS{fstest.MapFS{"service/fwd_sig0.lua": {Data: []byte(src)}}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer n.Close()
+			if err := n.Start(); err != nil {
+				t.Fatal(err)
+			}
+			deadline := time.Now().Add(3 * time.Second)
+			for n.Handles().FindName("fwd_sig0") == 0 && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
+			}
+			call := func() (string, error) {
+				ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+				defer cancel()
+				v, err := n.CallLua(ctx, ".fwd_sig0", 12)
+				return fmt.Sprint(v), err
+			}
+			if r, err := call(); err != nil || r != "[1]" {
+				t.Fatalf("initial call = (%s, %v), want ([1], nil)", r, err)
+			}
+
+			srcID := n.bridgeActor.Handle()
+			var drops atomic.Int32
+			n.RegisterDropHandler(PTypeLua, func(m *Message) {
+				if m.Source == srcID {
+					drops.Add(1)
+				}
+			})
+			n.RegisterDropHandler(84, func(m *Message) {
+				if m.Payload == "evt" {
+					drops.Add(1)
+				}
+			})
+
+			sendSignalWhenBlocked := func(seq *atomic.Uint64, before uint64) {
+				t.Helper()
+				until := time.Now().Add(500 * time.Millisecond)
+				for seq.Load() == before && time.Now().Before(until) {
+					stdruntime.Gosched()
+				}
+				if seq.Load() == before {
+					t.Error("allocation did not reach shard lock")
+					return
+				}
+				n.Command(nil, "SIGNAL", ".fwd_sig0 0")
+			}
+
+			m := n.Msgs()
+			idx := m.next.Load()
+			lock := &m.shards[(idx+1)&tokenShardMask].mu
+			lock.Lock()
+			done := make(chan error, 1)
+			go func() { _, err := call(); done <- err }()
+			sendSignalWhenBlocked(&m.next, idx)
+			lock.Unlock()
+			rpcErr := <-done
+
+			o := n.Objs()
+			idx = o.next.Load()
+			bar := &o.shards[(idx+1)&tokenShardMask].mu
+			bar.Lock()
+			n.PushTypedMessage(n.Handles().FindName("fwd_sig0"), Message{Type: 84, Payload: "evt"})
+			sendSignalWhenBlocked(&o.next, idx)
+			bar.Unlock()
+
+			r, err := call()
+			if err != nil {
+				t.Fatalf("recovery call failed: %v", err)
+			}
+			n.Close()
+			if rpcErr == nil || !strings.Contains(rpcErr.Error(), "PTYPE_ERROR") || r != "[2]" || drops.Load() != 2 || m.Count() != 0 || o.Count(KindSocketEvt) != 0 {
+				t.Fatalf("rpcErr=%v recovery=%s drops=%d msgs=%d objs=%d", rpcErr, r, drops.Load(), m.Count(), o.Count(KindSocketEvt))
+			}
+		})
 	}
 }

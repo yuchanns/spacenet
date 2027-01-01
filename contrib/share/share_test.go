@@ -136,6 +136,15 @@ spacenet.start(function()
 	local ok1, st1 = coroutine.resume(co_vararg, { cfg = t })
 	assert(ok1 and st1 == "ready")
 
+	-- 3. Unstarted coroutine holding a private sharetable upvalue is updated via
+	--    lco_stackvalues -> Thread.StackValues().
+	local function make_unstarted(cfg)
+		return coroutine.create(function()
+			return cfg.ver, cfg.items.a
+		end)
+	end
+	local co_unstarted = make_unstarted(t)
+
 	sharetable.loadstring("cfg", "return { ver = 2, items = { a = 99 } }")
 	sharetable.update("cfg")
 	assert(t.ver == 2 and t.items.a == 99 and t.items.b == nil, "update failed: ver=" .. tostring(t.ver))
@@ -145,6 +154,9 @@ spacenet.start(function()
 
 	local ok2, v2, a2 = coroutine.resume(co_vararg)
 	assert(ok2 and v2 == 1 and a2 == 10, "expected upstream a2c00da hidden-vararg behavior (1,10), got: " .. tostring(v2) .. "," .. tostring(a2))
+
+	local okU, uv2, ua2 = coroutine.resume(co_unstarted)
+	assert(okU and uv2 == 2 and ua2 == 99, "unstarted coroutine captured sharetable not updated: " .. tostring(uv2) .. "," .. tostring(ua2))
 
 	-- Align with locked Skynet lua-sharetable.c:208-232: reject nil and string extra args
 	-- with "Type invalid" (source string remains valid as arg #1), while boolean and number
@@ -990,8 +1002,8 @@ spacenet.start(function()
 	assert(cloned.add1(9) == 10, "cloned 0-upvalue function failed")
 	m:close()
 
-	-- 2. stackvalues uses native Thread.StatusString() (immune to _G.coroutine.running / _G.debug tampering)
-	--    and does not substitute frame walking for missing raw stack-slot transfer API.
+	-- 2. stackvalues uses native State.CurrentThread() + Thread.StackValues()
+	--    (immune to _G.coroutine.running / _G.debug tampering).
 	local savedCoroRunning = coroutine.running
 	local savedDebug = _G.debug
 	local co = coroutine.create(function()
@@ -1001,6 +1013,8 @@ spacenet.start(function()
 	end)
 	local okR, stR = coroutine.resume(co)
 	assert(okR and stR == "paused")
+	local entryFn = function() return 42 end
+	local unstarted = coroutine.create(entryFn)
 
 	coroutine.running = function() return co end
 	_G.debug = nil
@@ -1009,6 +1023,9 @@ spacenet.start(function()
 	-- Non-running thread validates arg 2 is a table.
 	local okBadArg2 = pcall(stcore.stackvalues, co, "not_a_table")
 	assert(not okBadArg2, "stackvalues must check arg 2 is table for non-running thread")
+	-- Unstarted coroutine exposes its entry closure at index 1.
+	local outUnstarted = {}
+	assert(stcore.stackvalues(unstarted, outUnstarted) == 1 and outUnstarted[1] == entryFn)
 	-- resume consumed the yielded values, leaving no results to copy here.
 	local out = {}
 	assert(stcore.stackvalues(co, out) == 0 and next(out) == nil)

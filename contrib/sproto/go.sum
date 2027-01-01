@@ -1,6 +1,6 @@
-github.com/yuchanns/moelua v0.2.0-alpha.3 h1:uMwySXS6yh4WHXhdXcnHqMuBvTBbHEpwzGKvbVk20xs=
-github.com/yuchanns/moelua v0.2.0-alpha.3/go.mod h1:ezhZR6E+sTXsytPbRMafK4S26Hj3vEYmrehPIf8eFmU=
-github.com/yuchanns/spacenet v0.1.0-alpha.2 h1:2bfBLh5/Zf41d0U/Pas9kPBrtBE8u0K05N0gCOxc4vY=
-github.com/yuchanns/spacenet v0.1.0-alpha.2/go.mod h1:Qcj4WDZzXEegagkjs4n7Xpy+oGTvmuy30KyMWztfj18=
+github.com/yuchanns/moelua v0.2.0-alpha.5 h1:e5LPMMAN3lL7gZlfDjJgVoUdhO9OeA9L5+rw6sLAKME=
+github.com/yuchanns/moelua v0.2.0-alpha.5/go.mod h1:ezhZR6E+sTXsytPbRMafK4S26Hj3vEYmrehPIf8eFmU=
+github.com/yuchanns/spacenet v0.1.0-alpha.2.0.20270101154145-fca4497a0303 h1:jZMnYhU1b3btCHFrgxGest0/BLemmkrvzDB2Tmi45eE=
+github.com/yuchanns/spacenet v0.1.0-alpha.2.0.20270101154145-fca4497a0303/go.mod h1:X6OXlRuFqZqMf8JVvoIQ07Asxg3CMwUyxYnusyG5gXQ=
 golang.org/x/sys v0.50.0 h1:dkKZEFTEKaLr1sjhs0WiKqoi8Jj5nHbS3Njmx1UoMJs=
 golang.org/x/sys v0.50.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=

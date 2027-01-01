@@ -163,27 +163,25 @@ func preloadDatasheetCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, er
 	}
 	node := actor.Node()
 
-	rawInit := s.Raw()
-	initMark := rawInit.PinTempMark()
-	defer rawInit.UnpinTemp(initMark)
+	initMark := s.PinTempMark()
+	defer s.UnpinTemp(initMark)
 
 	newWeak := func(st *moelua.State, mode string) (*moelua.Table, error) {
-		raw := st.Raw()
-		mark := raw.PinTempMark()
-		defer raw.UnpinTemp(mark)
+		mark := st.PinTempMark()
+		defer st.UnpinTemp(mark)
 
 		t, err := st.NewTable(0, 8)
 		if err != nil {
 			return nil, err
 		}
-		if err := raw.PinTemp(t.Value()); err != nil {
+		if err := st.PinTemp(t.Value()); err != nil {
 			return nil, err
 		}
 		mt, err := st.NewTable(0, 1)
 		if err != nil {
 			return nil, err
 		}
-		if err := raw.PinTemp(mt.Value()); err != nil {
+		if err := st.PinTemp(mt.Value()); err != nil {
 			return nil, err
 		}
 		modeVal, err := st.NewString(mode)
@@ -281,10 +279,9 @@ func preloadDatasheetCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, er
 	}
 
 	clearLuaTable := func(st *moelua.State, t *moelua.Table) error {
-		raw := st.Raw()
-		mark := raw.PinTempMark()
-		defer raw.UnpinTemp(mark)
-		if err := raw.PinTemp(t.Value()); err != nil {
+		mark := st.PinTempMark()
+		defer st.UnpinTemp(mark)
+		if err := st.PinTemp(t.Value()); err != nil {
 			return err
 		}
 		// Pop dense integer sequence from tail to head first so specialized
@@ -295,7 +292,7 @@ func preloadDatasheetCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, er
 				return err
 			}
 		}
-		iterMark := raw.PinTempMark()
+		iterMark := st.PinTempMark()
 		k := moelua.Nil()
 		for {
 			nk, _, ok, err := t.Next(k)
@@ -305,9 +302,9 @@ func preloadDatasheetCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, er
 			if !ok {
 				return nil
 			}
-			raw.UnpinTemp(iterMark)
+			st.UnpinTemp(iterMark)
 			if nk.IsGCObject() {
-				if err := raw.PinTemp(nk); err != nil {
+				if err := st.PinTemp(nk); err != nil {
 					return err
 				}
 			}
@@ -372,16 +369,15 @@ func preloadDatasheetCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, er
 			return moelua.Nil(), errors.New("datasheet proxy metatable missing")
 		}
 
-		raw := st.Raw()
-		mark := raw.PinTempMark()
-		defer raw.UnpinTemp(mark)
+		mark := st.PinTempMark()
+		defer st.UnpinTemp(mark)
 
 		t, err := st.NewTable(0, 4)
 		if err != nil {
 			return moelua.Nil(), err
 		}
 		tVal := t.Value()
-		if err := raw.PinTemp(tVal); err != nil {
+		if err := st.PinTemp(tVal); err != nil {
 			return moelua.Nil(), err
 		}
 
@@ -395,7 +391,7 @@ func preloadDatasheetCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, er
 			doc.release()
 			return moelua.Nil(), err
 		}
-		if err := raw.PinTemp(proxyUD); err != nil {
+		if err := st.PinTemp(proxyUD); err != nil {
 			proxyObj.doc = nil
 			doc.release()
 			return moelua.Nil(), err
@@ -466,25 +462,22 @@ func preloadDatasheetCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, er
 			}
 		}
 
-		rawSt := st.Raw()
-		mark := rawSt.PinTempMark()
-		defer rawSt.UnpinTemp(mark)
-		tblVal := tbl.Value()
-		// Anchor tempRoots above MoeLua's 8-slot inline fast path before reserving
-		// spare slots so UnpinTemp does not shrink back to inline capacity during
-		// copyTable or rollback clearLuaTable.
-		for rawSt.PinTempMark() <= 8 {
-			if err := rawSt.PinTemp(tblVal); err != nil {
-				return err
-			}
-		}
-		loopMark := rawSt.PinTempMark()
-		if err := rawSt.PinTemp(tblVal, tblVal, tblVal, tblVal, tblVal, tblVal); err != nil {
+		mark := st.PinTempMark()
+		defer func() {
+			st.UnpinTemp(mark)
+			_ = st.ReserveTempRoots(0)
+		}()
+		if err := st.PinTemp(tbl.Value()); err != nil {
 			return err
 		}
-		rawSt.UnpinTemp(loopMark)
+		// Reserve spare temp-root headroom for per-entry pinning and OOM rollback
+		// clearLuaTable so UnpinTemp keeps backing capacity warm throughout copyTable.
+		if err := st.ReserveTempRoots(6); err != nil {
+			return err
+		}
+		loopMark := st.PinTempMark()
 		rollbackCopy := func(cause error) error {
-			rawSt.UnpinTemp(loopMark)
+			st.UnpinTemp(loopMark)
 			if cerr := clearLuaTable(st, tbl); cerr != nil {
 				return cerr
 			}
@@ -499,12 +492,12 @@ func preloadDatasheetCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, er
 				return rollbackCopy(err)
 			}
 			if val.IsGCObject() {
-				if err := rawSt.PinTemp(val); err != nil {
+				if err := st.PinTemp(val); err != nil {
 					return rollbackCopy(err)
 				}
 			}
 			err = tbl.SetInt(int64(i+1), val)
-			rawSt.UnpinTemp(loopMark)
+			st.UnpinTemp(loopMark)
 			if err != nil {
 				return rollbackCopy(err)
 			}
@@ -519,12 +512,12 @@ func preloadDatasheetCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, er
 				return rollbackCopy(err)
 			}
 			if val.IsGCObject() {
-				if err := rawSt.PinTemp(val); err != nil {
+				if err := st.PinTemp(val); err != nil {
 					return rollbackCopy(err)
 				}
 			}
 			err = tbl.SetString(kStr, val)
-			rawSt.UnpinTemp(loopMark)
+			st.UnpinTemp(loopMark)
 			if err != nil {
 				return rollbackCopy(err)
 			}
@@ -604,7 +597,7 @@ func preloadDatasheetCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, er
 		if err != nil {
 			return rollbackMT(err)
 		}
-		if err := rawInit.PinTemp(lnext); err != nil {
+		if err := s.PinTemp(lnext); err != nil {
 			return rollbackMT(err)
 		}
 
@@ -650,7 +643,7 @@ func preloadDatasheetCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, er
 	if err != nil {
 		return nil, err
 	}
-	if err := rawInit.PinTemp(mod.Value()); err != nil {
+	if err := s.PinTemp(mod.Value()); err != nil {
 		return nil, err
 	}
 
@@ -783,12 +776,14 @@ func preloadDatasheetCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, er
 			insertedNew bool
 			changedMT   bool
 		}
-		raw := st.Raw()
-		mark := raw.PinTempMark()
-		defer raw.UnpinTemp(mark)
+		mark := st.PinTempMark()
+		defer func() {
+			st.UnpinTemp(mark)
+			_ = st.ReserveTempRoots(0)
+		}()
 
 		ncVal := nc.Value()
-		if err := raw.PinTemp(args[0], ncVal, pc.Value(), proxyMT.Value()); err != nil {
+		if err := st.PinTemp(args[0], ncVal, pc.Value(), proxyMT.Value()); err != nil {
 			return nil, err
 		}
 
@@ -817,7 +812,7 @@ func preloadDatasheetCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, er
 			if !ok || p.doc != oldDoc {
 				continue
 			}
-			if err := raw.PinTemp(nk, nv, pv2); err != nil {
+			if err := st.PinTemp(nk, nv, pv2); err != nil {
 				return nil, err
 			}
 			if p == rootProxy {
@@ -834,7 +829,7 @@ func preloadDatasheetCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, er
 			})
 		}
 		if !seenRoot && rootProxy.doc == oldDoc {
-			if err := raw.PinTemp(pv); err != nil {
+			if err := st.PinTemp(pv); err != nil {
 				return nil, err
 			}
 			_, valid := dsTableOffset(newDocBytes, rootProxy.index)
@@ -848,24 +843,9 @@ func preloadDatasheetCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, er
 			})
 		}
 
-		// Anchor tempRoots above MoeLua's 8-slot inline fast path before reserving
-		// spare capacity so UnpinTemp(hm) keeps the spilled backing active through
-		// rollback/commit even when updating a single table; Phase 3 still checks errors.
-		for raw.PinTempMark() <= 8 {
-			if err := raw.PinTemp(ncVal); err != nil {
-				return nil, err
-			}
-		}
-		reserveHeadroom := func() error {
-			hm := raw.PinTempMark()
-			if err := raw.PinTemp(ncVal, ncVal, ncVal, ncVal, ncVal, ncVal); err != nil {
-				raw.UnpinTemp(hm)
-				return err
-			}
-			raw.UnpinTemp(hm)
-			return nil
-		}
-		if err := reserveHeadroom(); err != nil {
+		// Reserve spare temp-root headroom before mutations so rollback and Phase 3
+		// clearLuaTable do not trigger temp-root backing allocation; Phase 3 still checks errors.
+		if err := st.ReserveTempRoots(6); err != nil {
 			return nil, err
 		}
 
@@ -892,7 +872,7 @@ func preloadDatasheetCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, er
 			}
 			prevVal := nc.GetString(t.newKeyStr)
 			if prevVal.IsGCObject() {
-				if err := raw.PinTemp(prevVal); err != nil {
+				if err := st.PinTemp(prevVal); err != nil {
 					rollbackAll()
 					return nil, err
 				}
@@ -903,7 +883,7 @@ func preloadDatasheetCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, er
 				rollbackAll()
 				return nil, err
 			}
-			if err := raw.PinTemp(nkVal); err != nil {
+			if err := st.PinTemp(nkVal); err != nil {
 				rollbackAll()
 				return nil, err
 			}
@@ -914,7 +894,7 @@ func preloadDatasheetCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, er
 			}
 			t.insertedNew = true
 		}
-		if err := reserveHeadroom(); err != nil {
+		if err := st.ReserveTempRoots(6); err != nil {
 			rollbackAll()
 			return nil, err
 		}
@@ -934,7 +914,7 @@ func preloadDatasheetCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, er
 			}
 			t.changedMT = true
 		}
-		if err := reserveHeadroom(); err != nil {
+		if err := st.ReserveTempRoots(6); err != nil {
 			rollbackAll()
 			return nil, err
 		}
