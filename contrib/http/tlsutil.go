@@ -17,16 +17,16 @@ type tlsOpts struct {
 	insecureSkipVerify    bool
 	hasInsecureSkipVerify bool
 	caFile                string
-	caPEM              string
-	certFile           string
-	keyFile            string
-	certPEM            string
-	keyPEM             string
-	clientCAFile       string
-	clientCAPEM        string
-	clientAuth         string
-	serverName         string
-	minVersion         string
+	caPEM                 string
+	certFile              string
+	keyFile               string
+	certPEM               string
+	keyPEM                string
+	clientCAFile          string
+	clientCAPEM           string
+	clientAuth            string
+	serverName            string
+	minVersion            string
 }
 
 func readNodeFile(node *runtime.Node, path string) ([]byte, error) {

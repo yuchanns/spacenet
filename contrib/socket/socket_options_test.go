@@ -2,6 +2,7 @@ package socket_test
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -111,7 +112,7 @@ end)
 
 	var want bytes.Buffer
 	for i := 1; i <= 100; i++ {
-		want.WriteString(strings.Repeat("0", 4-len(itoa(i))) + itoa(i) + "|")
+		fmt.Fprintf(&want, "%04d|", i)
 	}
 	select {
 	case got := <-burstCh:
@@ -121,20 +122,6 @@ end)
 	case <-time.After(5 * time.Second):
 		t.Fatal("timeout waiting for coalesced burst data")
 	}
-}
-
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	var b [16]byte
-	i := len(b)
-	for n > 0 {
-		i--
-		b[i] = byte('0' + n%10)
-		n /= 10
-	}
-	return string(b[i:])
 }
 
 func TestUpstreamTestSocketClose(t *testing.T) {

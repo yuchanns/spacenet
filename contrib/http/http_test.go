@@ -1016,18 +1016,21 @@ spacenet.start(function()
 		end
 	end, { stream_request_body = true }))
 
-	-- Verify <close> on Server and WebSocket discards error argument on error unwind.
-	local ok_srv_unwind = pcall(function()
+	-- Verify <close> on Server and WebSocket discards error argument on error unwind
+	-- and preserves the original error rather than masking it with a secondary __close error.
+	local ok_srv_unwind, err_srv_unwind = pcall(function()
 		local tmp_srv <close> = assert(http.listen("127.0.0.1:0", function() return 200, "x" end))
-		error("unwind-server")
+		error("unwind-server", 0)
 	end)
-	assert(not ok_srv_unwind)
+	assert(not ok_srv_unwind and err_srv_unwind == "unwind-server",
+		"expected original unwind-server error, got: " .. tostring(err_srv_unwind))
 
-	local ok_ws_unwind = pcall(function()
+	local ok_ws_unwind, err_ws_unwind = pcall(function()
 		local ws <close> = assert(http.ws.connect("ws://" .. srv:addr() .. "/ws", { subprotocols = { "app.v1" } }))
-		error("unwind-ws")
+		error("unwind-ws", 0)
 	end)
-	assert(not ok_ws_unwind)
+	assert(not ok_ws_unwind and err_ws_unwind == "unwind-ws",
+		"expected original unwind-ws error, got: " .. tostring(err_ws_unwind))
 
 	spacenet.error("EDGE_ADDR=" .. srv:addr())
 	spacenet.dispatch("lua", function(_, _, cmd)
@@ -1377,4 +1380,152 @@ end)
 		t.Fatal(err)
 	}
 	waitLog(t, logs, "BASE_CLIENT_AUTH_PRESERVED_OK", 10*time.Second)
+}
+
+func TestStreamAbortOnCloseAndConcurrentReadCleanup(t *testing.T) {
+	customFS := fstest.MapFS{
+		"service/main.lua": &fstest.MapFile{Data: []byte(`
+local spacenet = require "spacenet"
+local http = require "spacenet.http"
+
+spacenet.start(function()
+	-- 1. Forced server shutdown timeout aborting active SSE MUST fire on_close exactly once
+	-- and set is_closed(); graceful res:close() and upgraded WS MUST NOT fire on_close.
+	local sse_on_close_count = 0
+	local sse_is_closed = false
+	local sse_started = false
+	local graceful_on_close_count = 0
+	local ws_on_close_count = 0
+
+	local srv1 = assert(http.listen("127.0.0.1:0", function(req, res)
+		if req.path == "/graceful" then
+			res:on_close(function()
+				graceful_on_close_count = graceful_on_close_count + 1
+			end)
+			assert(res:sse_start())
+			assert(res:write("ok"))
+			assert(res:close())
+			return
+		elseif req.path == "/ws" then
+			res:on_close(function()
+				ws_on_close_count = ws_on_close_count + 1
+			end)
+			local ws = assert(res:upgrade())
+			ws:send("hi", false)
+			ws:receive(2000)
+			return
+		end
+		res:on_close(function()
+			sse_on_close_count = sse_on_close_count + 1
+		end)
+		assert(res:sse_start())
+		assert(res:sse_event("open", "1"))
+		sse_started = true
+		-- Park handler without writing until forced server shutdown aborts the exchange.
+		for _ = 1, 200 do
+			if res:is_closed() then
+				sse_is_closed = true
+				break
+			end
+			spacenet.sleep(2)
+		end
+	end))
+
+	local rg = assert(http.get("http://" .. srv1:addr() .. "/graceful"))
+	assert(rg.status == 200 and rg.body == "ok")
+	local ws_chk = assert(http.ws.connect("ws://" .. srv1:addr() .. "/ws"))
+	assert(ws_chk:receive(2000) == "hi")
+
+	local st1 = assert(http.get("http://" .. srv1:addr() .. "/sse", { stream = true }))
+	local first_chunk = assert(st1:read(1024))
+	assert(first_chunk:find("event: open", 1, true), "unexpected first SSE chunk: " .. tostring(first_chunk))
+	while not sse_started do
+		spacenet.sleep(1)
+	end
+	-- Shutdown with a short timeout so Shutdown expires and calls abortExchanges + Close.
+	local ok_close = srv1:close(50)
+	assert(not ok_close, "expected shutdown timeout error on active SSE stream")
+	-- Drain client side until EOF/error.
+	st1:read(1024)
+	st1:close()
+	ws_chk:close_now()
+
+	for _ = 1, 100 do
+		if sse_on_close_count > 0 and sse_is_closed then
+			break
+		end
+		spacenet.sleep(2)
+	end
+	spacenet.sleep(5)
+	assert(sse_on_close_count == 1, "expected SSE on_close count 1, got " .. tostring(sse_on_close_count))
+	assert(sse_is_closed, "SSE res:is_closed() remained false after forced shutdown abort")
+	assert(graceful_on_close_count == 0, "graceful res:close() must not fire on_close, got " .. tostring(graceful_on_close_count))
+	assert(ws_on_close_count == 0, "upgraded WS must not fire HTTP res:on_close, got " .. tostring(ws_on_close_count))
+
+	-- 2. Rejected concurrent client StreamResponse:read must NOT mark _closed or skip close cleanup.
+	local server_saw_client_close = false
+	local srv2 = assert(http.listen("127.0.0.1:0", function(req, res)
+		res:on_close(function()
+			server_saw_client_close = true
+		end)
+		assert(res:sse_start())
+		assert(res:sse_event("first", "hello"))
+		-- Hold stream open without writing so client read #1 blocks, then wait for client close.
+		for _ = 1, 200 do
+			if res:is_closed() then
+				break
+			end
+			spacenet.sleep(2)
+		end
+	end))
+
+	local st2 = assert(http.get("http://" .. srv2:addr() .. "/hold", { stream = true }))
+	local c1 = assert(st2:read(1024))
+	assert(c1:find("event: first", 1, true))
+
+	local read1_done = false
+	spacenet.fork(function()
+		st2:read(1024)
+		read1_done = true
+	end)
+	-- Let read #1 enter Go body.Read(), then issue a concurrent read #2 which must be rejected.
+	spacenet.sleep(3)
+	local c2, err2 = st2:read(1024)
+	assert(c2 == nil and err2 == "concurrent read on response stream", "expected concurrent read err, got: " .. tostring(err2))
+
+	-- Because read #2 was rejected synchronously, st2 MUST NOT be marked closed yet;
+	-- explicit st2:close() MUST close the underlying HTTP body so both read #1 and server unwind!
+	st2:close()
+	for _ = 1, 100 do
+		if read1_done and server_saw_client_close then
+			break
+		end
+		spacenet.sleep(2)
+	end
+	assert(read1_done, "blocked read #1 did not unblock after st2:close() following concurrent read rejection")
+	assert(server_saw_client_close, "server did not see client disconnect after st2:close() following concurrent read rejection")
+
+	assert(srv2:close(1000))
+	spacenet.error("STREAM_CLEANUP_REGRESSION_OK")
+	spacenet.exit()
+end)
+`)},
+	}
+
+	logs := &syncBuf{}
+	node, err := spacenet.New(
+		spacenet.WithThreads(4),
+		spacenet.WithLogOutput(logs),
+		spacenet.WithContrib(sphttp.New()),
+		spacenet.WithFS(customFS),
+		spacenet.WithStart("main"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.Close()
+	if err := node.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitLog(t, logs, "STREAM_CLEANUP_REGRESSION_OK", 15*time.Second)
 }

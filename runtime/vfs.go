@@ -81,7 +81,12 @@ func (l *LayeredFS) Exists(name string) bool {
 func (l *LayeredFS) ReadFile(name string) ([]byte, string, error) {
 	if !l.disableOSFS {
 		osPath := l.resolveOSPath(name)
-		if fi, err := os.Stat(osPath); err == nil && !fi.IsDir() {
+		fi, err := os.Stat(osPath)
+		if err != nil {
+			if !errors.Is(err, fs.ErrNotExist) {
+				return nil, "", fmt.Errorf("cannot open %s: %w", name, err)
+			}
+		} else if !fi.IsDir() {
 			data, rerr := os.ReadFile(osPath)
 			if rerr == nil {
 				return data, name, nil
@@ -94,14 +99,22 @@ func (l *LayeredFS) ReadFile(name string) ([]byte, string, error) {
 	vpath := normalizeVFSPath(name)
 	if vpath != "." && vpath != "" && !strings.HasPrefix(vpath, "..") {
 		for _, layer := range l.layers {
-			if fi, err := fs.Stat(layer, vpath); err == nil && !fi.IsDir() {
-				data, rerr := fs.ReadFile(layer, vpath)
-				if rerr == nil {
-					return data, name, nil
+			fi, err := fs.Stat(layer, vpath)
+			if err != nil {
+				if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, fs.ErrInvalid) {
+					return nil, "", fmt.Errorf("cannot open %s: %w", name, err)
 				}
-				if !errors.Is(rerr, fs.ErrNotExist) {
-					return nil, "", fmt.Errorf("cannot open %s: %w", name, rerr)
-				}
+				continue
+			}
+			if fi.IsDir() {
+				continue
+			}
+			data, rerr := fs.ReadFile(layer, vpath)
+			if rerr == nil {
+				return data, name, nil
+			}
+			if !errors.Is(rerr, fs.ErrNotExist) {
+				return nil, "", fmt.Errorf("cannot open %s: %w", name, rerr)
 			}
 		}
 	}

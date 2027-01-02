@@ -40,10 +40,10 @@ const (
 type Option func(*contribConfig)
 
 type contribConfig struct {
-	baseTLS       *tls.Config
-	httpClient    *stdhttp.Client
-	maxBodyBytes  int64
-	maxBodySet    bool
+	baseTLS      *tls.Config
+	httpClient   *stdhttp.Client
+	maxBodyBytes int64
+	maxBodySet   bool
 }
 
 // WithBaseTLSConfig sets a base *tls.Config cloned for outbound HTTP/WebSocket
@@ -125,9 +125,10 @@ type httpManager struct {
 	defaultTransport    *stdhttp.Transport
 	defaultMaxBodyBytes int64
 
-	nextID    atomic.Uint64
-	closeCh   chan struct{}
-	closeOnce sync.Once
+	nextID      atomic.Uint64
+	closeCtx    context.Context
+	closeCancel context.CancelFunc
+	closeOnce   sync.Once
 
 	mu          sync.Mutex
 	closed      bool
@@ -182,13 +183,15 @@ func newHTTPManager(node *runtime.Node, baseTLS *tls.Config, customClient *stdht
 		}
 	}
 
+	closeCtx, closeCancel := context.WithCancel(context.Background())
 	return &httpManager{
 		node:                node,
 		baseTLS:             baseTLS,
 		defaultClient:       client,
 		defaultTransport:    tr,
 		defaultMaxBodyBytes: maxBody,
-		closeCh:             make(chan struct{}),
+		closeCtx:            closeCtx,
+		closeCancel:         closeCancel,
 		servers:             make(map[uint64]*httpServer),
 		exchanges:           make(map[uint64]*httpExchange),
 		respStreams:         make(map[uint64]*httpRespStream),
@@ -201,19 +204,14 @@ func (m *httpManager) allocID() uint64 {
 }
 
 func (m *httpManager) isClosed() bool {
-	select {
-	case <-m.closeCh:
-		return true
-	default:
-		return false
-	}
+	return m.closeCtx.Err() != nil
 }
 
 func (m *httpManager) Close() error {
 	m.closeOnce.Do(func() {
 		m.mu.Lock()
 		m.closed = true
-		close(m.closeCh)
+		m.closeCancel()
 
 		servers := make([]*httpServer, 0, len(m.servers))
 		for _, srv := range m.servers {

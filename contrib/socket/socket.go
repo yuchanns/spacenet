@@ -577,6 +577,8 @@ func (e *sockEntry) enqueueWrite(m *manager, item writeItem, low bool) bool {
 }
 
 func (e *sockEntry) writerLoop(m *manager) {
+	var batchBacking [][]byte
+	var batchBufs net.Buffers
 	for {
 		e.mu.Lock()
 		for !e.closed && !e.errored {
@@ -624,9 +626,8 @@ func (e *sockEntry) writerLoop(m *manager) {
 			return
 		}
 		var item writeItem
-		var bufsArr [64][]byte
-		bufs := net.Buffers(bufsArr[:0])
 		var batchBytes int64
+		batched := false
 		if e.kind == kindUDP {
 			if it, ok := e.highQ.pop(); ok {
 				item = it
@@ -639,13 +640,22 @@ func (e *sockEntry) writerLoop(m *manager) {
 			if q.len() == 0 {
 				q = &e.lowQ
 			}
-			for len(bufs) < len(bufsArr) {
-				it, ok := q.pop()
-				if !ok {
-					break
+			item, _ = q.pop()
+			batchBytes = int64(len(item.data))
+			if q.len() > 0 {
+				if batchBacking == nil {
+					batchBacking = make([][]byte, 0, 64)
 				}
-				bufs = append(bufs, it.data)
-				batchBytes += int64(len(it.data))
+				batchBacking = append(batchBacking[:0], item.data)
+				for len(batchBacking) < cap(batchBacking) {
+					it, ok := q.pop()
+					if !ok {
+						break
+					}
+					batchBacking = append(batchBacking, it.data)
+					batchBytes += int64(len(it.data))
+				}
+				batched = true
 			}
 		}
 		e.writing = true
@@ -669,12 +679,16 @@ func (e *sockEntry) writerLoop(m *manager) {
 			if m.opts.writeTimeout > 0 {
 				_ = conn.SetWriteDeadline(time.Now().Add(m.opts.writeTimeout))
 			}
-			if len(bufs) == 1 {
+			if !batched {
 				var nw int
-				nw, err = conn.Write(bufs[0])
+				nw, err = conn.Write(item.data)
 				n = int64(nw)
 			} else {
-				n, err = bufs.WriteTo(conn)
+				batchBufs = net.Buffers(batchBacking)
+				n, err = batchBufs.WriteTo(conn)
+				clear(batchBacking)
+				batchBacking = batchBacking[:0]
+				batchBufs = nil
 			}
 		} else {
 			err = errors.New("socket not connected")

@@ -95,7 +95,7 @@ func (m *httpManager) registerWS(conn *websocket.Conn, owner uint32, srv *httpSe
 	}
 
 	lifeCtx, lifeCancel := context.WithCancel(actorCtx)
-	stopClose := context.AfterFunc(m.closeChContext(), lifeCancel)
+	stopClose := context.AfterFunc(m.closeCtx, lifeCancel)
 
 	ws := &wsConn{
 		id:          m.allocID(),
@@ -552,7 +552,7 @@ func (m *httpManager) lWSConnect(s *moelua.State, args []moelua.Value) ([]moelua
 
 	go func() {
 		ctx, cancel := context.WithCancel(actorCtx)
-		stopClose := context.AfterFunc(m.closeChContext(), cancel)
+		stopClose := context.AfterFunc(m.closeCtx, cancel)
 		defer stopClose()
 		defer cancel()
 		if timeoutMs > 0 {
@@ -610,7 +610,9 @@ func (m *httpManager) lWSConnect(s *moelua.State, args []moelua.Value) ([]moelua
 			if resp != nil {
 				var snippet []byte
 				if resp.Body != nil {
-					snippet, _ = io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+					// coder/websocket.Dial already exposes a bounded body prefix (first 1024 bytes in v1.8.15)
+					// on non-101 handshake rejections; read it verbatim without imposing a misleading extra cap.
+					snippet, _ = io.ReadAll(resp.Body)
 					_ = resp.Body.Close()
 				}
 				respInfo = &clientResponse{

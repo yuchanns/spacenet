@@ -559,7 +559,7 @@ func (srv *httpServer) ServeHTTP(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 					ws.closeNow()
 				case <-srv.actorCtx.Done():
 					ws.closeNow()
-				case <-srv.mgr.closeCh:
+				case <-srv.mgr.closeCtx.Done():
 					ws.closeNow()
 				}
 				return
@@ -587,6 +587,10 @@ func (srv *httpServer) ServeHTTP(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 					}
 					headersSent = true
 				}
+				srv.mgr.pushEvent(srv.owner, &httpEvent{
+					kind:       evExchangeClosed,
+					exchangeID: ex.id,
+				})
 				for _, rest := range cmds[i+1:] {
 					if rest.opID != 0 {
 						srv.mgr.pushOpResult(srv.owner, rest.opID, false, nil, "http exchange aborted", nil)
@@ -609,10 +613,14 @@ func (srv *httpServer) ServeHTTP(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 				stdhttp.Error(w, "service unavailable", stdhttp.StatusServiceUnavailable)
 			}
 			return
-		case <-srv.mgr.closeCh:
+		case <-srv.mgr.closeCtx.Done():
 			if !headersSent {
 				stdhttp.Error(w, "server closed", stdhttp.StatusServiceUnavailable)
 			}
+			srv.mgr.pushEvent(srv.owner, &httpEvent{
+				kind:       evExchangeClosed,
+				exchangeID: ex.id,
+			})
 			return
 		}
 	}
@@ -632,12 +640,6 @@ func (m *httpManager) getServer(id uint64) *httpServer {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.servers[id]
-}
-
-func (m *httpManager) removeServer(id uint64) {
-	m.mu.Lock()
-	delete(m.servers, id)
-	m.mu.Unlock()
 }
 
 func (m *httpManager) addExchange(ex *httpExchange) bool {
@@ -775,7 +777,7 @@ func (m *httpManager) lListen(s *moelua.State, args []moelua.Value) ([]moelua.Va
 		select {
 		case <-srv.actorCtx.Done():
 			srv.closeImmediate()
-		case <-m.closeCh:
+		case <-m.closeCtx.Done():
 			srv.closeImmediate()
 		case <-srv.closedCh:
 		}

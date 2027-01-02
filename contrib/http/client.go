@@ -25,12 +25,12 @@ type clientResponse struct {
 }
 
 type httpRespStream struct {
-	id         uint64
-	owner      uint32
-	body       io.ReadCloser
-	cancel     context.CancelFunc
-	onClose    func()
-	maxBytes   int64
+	id       uint64
+	owner    uint32
+	body     io.ReadCloser
+	cancel   context.CancelFunc
+	onClose  func()
+	maxBytes int64
 
 	mu        sync.Mutex
 	closed    bool
@@ -269,7 +269,7 @@ func (m *httpManager) lRequest(s *moelua.State, args []moelua.Value) ([]moelua.V
 
 	go func() {
 		ctx, cancel := context.WithCancel(actorCtx)
-		stopClose := context.AfterFunc(m.closeChContext(), cancel)
+		stopClose := context.AfterFunc(m.closeCtx, cancel)
 		if timeoutMs > 0 {
 			var tCancel context.CancelFunc
 			ctx, tCancel = context.WithTimeout(ctx, time.Duration(timeoutMs)*time.Millisecond)
@@ -389,26 +389,6 @@ type tlsConfigWrapper struct {
 	client *stdhttp.Client
 	tr     *stdhttp.Transport
 }
-
-func (m *httpManager) closeChContext() context.Context {
-	return &chanContext{ch: m.closeCh}
-}
-
-type chanContext struct {
-	ch <-chan struct{}
-}
-
-func (c *chanContext) Deadline() (time.Time, bool) { return time.Time{}, false }
-func (c *chanContext) Done() <-chan struct{}       { return c.ch }
-func (c *chanContext) Err() error {
-	select {
-	case <-c.ch:
-		return context.Canceled
-	default:
-		return nil
-	}
-}
-func (c *chanContext) Value(any) any { return nil }
 
 // lRespRead(stream_id, op_id, max_bytes) reads one chunk from a streaming HTTP response body.
 func (m *httpManager) lRespRead(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
