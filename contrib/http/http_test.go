@@ -2013,3 +2013,141 @@ end)
 		})
 	}
 }
+
+func TestPausedConsumerKillthreadAbort(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		proto string
+		mode  string
+	}{
+		{name: "h2c_sse", proto: "h2c", mode: "sse"},
+		{name: "http1_sse", proto: "http1", mode: "sse"},
+		{name: "h2c_send", proto: "h2c", mode: "send"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handlerBody := `
+	assert(res:sse_start())
+	local chunk = string.rep("x", 32768)
+	for i = 1, 512 do
+		if not res:sse_event("chunk", chunk, i) then break end
+		writes = i
+	end`
+			wantCT := "text/event-stream"
+			if tc.mode == "send" {
+				handlerBody = `
+	writes = 1
+	assert(res:send(200, string.rep("a", 131072), { ["Content-Type"] = "application/octet-stream" }))`
+				wantCT = "application/octet-stream"
+			}
+			customFS := fstest.MapFS{
+				"service/main.lua": &fstest.MapFile{Data: []byte(`
+local sn <const> = require "spacenet.manager"
+local http <const> = require "spacenet.http"
+
+sn.start(function()
+	local co, callbacks, writes, finished = nil, 0, 0, false
+	local srv = assert(http.listen("127.0.0.1:0", function(req, res)
+		if req.path == "/ok" then return "online" end
+		co = coroutine.running()
+		res:on_close(function() callbacks = callbacks + 1 end)
+` + handlerBody + `
+		finished = true
+	end, { h2c = true }))
+	sn.dispatch("lua", function(_, _, key)
+		if key == "addr" then sn.retpack(srv:addr())
+		elseif key == "stats" then sn.retpack(writes, callbacks, finished)
+		elseif key == "kill" then sn.retpack(sn.killthread(co) == co)
+		elseif key == "stop" then sn.retpack(srv:close(500)) end
+	end)
+	sn.register(".bp")
+	sn.error("BP_READY")
+end)
+`)},
+			}
+
+			logs := &syncBuf{}
+			node, err := spacenet.New(
+				spacenet.WithThreads(3),
+				spacenet.WithLogOutput(logs),
+				spacenet.WithContrib(sphttp.New()),
+				spacenet.WithFS(customFS),
+				spacenet.WithStart("main"),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer node.Close()
+			if err := node.Start(); err != nil {
+				t.Fatal(err)
+			}
+			waitLog(t, logs, "BP_READY", 10*time.Second)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			call := func(key string) []any {
+				v, err := node.Call(ctx, ".bp", key)
+				if err != nil {
+					t.Fatalf("call %s: %v", key, err)
+				}
+				return v
+			}
+
+			addr := "http://" + call("addr")[0].(string)
+			var protos stdhttp.Protocols
+			if tc.proto == "h2c" {
+				protos.SetUnencryptedHTTP2(true)
+			} else {
+				protos.SetHTTP1(true)
+			}
+			tr := &stdhttp.Transport{
+				Protocols: &protos,
+				HTTP2:     &stdhttp.HTTP2Config{MaxReceiveBufferPerStream: 65536},
+			}
+			defer tr.CloseIdleConnections()
+			client := &stdhttp.Client{Timeout: 8 * time.Second, Transport: tr}
+
+			st, err := client.Get(addr + "/stream")
+			if err != nil {
+				t.Fatalf("GET /stream: %v", err)
+			}
+			defer st.Body.Close()
+			if !strings.HasPrefix(st.Header.Get("Content-Type"), wantCT) {
+				t.Fatalf("Content-Type = %q, want prefix %q", st.Header.Get("Content-Type"), wantCT)
+			}
+			prev := call("stats")
+			for i := 0; i < 20; i++ {
+				time.Sleep(50 * time.Millisecond)
+				cur := call("stats")
+				if cur[0] == prev[0] && cur[0] != int64(0) {
+					break
+				}
+				prev = cur
+			}
+			if prev[2] != false || prev[0] == int64(0) {
+				t.Fatalf("producer did not block under backpressure: %+v", prev)
+			}
+			if killed := call("kill"); killed[0] != true {
+				t.Fatalf("killthread failed: %+v", killed)
+			}
+			time.Sleep(250 * time.Millisecond)
+
+			okResp, err := client.Get(addr + "/ok")
+			if err != nil {
+				t.Fatalf("GET /ok: %v", err)
+			}
+			body, err := io.ReadAll(okResp.Body)
+			_ = okResp.Body.Close()
+			if err != nil || string(body) != "online" {
+				t.Fatalf("GET /ok = %q err=%v", string(body), err)
+			}
+			stopRes := call("stop")
+			if stopRes[0] != true {
+				t.Fatalf("srv:close(500) failed after aborting backpressured write: %+v", stopRes)
+			}
+			stats := call("stats")
+			if stats[1] != int64(1) {
+				t.Fatalf("expected 1 on_close callback, got %+v", stats)
+			}
+		})
+	}
+}

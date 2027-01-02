@@ -265,24 +265,31 @@ type httpExchange struct {
 	owner    uint32
 	actorCtx context.Context
 
-	mu         sync.Mutex
-	closed     bool
-	queue      []exchangeCmd
-	notifyCh   chan struct{}
-	reqBody    io.Reader
-	reqReading bool
-	reqEOF     bool
-	reqErr     error
-	reqReadWG  sync.WaitGroup
+	mu          sync.Mutex
+	closed      bool
+	aborted     bool
+	abortStatus int
+	abortMsg    string
+	writing     bool
+	rc          *stdhttp.ResponseController
+	abortWG     sync.WaitGroup
+	queue       []exchangeCmd
+	notifyCh    chan struct{}
+	reqBody     io.Reader
+	reqReading  bool
+	reqEOF      bool
+	reqErr      error
+	reqReadWG   sync.WaitGroup
 }
 
-func newHTTPExchange(mgr *httpManager, srv *httpServer, reqBody io.Reader) *httpExchange {
+func newHTTPExchange(mgr *httpManager, srv *httpServer, reqBody io.Reader, rc *stdhttp.ResponseController) *httpExchange {
 	return &httpExchange{
 		id:       mgr.allocID(),
 		mgr:      mgr,
 		serverID: srv.id,
 		owner:    srv.owner,
 		actorCtx: srv.actorCtx,
+		rc:       rc,
 		notifyCh: make(chan struct{}, 1),
 		reqBody:  reqBody,
 		reqEOF:   reqBody == nil,
@@ -291,7 +298,7 @@ func newHTTPExchange(mgr *httpManager, srv *httpServer, reqBody io.Reader) *http
 
 func (ex *httpExchange) enqueue(cmd exchangeCmd) bool {
 	ex.mu.Lock()
-	if ex.closed {
+	if ex.closed || ex.aborted {
 		ex.mu.Unlock()
 		return false
 	}
@@ -305,11 +312,58 @@ func (ex *httpExchange) enqueue(cmd exchangeCmd) bool {
 }
 
 func (ex *httpExchange) abort(status int, msg string) {
-	ex.enqueue(exchangeCmd{
-		kind:   cmdResAbort,
-		status: status,
-		body:   []byte(msg),
-	})
+	ex.mu.Lock()
+	if ex.closed {
+		ex.mu.Unlock()
+		return
+	}
+	if !ex.aborted {
+		ex.aborted = true
+		ex.abortStatus = status
+		ex.abortMsg = msg
+	}
+	var interruptRC *stdhttp.ResponseController
+	if ex.writing && ex.rc != nil {
+		interruptRC = ex.rc
+		ex.abortWG.Add(1)
+	}
+	ex.mu.Unlock()
+
+	if interruptRC != nil {
+		// Unblock any in-flight Write/Flush without holding ex.mu. abortWG ensures
+		// ServeHTTP cannot return (or recycle ResponseWriter) until SetWriteDeadline finishes.
+		_ = interruptRC.SetWriteDeadline(time.Unix(1, 0))
+		ex.abortWG.Done()
+	}
+
+	select {
+	case ex.notifyCh <- struct{}{}:
+	default:
+	}
+}
+
+func (ex *httpExchange) abortInfo() (bool, int, string) {
+	ex.mu.Lock()
+	aborted, status, msg := ex.aborted, ex.abortStatus, ex.abortMsg
+	ex.mu.Unlock()
+	return aborted, status, msg
+}
+
+func (ex *httpExchange) beginWrite() bool {
+	ex.mu.Lock()
+	if ex.aborted {
+		ex.mu.Unlock()
+		return false
+	}
+	ex.writing = true
+	ex.mu.Unlock()
+	return true
+}
+
+func (ex *httpExchange) endWrite() {
+	ex.mu.Lock()
+	ex.writing = false
+	ex.mu.Unlock()
 }
 
 func (ex *httpExchange) popAll() []exchangeCmd {
@@ -338,11 +392,20 @@ func (ex *httpExchange) finish(rc *stdhttp.ResponseController) {
 		_ = rc.SetReadDeadline(time.Now())
 	}
 	ex.reqReadWG.Wait()
+	ex.abortWG.Wait()
 
 	ex.mgr.removeExchange(ex.id)
 	for _, cmd := range rem {
 		if cmd.opID != 0 {
 			ex.mgr.pushOpResult(ex.owner, cmd.opID, false, nil, "http exchange closed", nil)
+		}
+	}
+}
+
+func failExchangeOps(mgr *httpManager, owner uint32, cmds []exchangeCmd, reason string) {
+	for _, cmd := range cmds {
+		if cmd.opID != 0 {
+			mgr.pushOpResult(owner, cmd.opID, false, nil, reason, nil)
 		}
 	}
 }
@@ -411,7 +474,7 @@ func (srv *httpServer) ServeHTTP(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 		// req:read() and res:write() never race on response writer flags.
 		_ = rc.EnableFullDuplex()
 	}
-	ex := newHTTPExchange(srv.mgr, srv, reqBodyReader)
+	ex := newHTTPExchange(srv.mgr, srv, reqBodyReader, rc)
 	if !srv.mgr.addExchange(ex) {
 		stdhttp.Error(w, "server closed", stdhttp.StatusServiceUnavailable)
 		return
@@ -431,9 +494,31 @@ func (srv *httpServer) ServeHTTP(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 	headersSent := false
 	streaming := false
 
+	handleAbort := func(status int, msg string, pending []exchangeCmd) {
+		if !headersSent {
+			if status >= 100 && status <= 599 {
+				stdhttp.Error(w, msg, status)
+			}
+			headersSent = true
+		}
+		srv.mgr.pushEvent(srv.owner, &httpEvent{
+			kind:       evExchangeClosed,
+			exchangeID: ex.id,
+		})
+		failExchangeOps(srv.mgr, srv.owner, pending, "http exchange aborted")
+	}
+
 	for {
 		cmds := ex.popAll()
+		if aborted, status, msg := ex.abortInfo(); aborted {
+			handleAbort(status, msg, cmds)
+			return
+		}
 		for i, cmd := range cmds {
+			if aborted, status, msg := ex.abortInfo(); aborted {
+				handleAbort(status, msg, cmds[i:])
+				return
+			}
 			switch cmd.kind {
 			case cmdResSend:
 				if headersSent {
@@ -446,6 +531,11 @@ func (srv *httpServer) ServeHTTP(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 				if status < 100 || status > 599 {
 					status = stdhttp.StatusOK
 				}
+				if !ex.beginWrite() {
+					_, aStatus, aMsg := ex.abortInfo()
+					handleAbort(aStatus, aMsg, cmds[i:])
+					return
+				}
 				applyHeaders(w.Header(), cmd.headers)
 				w.WriteHeader(status)
 				headersSent = true
@@ -453,6 +543,7 @@ func (srv *httpServer) ServeHTTP(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 				if len(cmd.body) > 0 {
 					_, werr = w.Write(cmd.body)
 				}
+				ex.endWrite()
 				if cmd.opID != 0 {
 					if werr != nil {
 						srv.mgr.pushOpResult(srv.owner, cmd.opID, false, nil, werr.Error(), nil)
@@ -460,12 +551,7 @@ func (srv *httpServer) ServeHTTP(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 						srv.mgr.pushOpResult(srv.owner, cmd.opID, true, nil, "", nil)
 					}
 				}
-				// Reply error to any trailing commands queued after send.
-				for _, rest := range cmds[i+1:] {
-					if rest.opID != 0 {
-						srv.mgr.pushOpResult(srv.owner, rest.opID, false, nil, "http exchange closed", nil)
-					}
-				}
+				failExchangeOps(srv.mgr, srv.owner, cmds[i+1:], "http exchange closed")
 				return
 
 			case cmdResStreamStart:
@@ -479,10 +565,30 @@ func (srv *httpServer) ServeHTTP(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 				if status < 100 || status > 599 {
 					status = stdhttp.StatusOK
 				}
+				if !ex.beginWrite() {
+					_, aStatus, aMsg := ex.abortInfo()
+					handleAbort(aStatus, aMsg, cmds[i:])
+					return
+				}
 				applyHeaders(w.Header(), cmd.headers)
 				w.WriteHeader(status)
-				_ = rc.Flush()
+				ferr := rc.Flush()
+				ex.endWrite()
+				if errors.Is(ferr, stdhttp.ErrNotSupported) {
+					ferr = nil
+				}
 				headersSent = true
+				if ferr != nil {
+					srv.mgr.pushEvent(srv.owner, &httpEvent{
+						kind:       evExchangeClosed,
+						exchangeID: ex.id,
+					})
+					if cmd.opID != 0 {
+						srv.mgr.pushOpResult(srv.owner, cmd.opID, false, nil, ferr.Error(), nil)
+					}
+					failExchangeOps(srv.mgr, srv.owner, cmds[i+1:], "http exchange closed")
+					return
+				}
 				streaming = true
 				if cmd.opID != 0 {
 					srv.mgr.pushOpResult(srv.owner, cmd.opID, true, nil, "", nil)
@@ -495,6 +601,11 @@ func (srv *httpServer) ServeHTTP(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 					}
 					continue
 				}
+				if !ex.beginWrite() {
+					_, aStatus, aMsg := ex.abortInfo()
+					handleAbort(aStatus, aMsg, cmds[i:])
+					return
+				}
 				var werr error
 				if len(cmd.body) > 0 {
 					_, werr = w.Write(cmd.body)
@@ -505,6 +616,7 @@ func (srv *httpServer) ServeHTTP(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 						werr = nil
 					}
 				}
+				ex.endWrite()
 				if werr != nil {
 					srv.mgr.pushEvent(srv.owner, &httpEvent{
 						kind:       evExchangeClosed,
@@ -513,11 +625,7 @@ func (srv *httpServer) ServeHTTP(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 					if cmd.opID != 0 {
 						srv.mgr.pushOpResult(srv.owner, cmd.opID, false, nil, werr.Error(), nil)
 					}
-					for _, rest := range cmds[i+1:] {
-						if rest.opID != 0 {
-							srv.mgr.pushOpResult(srv.owner, rest.opID, false, nil, "http exchange closed", nil)
-						}
-					}
+					failExchangeOps(srv.mgr, srv.owner, cmds[i+1:], "http exchange closed")
 					return
 				}
 				if cmd.opID != 0 {

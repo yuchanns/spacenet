@@ -129,11 +129,11 @@ function Response:__close()
 	local id = self._exchange_id
 	if exchanges[id] then
 		if not self._closed and not self._upgraded then
-			if not self._sent then
+			if self._streaming then
+				driver.res_abort(id, 0, "")
+			else
 				self._sent = true
 				driver.res_abort(id, 503, "service unavailable")
-			else
-				driver.res_abort(id, 0, "")
 			end
 			notify_exchange_closed(id)
 		end
