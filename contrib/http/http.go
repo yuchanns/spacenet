@@ -25,7 +25,7 @@ import (
 const (
 	// PTypeHTTP is the spacenet protocol ID used to deliver asynchronous HTTP
 	// and WebSocket events from Go goroutines to Lua actors.
-	PTypeHTTP uint8 = 14
+	PTypeHTTP uint8 = 240
 
 	extKey                 = "contrib.http.manager"
 	defaultMaxBodyBytes    = 10 << 20 // 10 MiB

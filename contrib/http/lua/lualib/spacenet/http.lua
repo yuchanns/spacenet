@@ -176,7 +176,9 @@ function StreamResponse:close()
 	driver.resp_close(self._stream_id)
 end
 
-StreamResponse.__close = StreamResponse.close
+StreamResponse.__close = function(self)
+	self:close()
+end
 
 function StreamResponse:__gc()
 	if not self._closed and self._stream_id then
@@ -311,7 +313,9 @@ function WebSocket:close_now()
 	driver.ws_close_now(self._id)
 end
 
-WebSocket.__close = WebSocket.close
+WebSocket.__close = function(self)
+	self:close()
+end
 
 function WebSocket:__gc()
 	if not self._closed then
@@ -531,9 +535,10 @@ function Response:upgrade(opts)
 	if self._sent or self._upgraded then
 		return nil, "response already sent"
 	end
+	local merged = merge_headers(self._headers, type(opts) == "table" and opts.headers or nil)
 	local accepted = false
 	local ok, info, err = await_op(function(op_id)
-		local started, imm_err = driver.res_upgrade_ws(self._exchange_id, op_id, opts)
+		local started, imm_err = driver.res_upgrade_ws(self._exchange_id, op_id, opts, merged)
 		if started then
 			accepted = true
 			self._sent = true
@@ -609,7 +614,9 @@ function Server:close(timeout_ms)
 	return true
 end
 
-Server.__close = Server.close
+Server.__close = function(self)
+	self:close()
+end
 
 function Server:__gc()
 	if not self._closed then

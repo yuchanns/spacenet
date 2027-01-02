@@ -7,6 +7,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -23,6 +24,7 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/yuchanns/spacenet"
 	sphttp "github.com/yuchanns/spacenet/contrib/http"
 	"github.com/yuchanns/spacenet/runtime"
@@ -931,4 +933,176 @@ end)
 		time.Sleep(25 * time.Millisecond)
 	}
 	t.Fatalf("listener at %s remained open after owning actor exited", addr)
+}
+
+func TestCodexRegressionEdgeCases(t *testing.T) {
+	pki := generateTestPKI(t)
+
+	customFS := fstest.MapFS{
+		"certs/ca.pem":     &fstest.MapFile{Data: []byte(pki.caPEM)},
+		"certs/server.crt": &fstest.MapFile{Data: []byte(pki.serverCRT)},
+		"certs/server.key": &fstest.MapFile{Data: []byte(pki.serverKEY)},
+		"service/main.lua": &fstest.MapFile{Data: []byte(`
+local spacenet = require "spacenet"
+require "spacenet.manager"
+local http = require "spacenet.http"
+
+spacenet.start(function()
+	-- 1. Base TLS requires mTLS, but per-listener client_auth = "none" overrides it.
+	local tls_srv = assert(http.listen("127.0.0.1:0", function(req, res)
+		return 200, "no-mtls-ok"
+	end, {
+		tls = {
+			cert_file = "certs/server.crt",
+			key_file = "certs/server.key",
+			client_auth = "none",
+		},
+	}))
+	local r_tls = assert(http.get("https://" .. tls_srv:addr() .. "/check", {
+		tls = { ca_file = "certs/ca.pem" },
+	}))
+	assert(r_tls.status == 200 and r_tls.body == "no-mtls-ok", "client_auth=none override failed")
+	assert(tls_srv:close())
+
+	-- 2. Full-duplex HTTP/1.1 streaming + WS handshake header forwarding + <close> error unwind
+	local srv = assert(http.listen("127.0.0.1:0", function(req, res)
+		if req.path == "/duplex" then
+			assert(res:start_stream(200, { ["X-Duplex"] = "1" }))
+			assert(res:write("hdr-sent:"))
+			local parts = {}
+			while true do
+				local chunk, err = req:read(1024)
+				assert(err == nil, "duplex req:read err: " .. tostring(err))
+				if chunk == nil then break end
+				parts[#parts + 1] = chunk
+			end
+			assert(res:write(table.concat(parts)))
+			res:close()
+		elseif req.path == "/ws" then
+			res:header("X-Handshake", "forwarded")
+			local ws, err = res:upgrade({ subprotocols = { "app.v1" } })
+			if not ws then return end
+			local msg, bin = ws:receive(5000)
+			if msg ~= nil then
+				ws:send("ok:" .. msg, bin)
+			end
+			ws:close(1000)
+		end
+	end, { stream_request_body = true }))
+
+	-- Verify <close> on Server and WebSocket discards error argument on error unwind.
+	local ok_srv_unwind = pcall(function()
+		local tmp_srv <close> = assert(http.listen("127.0.0.1:0", function() return 200, "x" end))
+		error("unwind-server")
+	end)
+	assert(not ok_srv_unwind)
+
+	local ok_ws_unwind = pcall(function()
+		local ws <close> = assert(http.ws.connect("ws://" .. srv:addr() .. "/ws", { subprotocols = { "app.v1" } }))
+		error("unwind-ws")
+	end)
+	assert(not ok_ws_unwind)
+
+	spacenet.error("EDGE_ADDR=" .. srv:addr())
+	spacenet.dispatch("lua", function(_, _, cmd)
+		if cmd == "stop" then
+			srv:close()
+			spacenet.ret(spacenet.pack("ok"))
+			spacenet.exit()
+		end
+	end)
+	spacenet.register(".edge_main")
+	spacenet.error("EDGE_READY")
+end)
+`)},
+	}
+
+	logs := &syncBuf{}
+	node, err := spacenet.New(
+		spacenet.WithThreads(4),
+		spacenet.WithLogOutput(logs),
+		spacenet.WithContrib(sphttp.New(sphttp.WithBaseTLSConfig(&tls.Config{
+			MinVersion: tls.VersionTLS12,
+			ClientCAs:  pki.caPool,
+			ClientAuth: tls.RequireAndVerifyClientCert,
+		}))),
+		spacenet.WithFS(customFS),
+		spacenet.WithStart("main"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.Close()
+	if err := node.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitLog(t, logs, "EDGE_READY", 15*time.Second)
+
+	var addr string
+	for _, line := range strings.Split(logs.String(), "\n") {
+		if idx := strings.Index(line, "EDGE_ADDR="); idx >= 0 {
+			addr = strings.TrimSpace(line[idx+len("EDGE_ADDR="):])
+		}
+	}
+	if addr == "" {
+		t.Fatalf("missing EDGE_ADDR:\n%s", logs.String())
+	}
+
+	// Verify WS handshake header forwarding on 101 response.
+	wsCtx, wsCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer wsCancel()
+	conn, wsResp, err := websocket.Dial(wsCtx, "ws://"+addr+"/ws", &websocket.DialOptions{
+		Subprotocols: []string{"app.v1"},
+	})
+	if err != nil {
+		t.Fatalf("ws dial failed: %v", err)
+	}
+	if wsResp.Header.Get("X-Handshake") != "forwarded" {
+		t.Fatalf("X-Handshake = %q, want forwarded", wsResp.Header.Get("X-Handshake"))
+	}
+	_ = conn.Write(wsCtx, websocket.MessageText, []byte("hi"))
+	_, got, err := conn.Read(wsCtx)
+	if err != nil || string(got) != "ok:hi" {
+		t.Fatalf("ws echo = %q err=%v", string(got), err)
+	}
+	_ = conn.Close(websocket.StatusNormalClosure, "")
+
+	// Verify HTTP/1.1 full-duplex: server flushes headers + first chunk before client closes request pipe!
+	pr, pw := io.Pipe()
+	req, _ := stdhttp.NewRequest(stdhttp.MethodPost, "http://"+addr+"/duplex", pr)
+	respCh := make(chan *stdhttp.Response, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		r, e := stdhttp.DefaultClient.Do(req)
+		if e != nil {
+			errCh <- e
+			return
+		}
+		respCh <- r
+	}()
+	var duplexResp *stdhttp.Response
+	select {
+	case duplexResp = <-respCh:
+	case e := <-errCh:
+		t.Fatalf("duplex request failed: %v", e)
+	case <-time.After(3 * time.Second):
+		t.Fatal("duplex response headers blocked waiting for request body")
+	}
+	if duplexResp.Header.Get("X-Duplex") != "1" {
+		t.Fatalf("missing X-Duplex header")
+	}
+	// Now write request body AFTER response headers already arrived!
+	go func() {
+		_, _ = pw.Write([]byte("duplex-body"))
+		_ = pw.Close()
+	}()
+	body, err := io.ReadAll(duplexResp.Body)
+	_ = duplexResp.Body.Close()
+	if err != nil || string(body) != "hdr-sent:duplex-body" {
+		t.Fatalf("duplex body = %q err=%v", string(body), err)
+	}
+
+	if _, err := node.Call(context.Background(), ".edge_main", "stop"); err != nil {
+		t.Fatalf("stop failed: %v", err)
+	}
 }

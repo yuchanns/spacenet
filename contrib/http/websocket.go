@@ -722,11 +722,11 @@ func (m *httpManager) lWSRecv(s *moelua.State, args []moelua.Value) ([]moelua.Va
 	owner := actor.Handle()
 	reqOpID := uint64(opID)
 	go func() {
-		defer func() {
+		clearReceiving := func() {
 			ws.mu.Lock()
 			ws.receiving = false
 			ws.mu.Unlock()
-		}()
+		}
 
 		var timerCh <-chan struct{}
 		var fallbackTimer <-chan time.Time
@@ -744,6 +744,9 @@ func (m *httpManager) lWSRecv(s *moelua.State, args []moelua.Value) ([]moelua.Va
 
 		select {
 		case frame, ok := <-ws.recvCh:
+			// Clear ws.receiving before pushing the result so the waking Lua
+			// coroutine can immediately issue the next receive() on another worker.
+			clearReceiving()
 			if !ok {
 				code, reason := ws.terminalState()
 				m.removeWS(ws.id)
@@ -752,8 +755,10 @@ func (m *httpManager) lWSRecv(s *moelua.State, args []moelua.Value) ([]moelua.Va
 			}
 			m.pushOpResult(owner, reqOpID, true, &wsRecvResult{data: frame.data, binary: frame.binary}, "", nil)
 		case <-timerCh:
+			clearReceiving()
 			m.pushOpResult(owner, reqOpID, true, &wsRecvResult{timeout: true}, "", nil)
 		case <-fallbackTimer:
+			clearReceiving()
 			m.pushOpResult(owner, reqOpID, true, &wsRecvResult{timeout: true}, "", nil)
 		}
 	}()

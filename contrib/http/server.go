@@ -413,6 +413,9 @@ func (srv *httpServer) ServeHTTP(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 				if status < 100 || status > 599 {
 					status = stdhttp.StatusOK
 				}
+				if srv.streamRequestBody {
+					_ = rc.EnableFullDuplex()
+				}
 				applyHeaders(w.Header(), cmd.headers)
 				w.WriteHeader(status)
 				_ = rc.Flush()
@@ -440,6 +443,10 @@ func (srv *httpServer) ServeHTTP(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 					}
 				}
 				if werr != nil {
+					srv.mgr.pushEvent(srv.owner, &httpEvent{
+						kind:       evExchangeClosed,
+						exchangeID: ex.id,
+					})
 					if cmd.opID != 0 {
 						srv.mgr.pushOpResult(srv.owner, cmd.opID, false, nil, werr.Error(), nil)
 					}
@@ -515,6 +522,9 @@ func (srv *httpServer) ServeHTTP(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 							ws.recordActivity()
 						}
 					},
+				}
+				if len(cmd.headers) > 0 {
+					applyHeaders(w.Header(), cmd.headers)
 				}
 				conn, aerr := websocket.Accept(w, r, acceptOpts)
 				if aerr != nil {
@@ -1072,10 +1082,10 @@ func (m *httpManager) lResAbort(s *moelua.State, args []moelua.Value) ([]moelua.
 	return nil, nil
 }
 
-// lResUpgradeWS(exchange_id, op_id[, opts]) upgrades an HTTP request to a WebSocket on the same port.
+// lResUpgradeWS(exchange_id, op_id[, opts[, headers]]) upgrades an HTTP request to a WebSocket on the same port.
 func (m *httpManager) lResUpgradeWS(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 	if len(args) < 2 {
-		return nil, errors.New("res_upgrade_ws requires (exchange_id, op_id[, opts])")
+		return nil, errors.New("res_upgrade_ws requires (exchange_id, op_id[, opts[, headers]])")
 	}
 	exID, err := s.CheckInteger(args, 1)
 	if err != nil {
@@ -1093,14 +1103,22 @@ func (m *httpManager) lResUpgradeWS(s *moelua.State, args []moelua.Value) ([]moe
 	if err != nil {
 		return []moelua.Value{moelua.Bool(false), mustString(s, err.Error())}, nil
 	}
+	var hdrs stdhttp.Header
+	if len(args) >= 4 && !args[3].IsNil() {
+		hdrs, err = parseHeadersTable(s, args[3])
+		if err != nil {
+			return []moelua.Value{moelua.Bool(false), mustString(s, err.Error())}, nil
+		}
+	}
 	ex, err := m.checkExchangeOwner(s, exID)
 	if err != nil {
 		return []moelua.Value{moelua.Bool(false), mustString(s, err.Error())}, nil
 	}
 	if !ex.enqueue(exchangeCmd{
-		kind:   cmdResUpgradeWS,
-		opID:   uint64(opID),
-		wsOpts: wsCfg,
+		kind:    cmdResUpgradeWS,
+		opID:    uint64(opID),
+		headers: hdrs,
+		wsOpts:  wsCfg,
 	}) {
 		return []moelua.Value{moelua.Bool(false), mustString(s, "http exchange closed")}, nil
 	}

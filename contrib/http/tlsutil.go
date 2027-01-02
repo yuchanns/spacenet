@@ -219,10 +219,12 @@ func buildServerTLSConfig(base *tls.Config, node *runtime.Node, o *tlsOpts) (*tl
 			cfg.ClientCAs = pool
 		}
 		switch strings.ToLower(strings.TrimSpace(o.clientAuth)) {
-		case "", "none":
-			if cfg.ClientCAs != nil && o.clientAuth == "" {
+		case "":
+			if cfg.ClientCAs != nil {
 				cfg.ClientAuth = tls.RequireAndVerifyClientCert
 			}
+		case "none":
+			cfg.ClientAuth = tls.NoClientCert
 		case "request":
 			cfg.ClientAuth = tls.RequestClientCert
 		case "require":
