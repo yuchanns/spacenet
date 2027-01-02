@@ -86,9 +86,9 @@ func TestEncodeArrayEnforcesMaxSizeDuringCollection(t *testing.T) {
 	}
 }
 
-// TestSprotoExternalStringsWithEmbeddedNUL verifies Section 4:
-// external strings of 3, 256, and 16384 bytes containing embedded NUL bytes
-// encode/decode losslessly via sproto (scalar and *string array).
+// TestSprotoExternalStringsWithEmbeddedNUL verifies that external strings of
+// 3, 256, and 16384 bytes containing embedded NUL bytes encode and decode
+// losslessly via sproto (both scalar and *string array fields).
 func TestSprotoExternalStringsWithEmbeddedNUL(t *testing.T) {
 	msgType := &Type{
 		Name: "ExtMsg",

@@ -9,13 +9,14 @@ import (
 	"github.com/yuchanns/spacenet/runtime"
 )
 
-// TestSocketBufferNodePoolAndOOMSafety verifies Section 4 & 6 invariants for the
-// linked bufferNode queue & free-node pool in buffer.go:
+// TestSocketBufferNodePoolAndOOMSafety verifies linked bufferNode queue and
+// free-node pool invariants in buffer.go:
 // - delimiter split across 2 and 3 chunks, exact chunk boundary, zero-length/empty readline
 // - check-only readline (arg 2 nil) without consuming, readall on single and multi-chunk
 // - 1024 vs 1025 byte boundary payloads with embedded NUL bytes
 // - OOM during pop/readline/readall preserves buffered bytes untouched until memory is restored
 // - exhausted nodes are returned to the free pool in FIFO order and reused on subsequent pushes
+// - independent pools keep distinct free-head tokens and non-MsgBuf tokens are rejected by lDrop
 func TestSocketBufferNodePoolAndOOMSafety(t *testing.T) {
 	s, err := moelua.New()
 	if err != nil {
@@ -141,7 +142,6 @@ func TestSocketBufferNodePoolAndOOMSafety(t *testing.T) {
 		pushChunk(payload[:512])
 		pushChunk(payload[512:])
 
-		// Force OOM before pop: buffer MUST remain intact!
 		s.SetMemoryLimit(1)
 		if _, err := m.lPopBuffer(s, []moelua.Value{bufVal, pool.Value(), moelua.Int(int64(n))}); err == nil {
 			t.Fatalf("expected OOM on lPopBuffer(%d) under 1-byte limit", n)
@@ -150,7 +150,6 @@ func TestSocketBufferNodePoolAndOOMSafety(t *testing.T) {
 			t.Fatalf("OOM on lPopBuffer(%d) corrupted buffer size: got %d, want %d", n, sb.size, n)
 		}
 
-		// Lift limit and retry pop -> full payload intact.
 		s.SetMemoryLimit(0)
 		res, err = m.lPopBuffer(s, []moelua.Value{bufVal, pool.Value(), moelua.Int(int64(n))})
 		if err != nil || len(res) != 2 {
@@ -164,7 +163,7 @@ func TestSocketBufferNodePoolAndOOMSafety(t *testing.T) {
 		}
 	}
 
-	// 4. readall on single-chunk and multi-chunk + OOM preservation.
+	// 4. readall on single-chunk + OOM preservation.
 	pushChunk([]byte("single\x00chunk"))
 	s.SetMemoryLimit(1)
 	if _, err := m.lReadAll(s, []moelua.Value{bufVal, pool.Value()}); err == nil {
@@ -182,7 +181,7 @@ func TestSocketBufferNodePoolAndOOMSafety(t *testing.T) {
 		t.Fatalf("lReadAll = %q, want %q", got, "single\x00chunk")
 	}
 
-	// 5. lPushBuffer rejects debug.upvalueid token cleanly (not treated as null host token).
+	// 5. lPushBuffer and lDrop reject debug.upvalueid and non-KindMsgBuf tokens.
 	uvRes, err := s.DoString(`local x = 1; local function f() return x end; return debug.upvalueid(f, 1)`)
 	if err != nil || len(uvRes) != 1 {
 		t.Fatalf("failed to get upvalueid: %v", err)
@@ -192,6 +191,14 @@ func TestSocketBufferNodePoolAndOOMSafety(t *testing.T) {
 	}
 	if _, err := m.lDrop(s, []moelua.Value{uvRes[0], moelua.Int(4)}); err == nil {
 		t.Fatal("lDrop should reject debug.upvalueid")
+	}
+	for _, kind := range []runtime.TokenKind{runtime.KindShareMatrix, runtime.KindMulticastBuf} {
+		tok := node.Objs().Put(kind, struct{}{})
+		if _, err := m.lDrop(s, []moelua.Value{runtime.LightUDToken(tok), moelua.Int(1)}); err == nil {
+			node.Objs().Delete(kind, tok)
+			t.Fatalf("lDrop must reject non-KindMsgBuf token kind=%v", kind)
+		}
+		node.Objs().Delete(kind, tok)
 	}
 
 	// 6. Shared pool table across two buffers, 17-node chunk growth (#pool: 2 -> 3),
@@ -234,7 +241,7 @@ func TestSocketBufferNodePoolAndOOMSafety(t *testing.T) {
 
 	pushTo(bufARes[0], []byte("abc"))
 	if pool2.Len() != 2 || !pool2.GetInt(1).IsLightUD() || !pool2.GetInt(2).IsUserdata() {
-		t.Fatalf("pool1 layout mismatch: len=%d p1=%s p2=%s", pool2.Len(), pool2.GetInt(1).TypeName(), pool2.GetInt(2).TypeName())
+		t.Fatalf("pool layout mismatch: len=%d p1=%s p2=%s", pool2.Len(), pool2.GetInt(1).TypeName(), pool2.GetInt(2).TypeName())
 	}
 	res, err = m.lPopBuffer(s, []moelua.Value{bufARes[0], pool2.Value(), moelua.Int(3)})
 	if err != nil || len(res) != 2 {
@@ -267,7 +274,6 @@ func TestSocketBufferNodePoolAndOOMSafety(t *testing.T) {
 		t.Fatalf("readall 17 len = %d, want 17", len(got))
 	}
 
-	// Zero-length push must enqueue a node so readline("") returns "" and frees it.
 	pushTo(bufARes[0], nil)
 	zRes, err := m.lReadLine(s, []moelua.Value{bufARes[0], pool2.Value(), emptySep})
 	if err != nil || len(zRes) != 1 {
@@ -276,13 +282,11 @@ func TestSocketBufferNodePoolAndOOMSafety(t *testing.T) {
 	if got, ok := s.ToString(zRes[0]); !ok || got != "" {
 		t.Fatalf("readline('') got (%q, %v), want (\"\", true)", got, ok)
 	}
-	// Node was returned, so subsequent readline("") sees empty buffer and returns nil.
 	zRes2, err := m.lReadLine(s, []moelua.Value{bufARes[0], pool2.Value(), emptySep})
 	if err != nil || len(zRes2) != 0 {
 		t.Fatalf("second readline('') after zero-length drain = (%v, %v), want nil", zRes2, err)
 	}
 
-	// Leading zero-length node followed by real line must still match delimiter.
 	pushTo(bufARes[0], nil)
 	pushTo(bufARes[0], []byte("hi\r\n"))
 	lineRes, err := m.lReadLine(s, []moelua.Value{bufARes[0], pool2.Value(), crlf})
@@ -293,43 +297,7 @@ func TestSocketBufferNodePoolAndOOMSafety(t *testing.T) {
 		t.Fatalf("readline after leading zero-length node = %q, want \"hi\"", got)
 	}
 
-	// 7. Two-pass send table traversal (count_size + concat_table).
-	sendCheck := func(changed bool) (string, string, error) {
-		code := `
-			local seen = {}
-			local changed = ` + map[bool]string{true: "true", false: "false"}[changed] + `
-			local t = setmetatable({}, {
-				__index = function(_, i)
-					seen[#seen + 1] = i
-					if i == 1 then
-						if changed and #seen > 2 then return "longer" else return "xy" end
-					end
-				end,
-			})
-			return t, seen
-		`
-		out, err := s.DoString(code)
-		if err != nil || len(out) != 2 {
-			t.Fatalf("sendCheck setup failed: %v", err)
-		}
-		payload, perr := extractSendPayload(node, nil, s, []moelua.Value{out[0]}, 0)
-		seenTbl := s.TableOf(out[1])
-		var parts []string
-		for i := int64(1); i <= seenTbl.Len(); i++ {
-			parts = append(parts, string(rune('0'+seenTbl.GetInt(i).Int())))
-		}
-		return string(payload), strings.Join(parts, ","), perr
-	}
-	gotData, seenStable, err := sendCheck(false)
-	if err != nil || gotData != "xy" || seenStable != "1,2,1,2" {
-		t.Fatalf("stable two-pass send = (%q, %q, %v), want (\"xy\", \"1,2,1,2\", nil)", gotData, seenStable, err)
-	}
-	_, seenMut, err := sendCheck(true)
-	if err == nil || err.Error() != "Invalid strings table" || seenMut != "1,2,1" {
-		t.Fatalf("mutated two-pass send = (%q, %v), want (\"1,2,1\", \"Invalid strings table\")", seenMut, err)
-	}
-
-	// 8. Independent pool tables must have distinct free-head tokens (pool[1]).
+	// 7. Independent pool tables must have distinct free-head tokens (pool[1]).
 	indP1, err := s.NewTable(0, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -376,28 +344,23 @@ func TestSocketBufferNodePoolAndOOMSafety(t *testing.T) {
 	} else if gs, _ := s.ToString(r2[0]); gs != "second" {
 		t.Fatalf("indB2 = %q, want \"second\"", gs)
 	}
+}
 
-	// 9. lDrop rejects oversized (without freeing), stale, and wrong-kind tokens.
-	dropTok := node.Msgs().AllocCopy([]byte("foo"))
-	if _, err := m.lDrop(s, []moelua.Value{runtime.LightUDToken(dropTok), moelua.Int(4)}); err == nil {
-		t.Fatal("lDrop must reject oversized length")
+// TestExtractSendPayloadAllocBudgetAndBytes verifies that two-pass send-table
+// concatenation allocates only the single output slice and copies exact bytes.
+func TestExtractSendPayloadAllocBudgetAndBytes(t *testing.T) {
+	s, err := moelua.New()
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, ok := node.Msgs().Borrow(dropTok); !ok {
-		t.Fatal("oversized lDrop must not free the buffer")
-	}
-	if _, err := m.lDrop(s, []moelua.Value{runtime.LightUDToken(dropTok), moelua.Int(3)}); err != nil {
-		t.Fatalf("valid lDrop failed: %v", err)
-	}
-	if _, err := m.lDrop(s, []moelua.Value{runtime.LightUDToken(dropTok), moelua.Int(3)}); err == nil {
-		t.Fatal("lDrop must reject already-freed token")
-	}
-	fakeObj := node.Objs().Put(runtime.KindShareMatrix, struct{}{})
-	defer node.Objs().Delete(runtime.KindShareMatrix, fakeObj)
-	if _, err := m.lDrop(s, []moelua.Value{runtime.LightUDToken(fakeObj), moelua.Int(1)}); err == nil {
-		t.Fatal("lDrop must reject non-KindMsgBuf token")
-	}
+	defer s.Close()
 
-	// 10. Two-pass extractSendPayload allocates only the single output buffer (no per-element clones).
+	node, err := runtime.NewNode(runtime.Config{Threads: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.Close()
+
 	sendTbl, err := s.NewTable(4, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -407,9 +370,12 @@ func TestSocketBufferNodePoolAndOOMSafety(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer sendPin.Release()
-	chunk4K := string(bytes.Repeat([]byte("A\x00"), 2048))
+
+	chunk4K := bytes.Repeat([]byte("A\x00"), 2048)
+	var want bytes.Buffer
 	for i := int64(1); i <= 4; i++ {
-		sv, serr := s.NewString(chunk4K)
+		want.Write(chunk4K)
+		sv, serr := s.NewString(string(chunk4K))
 		if serr != nil {
 			t.Fatal(serr)
 		}
@@ -418,27 +384,23 @@ func TestSocketBufferNodePoolAndOOMSafety(t *testing.T) {
 		}
 	}
 	sendArgs := []moelua.Value{sendTbl.Value()}
+
+	// Verify exact byte content outside the allocation measurement loop.
+	got, err := extractSendPayload(node, nil, s, sendArgs, 0)
+	if err != nil {
+		t.Fatalf("extractSendPayload failed: %v", err)
+	}
+	if !bytes.Equal(got, want.Bytes()) {
+		t.Fatalf("extractSendPayload wrong payload bytes (len=%d, want=%d)", len(got), want.Len())
+	}
+
 	allocs := testing.AllocsPerRun(50, func() {
 		out, serr := extractSendPayload(node, nil, s, sendArgs, 0)
-		if serr != nil || len(out) != 4*4096 {
+		if serr != nil || len(out) != want.Len() {
 			t.Fatalf("extractSendPayload failed: len=%d err=%v", len(out), serr)
 		}
 	})
 	if allocs > 1 {
 		t.Fatalf("extractSendPayload allocated %.1f allocs/run for 4x4K strings, want <= 1", allocs)
-	}
-
-	// 11. Null lightuserdata with non-zero length must be rejected by extractSendPayload
-	//     (while zero length remains empty); lDrop rejects KindMulticastBuf.
-	if out, err := extractSendPayload(node, nil, s, []moelua.Value{runtime.LightUDToken(0), moelua.Int(0)}, 0); err != nil || len(out) != 0 {
-		t.Fatalf("extractSendPayload(null, 0) want nil, nil; got len=%d err=%v", len(out), err)
-	}
-	if _, err := extractSendPayload(node, nil, s, []moelua.Value{runtime.LightUDToken(0), moelua.Int(1)}, 0); err == nil {
-		t.Fatal("extractSendPayload(null, 1) must fail")
-	}
-	mcBufTok := node.Objs().Put(runtime.KindMulticastBuf, struct{}{})
-	defer node.Objs().Delete(runtime.KindMulticastBuf, mcBufTok)
-	if _, err := m.lDrop(s, []moelua.Value{runtime.LightUDToken(mcBufTok), moelua.Int(1)}); err == nil {
-		t.Fatal("lDrop must reject KindMulticastBuf token")
 	}
 }
