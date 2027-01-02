@@ -81,7 +81,7 @@ local function await_imm_op(start_fn, target_id, ...)
 	end
 	if imm then
 		pending_ops[op_id] = nil
-		return true, val
+		return true, val, nil, true
 	end
 	local rok, rval, rerr = wait_op(op_id, co)
 	return rok, rval, rerr
@@ -123,6 +123,20 @@ local function notify_exchange_closed(exchange_id)
 			spacenet.fork(cb)
 		end
 	end
+end
+
+local function start_exchange_op(start_fn, exchange_id, ...)
+	local op_id = next_op_id()
+	local started, imm_err = start_fn(exchange_id, op_id, ...)
+	if not started then
+		if imm_err == "http exchange closed" then
+			notify_exchange_closed(exchange_id)
+		end
+		return nil, nil, imm_err
+	end
+	local co = coroutine_running()
+	pending_ops[op_id] = co
+	return op_id, co
 end
 
 function Response:__close()
@@ -357,7 +371,11 @@ end
 -- Server Request / Response methods.
 
 function Request:read(max_bytes)
-	local ok, chunk, err = await_id_op(driver.req_read, self._exchange_id, max_bytes)
+	local op_id, co, imm_err = start_exchange_op(driver.req_read, self._exchange_id, max_bytes)
+	if not op_id then
+		return nil, imm_err
+	end
+	local ok, chunk, err = wait_op(op_id, co)
 	if not ok then
 		return nil, err
 	end
@@ -438,12 +456,8 @@ function Response:send(status, body, headers)
 		return false, "response already sent"
 	end
 	local merged = merge_headers(self._headers, headers)
-	local op_id = next_op_id()
-	local co = coroutine_running()
-	pending_ops[op_id] = co
-	local started, imm_err = driver.res_send(self._exchange_id, op_id, status or 200, body or "", merged)
-	if not started then
-		pending_ops[op_id] = nil
+	local op_id, co, imm_err = start_exchange_op(driver.res_send, self._exchange_id, status or 200, body or "", merged)
+	if not op_id then
 		return false, imm_err
 	end
 	self._sent = true
@@ -460,12 +474,8 @@ function Response:start_stream(status, headers)
 		return false, "response already sent"
 	end
 	local merged = merge_headers(self._headers, headers)
-	local op_id = next_op_id()
-	local co = coroutine_running()
-	pending_ops[op_id] = co
-	local started, imm_err = driver.res_stream_start(self._exchange_id, op_id, status or 200, merged)
-	if not started then
-		pending_ops[op_id] = nil
+	local op_id, co, imm_err = start_exchange_op(driver.res_stream_start, self._exchange_id, status or 200, merged)
+	if not op_id then
 		return false, imm_err
 	end
 	self._sent = true
@@ -488,11 +498,13 @@ function Response:write(chunk, flush)
 	if self._closed then
 		return false, "connection closed"
 	end
-	local ok, _, err, _, accepted = await_id_op(driver.res_stream_write, self._exchange_id, chunk, flush ~= false)
+	local op_id, co, imm_err = start_exchange_op(driver.res_stream_write, self._exchange_id, chunk, flush ~= false)
+	if not op_id then
+		return false, imm_err
+	end
+	local ok, _, err = wait_op(op_id, co)
 	if not ok then
-		if accepted or err == "http exchange closed" then
-			self._closed = true
-		end
+		self._closed = true
 		return false, err
 	end
 	return true
@@ -568,12 +580,8 @@ function Response:upgrade(opts)
 		return nil, "response already sent"
 	end
 	local merged = merge_headers(self._headers, type(opts) == "table" and opts.headers or nil)
-	local op_id = next_op_id()
-	local co = coroutine_running()
-	pending_ops[op_id] = co
-	local started, imm_err = driver.res_upgrade_ws(self._exchange_id, op_id, opts, merged)
-	if not started then
-		pending_ops[op_id] = nil
+	local op_id, co, imm_err = start_exchange_op(driver.res_upgrade_ws, self._exchange_id, opts, merged)
+	if not op_id then
 		return nil, imm_err
 	end
 	self._sent = true
@@ -592,7 +600,10 @@ function Response:close()
 		return true
 	end
 	self._closed = true
-	local ok = await_imm_op(driver.res_close, self._exchange_id)
+	local ok, _, _, immediate = await_imm_op(driver.res_close, self._exchange_id)
+	if immediate then
+		notify_exchange_closed(self._exchange_id)
+	end
 	return ok
 end
 

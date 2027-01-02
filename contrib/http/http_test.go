@@ -2450,3 +2450,188 @@ end)
 		}
 	}
 }
+
+func TestSyncPreWriteClientDisconnectFiresOnClose(t *testing.T) {
+	for _, proto := range []struct {
+		name string
+		h2c  bool
+	}{
+		{name: "h2c", h2c: true},
+		{name: "http1", h2c: false},
+	} {
+		paths := []string{"ok", "retry", "send", "auto", "stream", "chunk", "finish", "req_read"}
+		if !proto.h2c {
+			paths = append(paths, "upgrade")
+		}
+		for _, path := range paths {
+			t.Run(proto.name+"/"+path, func(t *testing.T) {
+				streamReq := path == "req_read"
+				customFS := fstest.MapFS{
+					"service/main.lua": &fstest.MapFile{Data: []byte(fmt.Sprintf(`
+local sn <const> = require "spacenet.manager"
+local http <const> = require "spacenet.http"
+
+sn.start(function()
+	local calls, done, ok, err, closed = 0, false, false, nil, false
+	local srv = assert(http.listen("127.0.0.1:0", function(req, res)
+		if req.path == "/ping" then return "online" end
+		res:on_close(function() calls = calls + 1 end)
+		if req.path == "/chunk" or req.path == "/finish" then
+			assert(res:sse_start())
+		end
+		if req.path ~= "/ok" and req.path ~= "/retry" then
+			sn.error("PREPARE")
+			-- Busy-wait without yielding so evExchangeClosed stays queued in the actor mailbox.
+			local untilTick = sn.now() + 25
+			while sn.now() < untilTick do end
+		end
+		if req.path == "/retry" then
+			local badOk, badErr = res:send(200, 123)
+			assert(badOk == false and badErr == "response body must be a string", "unexpected bad send: " .. tostring(badErr))
+			assert(res:is_closed() == false and calls == 0, "retryable arg error must not close response")
+			ok, err = res:send(200, "ready")
+		elseif req.path == "/auto" then
+			return 200, "ready"
+		elseif req.path == "/chunk" then
+			ok, err = res:sse_event("done", "ready")
+		elseif req.path == "/finish" then
+			ok, err = res:close()
+		elseif req.path == "/upgrade" then
+			ok, err = res:upgrade()
+		elseif req.path == "/req_read" then
+			ok, err = req:read()
+		elseif req.path == "/stream" then
+			ok, err = res:start_stream(200)
+			if ok then ok, err = res:write("ready") end
+		else
+			ok, err = res:send(200, "ready")
+		end
+		closed = res:is_closed()
+		done = true
+	end, { h2c = true, stream_request_body = %t }))
+	sn.dispatch("lua", function(_, _, key)
+		if key == "addr" then sn.retpack(srv:addr())
+		elseif key == "stats" then sn.retpack(calls, done, ok or false, tostring(err), closed)
+		elseif key == "stop" then sn.retpack(srv:close(500)) end
+	end)
+	sn.register(".prewrite")
+	sn.error("PREWRITE_READY")
+end)
+`, streamReq))},
+				}
+
+				logs := &syncBuf{}
+				node, err := spacenet.New(
+					spacenet.WithThreads(3),
+					spacenet.WithLogOutput(logs),
+					spacenet.WithContrib(sphttp.New()),
+					spacenet.WithFS(customFS),
+					spacenet.WithStart("main"),
+				)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer node.Close()
+				if err := node.Start(); err != nil {
+					t.Fatal(err)
+				}
+				waitLog(t, logs, "PREWRITE_READY", 10*time.Second)
+
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				call := func(key string) []any {
+					v, err := node.Call(ctx, ".prewrite", key)
+					if err != nil {
+						t.Fatalf("call %s: %v", key, err)
+					}
+					return v
+				}
+
+				addr := "http://" + call("addr")[0].(string)
+				var protos stdhttp.Protocols
+				if proto.h2c {
+					protos.SetUnencryptedHTTP2(true)
+				} else {
+					protos.SetHTTP1(true)
+				}
+				tr := &stdhttp.Transport{
+					Protocols: &protos,
+					HTTP2:     &stdhttp.HTTP2Config{MaxReceiveBufferPerStream: 65536},
+				}
+				defer tr.CloseIdleConnections()
+				client := &stdhttp.Client{Timeout: 5 * time.Second, Transport: tr}
+
+				reqCtx, cancelReq := context.WithCancel(ctx)
+				defer cancelReq()
+				req, err := stdhttp.NewRequestWithContext(reqCtx, stdhttp.MethodGet, addr+"/"+path, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got := make(chan error, 1)
+				go func() {
+					if path == "upgrade" {
+						conn, _, derr := websocket.Dial(reqCtx, "ws"+strings.TrimPrefix(addr, "http")+"/upgrade", &websocket.DialOptions{HTTPClient: client})
+						if conn != nil {
+							_ = conn.CloseNow()
+						}
+						got <- derr
+						return
+					}
+					resp, derr := client.Do(req)
+					if derr == nil {
+						body, rerr := io.ReadAll(resp.Body)
+						_ = resp.Body.Close()
+						if rerr != nil {
+							derr = rerr
+						} else if resp.StatusCode != stdhttp.StatusOK || string(body) != "ready" {
+							derr = fmt.Errorf("unexpected status=%d body=%q", resp.StatusCode, body)
+						}
+					}
+					got <- derr
+				}()
+
+				if path != "ok" && path != "retry" {
+					waitLog(t, logs, "PREPARE", 5*time.Second)
+					cancelReq()
+					if derr := <-got; !errors.Is(derr, context.Canceled) {
+						t.Fatalf("%s/%s expected context.Canceled, got %v", proto.name, path, derr)
+					}
+					time.Sleep(350 * time.Millisecond)
+				} else {
+					if derr := <-got; derr != nil {
+						t.Fatalf("%s/%s request failed: %v", proto.name, path, derr)
+					}
+				}
+
+				ping, err := client.Get(addr + "/ping")
+				if err != nil {
+					t.Fatalf("GET /ping: %v", err)
+				}
+				_, _ = io.ReadAll(ping.Body)
+				_ = ping.Body.Close()
+
+				if stop := call("stop"); stop[0] != true {
+					t.Fatalf("stop = %+v", stop)
+				}
+				stats := call("stats")
+				if path == "ok" || path == "retry" {
+					if stats[0] != int64(0) || stats[1] != true || stats[2] != true || stats[4] != true {
+						t.Fatalf("%s/%s stats = %+v", proto.name, path, stats)
+					}
+					return
+				}
+				if path != "auto" && path != "finish" {
+					if stats[1] != true || stats[2] != false || stats[3] != "http exchange closed" || stats[4] != true {
+						t.Fatalf("%s/%s expected closed error stats, got %+v", proto.name, path, stats)
+					}
+				}
+				if stats[0] != int64(1) {
+					t.Fatalf("%s/%s expected 1 on_close callback after sync disconnect, got %+v", proto.name, path, stats)
+				}
+				if path == "finish" && stats[4] != true {
+					t.Fatalf("%s/%s expected closed=true, got %+v", proto.name, path, stats)
+				}
+			})
+		}
+	}
+}

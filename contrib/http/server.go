@@ -474,7 +474,12 @@ func (srv *httpServer) ServeHTTP(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 		stdhttp.Error(w, "server closed", stdhttp.StatusServiceUnavailable)
 		return
 	}
-	defer ex.finish(rc)
+	finished := false
+	defer func() {
+		if !finished {
+			ex.finish(rc)
+		}
+	}()
 
 	if !srv.mgr.pushEvent(srv.owner, &httpEvent{
 		kind:       evServerRequest,
@@ -693,6 +698,7 @@ func (srv *httpServer) ServeHTTP(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 				// Finish exchange immediately so no further HTTP commands target it,
 				// while holding ServeHTTP open until the WebSocket finishes (required for HTTP/2).
 				failExchangeOps(srv.mgr, srv.owner, cmds[i+1:], "http exchange upgraded to websocket")
+				finished = true
 				ex.finish(rc)
 				select {
 				case <-ws.doneCh:
@@ -1102,11 +1108,9 @@ func (m *httpManager) lResSend(s *moelua.State, args []moelua.Value) ([]moelua.V
 		if !args[3].IsString() {
 			return []moelua.Value{moelua.Bool(false), mustString(s, "response body must be a string")}, nil
 		}
-		if sv, ok := s.StringView(args[3]); ok {
-			body = []byte(sv)
-		} else {
-			bs, _ := s.ToString(args[3])
-			body = []byte(bs)
+		body, err = checkBytes(s, args, 4)
+		if err != nil {
+			return []moelua.Value{moelua.Bool(false), mustString(s, err.Error())}, nil
 		}
 	}
 	var hdrs stdhttp.Header
