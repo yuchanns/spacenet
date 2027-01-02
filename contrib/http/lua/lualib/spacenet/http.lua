@@ -197,12 +197,19 @@ local function dispatch_http_event(_, _, kind, a, b, c, d, e)
 					notify_exchange_closed(exchange_id)
 				end
 			elseif not res._sent and not res._upgraded and not res._closed then
+				local send_ok, send_err
 				if type(r1) == "number" then
-					res:send(r1, r2, r3)
+					send_ok, send_err = res:send(r1, r2, r3)
 				elseif type(r1) == "string" then
-					res:send(200, r1, r2)
+					send_ok, send_err = res:send(200, r1, r2)
 				else
-					res:send(204, "")
+					send_ok, send_err = res:send(204, "")
+				end
+				if not send_ok and not res._closed then
+					spacenet.error("http auto-send error: " .. tostring(send_err))
+					res._sent = true
+					driver.res_abort(exchange_id, 500, "internal server error")
+					notify_exchange_closed(exchange_id)
 				end
 			elseif res._streaming and not res._closed then
 				res:close()
@@ -386,6 +393,9 @@ local function merge_headers(base, extra)
 	if not extra then
 		return base
 	end
+	if type(extra) ~= "table" then
+		return extra
+	end
 	local out = {}
 	local lower_to_key = {}
 	for k, v in pairs(base) do
@@ -393,13 +403,15 @@ local function merge_headers(base, extra)
 		lower_to_key[k:lower()] = k
 	end
 	for k, v in pairs(extra) do
-		local lk = k:lower()
-		local prev = lower_to_key[lk]
-		if prev and prev ~= k then
-			out[prev] = nil
+		if type(k) == "string" then
+			local lk = k:lower()
+			local prev = lower_to_key[lk]
+			if prev and prev ~= k then
+				out[prev] = nil
+			end
+			lower_to_key[lk] = k
 		end
 		out[k] = v
-		lower_to_key[lk] = k
 	end
 	return out
 end

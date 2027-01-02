@@ -495,6 +495,7 @@ func (srv *httpServer) ServeHTTP(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 	streaming := false
 
 	handleAbort := func(status int, msg string, pending []exchangeCmd) {
+		alreadySent := headersSent
 		if !headersSent {
 			if status >= 100 && status <= 599 {
 				stdhttp.Error(w, msg, status)
@@ -506,6 +507,11 @@ func (srv *httpServer) ServeHTTP(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 			exchangeID: ex.id,
 		})
 		failExchangeOps(srv.mgr, srv.owner, pending, "http exchange aborted")
+		if alreadySent {
+			// Abort the transport instead of returning normally so clients do not
+			// observe a clean EOF on a truncated response. Deferred ex.finish still runs.
+			panic(stdhttp.ErrAbortHandler)
+		}
 	}
 
 	for {
@@ -735,17 +741,19 @@ func (srv *httpServer) ServeHTTP(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 		case <-srv.actorCtx.Done():
 			if !headersSent {
 				stdhttp.Error(w, "service unavailable", stdhttp.StatusServiceUnavailable)
+				return
 			}
-			return
+			panic(stdhttp.ErrAbortHandler)
 		case <-srv.mgr.closeCtx.Done():
-			if !headersSent {
-				stdhttp.Error(w, "server closed", stdhttp.StatusServiceUnavailable)
-			}
 			srv.mgr.pushEvent(srv.owner, &httpEvent{
 				kind:       evExchangeClosed,
 				exchangeID: ex.id,
 			})
-			return
+			if !headersSent {
+				stdhttp.Error(w, "server closed", stdhttp.StatusServiceUnavailable)
+				return
+			}
+			panic(stdhttp.ErrAbortHandler)
 		}
 	}
 }

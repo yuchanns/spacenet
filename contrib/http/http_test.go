@@ -1965,11 +1965,12 @@ sn.start(function()
 			sn.sleep(1)
 		end
 		assert(done, "client read did not finish for " .. how)
-		assert(got_chunk == nil and got_err == nil, "expected clean EOF for " .. how .. ": " .. tostring(got_err))
 		if how == "kill" then
+			assert(got_chunk == nil and got_err ~= nil, "expected aborted stream error for kill, got chunk=" .. tostring(got_chunk) .. " err=" .. tostring(got_err))
 			assert(callbacks == 1, "expected 1 on_close on killthread, got " .. callbacks)
 			assert(srv2:close(300), "srv2 close failed after killthread")
 		else
+			assert(got_chunk == nil and got_err == nil, "expected clean EOF for " .. how .. ": " .. tostring(got_err))
 			assert(callbacks == 0, "expected 0 on_close on normal return, got " .. callbacks)
 		end
 		st:close()
@@ -2232,17 +2233,23 @@ end)
 				for i := 0; i < 20; i++ {
 					resp, err := client.Post(baseURL+p, "text/plain", strings.NewReader("x"))
 					if err != nil {
-						if p == "/normal" || p == "/after-headers" {
+						if p == "/normal" {
 							t.Fatalf("%s %s #%d: %v", proto, p, i, err)
 						}
-						// killthread during an in-flight Write/Flush interrupts the stream via SetWriteDeadline.
+						// killthread during/after headers aborts the stream via ErrAbortHandler or SetWriteDeadline.
 						continue
 					}
 					body, rerr := io.ReadAll(resp.Body)
 					_ = resp.Body.Close()
-					if p == "/normal" || p == "/after-headers" {
+					if p == "/normal" {
 						if rerr != nil || resp.StatusCode != 201 || resp.Header.Get("X-Begun") != "yes" {
 							t.Fatalf("%s %s #%d = %d hdr=%v err=%v", proto, p, i, resp.StatusCode, resp.Header, rerr)
+						}
+						continue
+					}
+					if p == "/after-headers" {
+						if resp.StatusCode != 201 || resp.Header.Get("X-Begun") != "yes" || rerr == nil {
+							t.Fatalf("%s %s #%d expected aborted 201 stream, got status=%d hdr=%v err=%v", proto, p, i, resp.StatusCode, resp.Header, rerr)
 						}
 						continue
 					}
@@ -2633,5 +2640,117 @@ end)
 				}
 			})
 		}
+	}
+}
+
+func TestAutoSendRejectedAndPostHeadersAbort(t *testing.T) {
+	customFS := fstest.MapFS{
+		"service/main.lua": &fstest.MapFile{Data: []byte(`
+local sn <const> = require "spacenet.manager"
+local http <const> = require "spacenet.http"
+
+sn.start(function()
+	local counts = { body = 0, header = 0, stream_err = 0 }
+	local srv = assert(http.listen("127.0.0.1:0", function(req, res)
+		if req.path == "/bad-body" then
+			res:on_close(function() counts.body = counts.body + 1 end)
+			return 200, {}
+		elseif req.path == "/bad-header" then
+			res:on_close(function() counts.header = counts.header + 1 end)
+			return 200, "ok", { [1] = "bad" }
+		elseif req.path == "/stream-err" then
+			res:on_close(function() counts.stream_err = counts.stream_err + 1 end)
+			assert(res:start_stream(200))
+			assert(res:write("partial"))
+			error("boom after flush")
+		end
+		return 200, "ok"
+	end, { h2c = true }))
+	sn.dispatch("lua", function(_, _, key)
+		if key == "addr" then sn.retpack(srv:addr())
+		elseif key == "counts" then sn.retpack(counts.body, counts.header, counts.stream_err)
+		elseif key == "stop" then sn.retpack(srv:close(1000)) end
+	end)
+	sn.register(".abort")
+	sn.error("ABORT_READY")
+end)
+`)},
+	}
+
+	logs := &syncBuf{}
+	node, err := spacenet.New(
+		spacenet.WithThreads(3),
+		spacenet.WithLogOutput(logs),
+		spacenet.WithContrib(sphttp.New()),
+		spacenet.WithFS(customFS),
+		spacenet.WithStart("main"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.Close()
+	if err := node.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitLog(t, logs, "ABORT_READY", 10*time.Second)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	call := func(key string) []any {
+		v, err := node.Call(ctx, ".abort", key)
+		if err != nil {
+			t.Fatalf("call %s: %v", key, err)
+		}
+		return v
+	}
+	addr := "http://" + call("addr")[0].(string)
+
+	for _, proto := range []struct {
+		name string
+		h2c  bool
+	}{
+		{name: "http1", h2c: false},
+		{name: "h2c", h2c: true},
+	} {
+		t.Run(proto.name, func(t *testing.T) {
+			var protos stdhttp.Protocols
+			if proto.h2c {
+				protos.SetUnencryptedHTTP2(true)
+			} else {
+				protos.SetHTTP1(true)
+			}
+			tr := &stdhttp.Transport{Protocols: &protos}
+			defer tr.CloseIdleConnections()
+			client := &stdhttp.Client{Timeout: 5 * time.Second, Transport: tr}
+
+			for _, p := range []string{"/bad-body", "/bad-header"} {
+				resp, err := client.Get(addr + p)
+				if err != nil {
+					t.Fatalf("GET %s: %v", p, err)
+				}
+				_, rerr := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if rerr != nil || resp.StatusCode != stdhttp.StatusInternalServerError {
+					t.Fatalf("GET %s = %d err=%v, want 500", p, resp.StatusCode, rerr)
+				}
+			}
+
+			resp, err := client.Get(addr + "/stream-err")
+			if err == nil {
+				body, rerr := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if rerr == nil {
+					t.Fatalf("GET /stream-err succeeded with clean EOF status=%d body=%q; want transport abort", resp.StatusCode, body)
+				}
+			}
+		})
+	}
+
+	if stop := call("stop"); stop[0] != true {
+		t.Fatalf("stop = %+v", stop)
+	}
+	counts := call("counts")
+	if counts[0] != int64(2) || counts[1] != int64(2) || counts[2] != int64(2) {
+		t.Fatalf("counts = %+v, want [2 2 2]", counts)
 	}
 }
