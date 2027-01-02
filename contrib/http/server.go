@@ -30,6 +30,7 @@ type httpServer struct {
 	streamRequestBody bool
 
 	closeOnce sync.Once
+	closed    bool // guarded by mgr.mu
 	closedCh  chan struct{}
 }
 
@@ -43,6 +44,8 @@ func (srv *httpServer) serve() {
 
 func (srv *httpServer) closeWebSockets() {
 	srv.mgr.mu.Lock()
+	srv.closed = true
+	delete(srv.mgr.servers, srv.id)
 	var conns []*wsConn
 	for id, ws := range srv.mgr.wsConns {
 		if ws.serverID == srv.id {
@@ -52,6 +55,9 @@ func (srv *httpServer) closeWebSockets() {
 	}
 	srv.mgr.mu.Unlock()
 	for _, ws := range conns {
+		if ws.stopActor != nil {
+			ws.stopActor()
+		}
 		ws.closeNow()
 	}
 }
@@ -59,7 +65,6 @@ func (srv *httpServer) closeWebSockets() {
 func (srv *httpServer) closeImmediate() {
 	srv.closeOnce.Do(func() {
 		close(srv.closedCh)
-		srv.mgr.removeServer(srv.id)
 		srv.closeWebSockets()
 		srv.abortExchanges(stdhttp.StatusServiceUnavailable, "server closed")
 		_ = srv.httpSrv.Close()
@@ -70,7 +75,6 @@ func (srv *httpServer) shutdown(timeout time.Duration) error {
 	var err error
 	srv.closeOnce.Do(func() {
 		close(srv.closedCh)
-		srv.mgr.removeServer(srv.id)
 		srv.closeWebSockets()
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
@@ -197,19 +201,17 @@ const (
 	cmdResStreamWrite
 	cmdResClose
 	cmdResAbort
-	cmdReqRead
 	cmdResUpgradeWS
 )
 
 type exchangeCmd struct {
-	kind     exchangeCmdKind
-	opID     uint64
-	status   int
-	headers  stdhttp.Header
-	body     []byte
-	flush    bool
-	maxBytes int
-	wsOpts   *wsAcceptConfig
+	kind    exchangeCmdKind
+	opID    uint64
+	status  int
+	headers stdhttp.Header
+	body    []byte
+	flush   bool
+	wsOpts  *wsAcceptConfig
 }
 
 type httpExchange struct {
@@ -219,13 +221,18 @@ type httpExchange struct {
 	owner    uint32
 	actorCtx context.Context
 
-	mu       sync.Mutex
-	closed   bool
-	queue    []exchangeCmd
-	notifyCh chan struct{}
+	mu         sync.Mutex
+	closed     bool
+	queue      []exchangeCmd
+	notifyCh   chan struct{}
+	reqBody    io.Reader
+	reqReading bool
+	reqEOF     bool
+	reqErr     error
+	reqReadWG  sync.WaitGroup
 }
 
-func newHTTPExchange(mgr *httpManager, srv *httpServer) *httpExchange {
+func newHTTPExchange(mgr *httpManager, srv *httpServer, reqBody io.Reader) *httpExchange {
 	return &httpExchange{
 		id:       mgr.allocID(),
 		mgr:      mgr,
@@ -233,6 +240,8 @@ func newHTTPExchange(mgr *httpManager, srv *httpServer) *httpExchange {
 		owner:    srv.owner,
 		actorCtx: srv.actorCtx,
 		notifyCh: make(chan struct{}, 1),
+		reqBody:  reqBody,
+		reqEOF:   reqBody == nil,
 	}
 }
 
@@ -271,12 +280,20 @@ func (ex *httpExchange) popAll() []exchangeCmd {
 	return cmds
 }
 
-func (ex *httpExchange) finish() {
+func (ex *httpExchange) finish(rc *stdhttp.ResponseController) {
 	ex.mu.Lock()
 	ex.closed = true
+	reading := ex.reqReading
 	rem := ex.queue
 	ex.queue = nil
 	ex.mu.Unlock()
+
+	if reading && rc != nil {
+		// Unblock any active request-body read before ServeHTTP returns so r.Body
+		// is never touched after ServeHTTP exits.
+		_ = rc.SetReadDeadline(time.Now())
+	}
+	ex.reqReadWG.Wait()
 
 	ex.mgr.removeExchange(ex.id)
 	for _, cmd := range rem {
@@ -304,7 +321,8 @@ func (srv *httpServer) ServeHTTP(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 		if r.Body != nil {
 			reqBodyReader = r.Body
 			if srv.maxBodyBytes > 0 {
-				reqBodyReader = stdhttp.MaxBytesReader(w, r.Body, srv.maxBodyBytes)
+				// Pass nil ResponseWriter so concurrent req:read() goroutines never touch w.
+				reqBodyReader = stdhttp.MaxBytesReader(nil, r.Body, srv.maxBodyBytes)
 			}
 		}
 	} else if r.Body != nil && !isWSUpgrade {
@@ -343,12 +361,18 @@ func (srv *httpServer) ServeHTTP(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 		reqData.tlsServerName = r.TLS.ServerName
 	}
 
-	ex := newHTTPExchange(srv.mgr, srv)
+	rc := stdhttp.NewResponseController(w)
+	if srv.streamRequestBody && !isWSUpgrade {
+		// Enable full-duplex before exposing reqBodyReader to Lua so concurrent
+		// req:read() and res:write() never race on response writer flags.
+		_ = rc.EnableFullDuplex()
+	}
+	ex := newHTTPExchange(srv.mgr, srv, reqBodyReader)
 	if !srv.mgr.addExchange(ex) {
 		stdhttp.Error(w, "server closed", stdhttp.StatusServiceUnavailable)
 		return
 	}
-	defer ex.finish()
+	defer ex.finish(rc)
 
 	if !srv.mgr.pushEvent(srv.owner, &httpEvent{
 		kind:       evServerRequest,
@@ -360,10 +384,8 @@ func (srv *httpServer) ServeHTTP(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 		return
 	}
 
-	rc := stdhttp.NewResponseController(w)
 	headersSent := false
 	streaming := false
-	reqEOF := reqBodyReader == nil
 
 	for {
 		cmds := ex.popAll()
@@ -413,9 +435,6 @@ func (srv *httpServer) ServeHTTP(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 				if status < 100 || status > 599 {
 					status = stdhttp.StatusOK
 				}
-				if srv.streamRequestBody {
-					_ = rc.EnableFullDuplex()
-				}
 				applyHeaders(w.Header(), cmd.headers)
 				w.WriteHeader(status)
 				_ = rc.Flush()
@@ -459,38 +478,6 @@ func (srv *httpServer) ServeHTTP(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 				}
 				if cmd.opID != 0 {
 					srv.mgr.pushOpResult(srv.owner, cmd.opID, true, nil, "", nil)
-				}
-
-			case cmdReqRead:
-				if reqEOF {
-					if cmd.opID != 0 {
-						srv.mgr.pushOpResult(srv.owner, cmd.opID, true, nil, "", nil)
-					}
-					continue
-				}
-				sz := cmd.maxBytes
-				if sz <= 0 {
-					sz = 32 * 1024
-				}
-				buf := make([]byte, sz)
-				n, rerr := reqBodyReader.Read(buf)
-				if n > 0 {
-					if errors.Is(rerr, io.EOF) {
-						reqEOF = true
-					}
-					if cmd.opID != 0 {
-						srv.mgr.pushOpResult(srv.owner, cmd.opID, true, buf[:n], "", nil)
-					}
-				} else if errors.Is(rerr, io.EOF) {
-					reqEOF = true
-					if cmd.opID != 0 {
-						srv.mgr.pushOpResult(srv.owner, cmd.opID, true, nil, "", nil)
-					}
-				} else {
-					reqEOF = true
-					if cmd.opID != 0 {
-						srv.mgr.pushOpResult(srv.owner, cmd.opID, false, nil, rerr.Error(), nil)
-					}
 				}
 
 			case cmdResUpgradeWS:
@@ -538,11 +525,16 @@ func (srv *httpServer) ServeHTTP(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 					}
 					return
 				}
-				ws := srv.mgr.registerWS(conn, srv.owner, srv.id, srv.actorCtx, wsCfg.runtime)
+				ws := srv.mgr.registerWS(conn, srv.owner, srv, srv.actorCtx, wsCfg.runtime)
 				if ws == nil {
 					_ = conn.CloseNow()
 					if cmd.opID != 0 {
-						srv.mgr.pushOpResult(srv.owner, cmd.opID, false, nil, "http manager closed", nil)
+						srv.mgr.pushOpResult(srv.owner, cmd.opID, false, nil, "server closed", nil)
+					}
+					for _, rest := range cmds[i+1:] {
+						if rest.opID != 0 {
+							srv.mgr.pushOpResult(srv.owner, rest.opID, false, nil, "http exchange closed", nil)
+						}
 					}
 					return
 				}
@@ -560,9 +552,11 @@ func (srv *httpServer) ServeHTTP(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 						srv.mgr.pushOpResult(srv.owner, rest.opID, false, nil, "http exchange upgraded to websocket", nil)
 					}
 				}
-				ex.finish()
+				ex.finish(rc)
 				select {
 				case <-ws.doneCh:
+				case <-srv.closedCh:
+					ws.closeNow()
 				case <-srv.actorCtx.Done():
 					ws.closeNow()
 				case <-srv.mgr.closeCh:
@@ -875,7 +869,8 @@ func (m *httpManager) checkExchangeOwner(s *moelua.State, exID int64) (*httpExch
 	return ex, nil
 }
 
-// lReqRead(exchange_id, op_id[, max_bytes]) reads one chunk from a streamed request body.
+// lReqRead(exchange_id, op_id[, max_bytes]) reads one chunk from a streamed request body
+// independently of the response command loop so full-duplex handlers can read and write concurrently.
 func (m *httpManager) lReqRead(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 	if len(args) < 2 {
 		return nil, errors.New("req_read requires (exchange_id, op_id[, max_bytes])")
@@ -903,9 +898,64 @@ func (m *httpManager) lReqRead(s *moelua.State, args []moelua.Value) ([]moelua.V
 	if err != nil {
 		return []moelua.Value{moelua.Bool(false), mustString(s, err.Error())}, nil
 	}
-	if !ex.enqueue(exchangeCmd{kind: cmdReqRead, opID: uint64(opID), maxBytes: maxBytes}) {
+
+	ex.mu.Lock()
+	if ex.closed {
+		ex.mu.Unlock()
 		return []moelua.Value{moelua.Bool(false), mustString(s, "http exchange closed")}, nil
 	}
+	if ex.reqErr != nil {
+		rerr := ex.reqErr
+		ex.reqErr = nil
+		ex.reqEOF = true
+		ex.mu.Unlock()
+		m.pushOpResult(ex.owner, uint64(opID), false, nil, rerr.Error(), nil)
+		return []moelua.Value{moelua.Bool(true)}, nil
+	}
+	if ex.reqEOF {
+		ex.mu.Unlock()
+		m.pushOpResult(ex.owner, uint64(opID), true, nil, "", nil)
+		return []moelua.Value{moelua.Bool(true)}, nil
+	}
+	if ex.reqReading {
+		ex.mu.Unlock()
+		return []moelua.Value{moelua.Bool(false), mustString(s, "concurrent read on request body")}, nil
+	}
+	ex.reqReading = true
+	reader := ex.reqBody
+	ex.reqReadWG.Add(1)
+	ex.mu.Unlock()
+
+	owner := ex.owner
+	reqOpID := uint64(opID)
+	go func() {
+		defer ex.reqReadWG.Done()
+		buf := make([]byte, maxBytes)
+		n, rerr := reader.Read(buf)
+
+		ex.mu.Lock()
+		ex.reqReading = false
+		if errors.Is(rerr, io.EOF) {
+			ex.reqEOF = true
+		} else if rerr != nil {
+			if n > 0 {
+				ex.reqErr = rerr
+			} else {
+				ex.reqEOF = true
+			}
+		}
+		ex.mu.Unlock()
+
+		if n > 0 {
+			m.pushOpResult(owner, reqOpID, true, buf[:n], "", nil)
+			return
+		}
+		if errors.Is(rerr, io.EOF) {
+			m.pushOpResult(owner, reqOpID, true, nil, "", nil)
+			return
+		}
+		m.pushOpResult(owner, reqOpID, false, nil, rerr.Error(), nil)
+	}()
 	return []moelua.Value{moelua.Bool(true)}, nil
 }
 

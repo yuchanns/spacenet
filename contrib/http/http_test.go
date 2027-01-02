@@ -1106,3 +1106,195 @@ end)
 		t.Fatalf("stop failed: %v", err)
 	}
 }
+
+func TestConcurrentFullDuplexAndServerShutdownWS(t *testing.T) {
+	customFS := fstest.MapFS{
+		"service/main.lua": &fstest.MapFile{Data: []byte(`
+local spacenet = require "spacenet"
+require "spacenet.manager"
+local http = require "spacenet.http"
+
+spacenet.start(function()
+	local srv = assert(http.listen("127.0.0.1:0", function(req, res)
+		if req.path == "/concurrent" then
+			assert(res:start_stream(200, { ["X-Concurrent"] = "1" }))
+			local read_done = false
+			local read_buf = {}
+			spacenet.fork(function()
+				while true do
+					local chunk, err = req:read(1024)
+					assert(err == nil, "concurrent req:read err: " .. tostring(err))
+					if chunk == nil then
+						break
+					end
+					read_buf[#read_buf + 1] = chunk
+				end
+				read_done = true
+			end)
+			-- Give forked req:read() time to block on the paused client upload,
+			-- then write response data concurrently while req:read() is still blocked.
+			spacenet.sleep(3)
+			assert(res:write("early-push:"))
+			while not read_done do
+				spacenet.sleep(1)
+			end
+			assert(res:write("got:" .. table.concat(read_buf)))
+			res:close()
+		elseif req.path == "/early-finish" then
+			-- Start a req:read() that blocks on an unfinished upload, then finish response early.
+			spacenet.fork(function()
+				req:read(1024)
+			end)
+			spacenet.sleep(3)
+			res:send(200, "early-done")
+		elseif req.path == "/ws-hold" then
+			local ws = assert(res:upgrade())
+			ws:send("ready", false)
+			ws:receive()
+		end
+	end, { stream_request_body = true }))
+
+	spacenet.error("CONC_ADDR=" .. srv:addr())
+	spacenet.dispatch("lua", function(_, _, cmd)
+		if cmd == "close_server" then
+			local ok, err = srv:close(1000)
+			spacenet.ret(spacenet.pack(ok, err))
+			spacenet.exit()
+		end
+	end)
+	spacenet.register(".conc_main")
+	spacenet.error("CONC_READY")
+end)
+`)},
+	}
+
+	logs := &syncBuf{}
+	node, err := spacenet.New(
+		spacenet.WithThreads(4),
+		spacenet.WithLogOutput(logs),
+		spacenet.WithContrib(sphttp.New()),
+		spacenet.WithFS(customFS),
+		spacenet.WithStart("main"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.Close()
+	if err := node.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitLog(t, logs, "CONC_READY", 15*time.Second)
+
+	var addr string
+	for _, line := range strings.Split(logs.String(), "\n") {
+		if idx := strings.Index(line, "CONC_ADDR="); idx >= 0 {
+			addr = strings.TrimSpace(line[idx+len("CONC_ADDR="):])
+		}
+	}
+	if addr == "" {
+		t.Fatalf("missing CONC_ADDR:\n%s", logs.String())
+	}
+
+	// 1. Concurrent req:read() blocked on paused upload MUST NOT block res:write().
+	pr, pw := io.Pipe()
+	req, _ := stdhttp.NewRequest(stdhttp.MethodPost, "http://"+addr+"/concurrent", pr)
+	respCh := make(chan *stdhttp.Response, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		r, e := stdhttp.DefaultClient.Do(req)
+		if e != nil {
+			errCh <- e
+			return
+		}
+		respCh <- r
+	}()
+	var resp *stdhttp.Response
+	select {
+	case resp = <-respCh:
+	case e := <-errCh:
+		t.Fatalf("concurrent duplex failed: %v", e)
+	case <-time.After(3 * time.Second):
+		t.Fatal("concurrent duplex headers blocked by req:read()")
+	}
+	earlyBuf := make([]byte, len("early-push:"))
+	readCh := make(chan error, 1)
+	go func() {
+		_, e := io.ReadFull(resp.Body, earlyBuf)
+		readCh <- e
+	}()
+	select {
+	case e := <-readCh:
+		if e != nil || string(earlyBuf) != "early-push:" {
+			t.Fatalf("early-push read failed: %q err=%v", string(earlyBuf), e)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("res:write() blocked while req:read() waited on paused upload")
+	}
+	go func() {
+		_, _ = pw.Write([]byte("late-upload"))
+		_ = pw.Close()
+	}()
+	tail, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil || string(tail) != "got:late-upload" {
+		t.Fatalf("concurrent tail = %q err=%v", string(tail), err)
+	}
+
+	// 2. Early res:send() while req:read() is blocked must unblock cleanly without hanging.
+	pr2, pw2 := io.Pipe()
+	defer pw2.Close()
+	req2, _ := stdhttp.NewRequest(stdhttp.MethodPost, "http://"+addr+"/early-finish", pr2)
+	resp2Ch := make(chan *stdhttp.Response, 1)
+	err2Ch := make(chan error, 1)
+	go func() {
+		r, e := stdhttp.DefaultClient.Do(req2)
+		if e != nil {
+			err2Ch <- e
+			return
+		}
+		resp2Ch <- r
+	}()
+	select {
+	case r2 := <-resp2Ch:
+		b2, _ := io.ReadAll(r2.Body)
+		_ = r2.Body.Close()
+		if r2.StatusCode != 200 || string(b2) != "early-done" {
+			t.Fatalf("early-finish = %d %q", r2.StatusCode, string(b2))
+		}
+	case e := <-err2Ch:
+		t.Fatalf("early-finish failed: %v", e)
+	case <-time.After(3 * time.Second):
+		t.Fatal("early-finish hung waiting on blocked req:read()")
+	}
+
+	// 3. Server shutdown cleanly closes active upgraded WebSockets without hanging.
+	wsCtx, wsCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer wsCancel()
+	wsConn, _, err := websocket.Dial(wsCtx, "ws://"+addr+"/ws-hold", nil)
+	if err != nil {
+		t.Fatalf("ws-hold dial failed: %v", err)
+	}
+	_, readyMsg, err := wsConn.Read(wsCtx)
+	if err != nil || string(readyMsg) != "ready" {
+		t.Fatalf("ws-hold ready = %q err=%v", string(readyMsg), err)
+	}
+	wsClosedCh := make(chan error, 1)
+	go func() {
+		_, _, e := wsConn.Read(wsCtx)
+		wsClosedCh <- e
+	}()
+
+	closeCtx, closeCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer closeCancel()
+	if _, err := node.Call(closeCtx, ".conc_main", "close_server"); err != nil {
+		t.Fatalf("close_server failed or hung: %v", err)
+	}
+	select {
+	case e := <-wsClosedCh:
+		if e == nil {
+			t.Fatal("expected ws-hold to close on server shutdown")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("active websocket stayed open after server shutdown")
+	}
+}

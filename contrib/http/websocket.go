@@ -77,7 +77,7 @@ type wsConn struct {
 	reason    string
 }
 
-func (m *httpManager) registerWS(conn *websocket.Conn, owner uint32, serverID uint64, actorCtx context.Context, cfg wsRuntimeConfig) *wsConn {
+func (m *httpManager) registerWS(conn *websocket.Conn, owner uint32, srv *httpServer, actorCtx context.Context, cfg wsRuntimeConfig) *wsConn {
 	maxMsg := cfg.maxMessageBytes
 	if maxMsg == 0 {
 		maxMsg = defaultWSMaxMsgBytes
@@ -87,6 +87,11 @@ func (m *httpManager) registerWS(conn *websocket.Conn, owner uint32, serverID ui
 	qSize := cfg.recvQueueSize
 	if qSize <= 0 {
 		qSize = defaultWSRecvQueueSize
+	}
+
+	var serverID uint64
+	if srv != nil {
+		serverID = srv.id
 	}
 
 	lifeCtx, lifeCancel := context.WithCancel(actorCtx)
@@ -115,7 +120,7 @@ func (m *httpManager) registerWS(conn *websocket.Conn, owner uint32, serverID ui
 	ws.recordActivity()
 
 	m.mu.Lock()
-	if m.closed {
+	if m.closed || (srv != nil && srv.closed) {
 		m.mu.Unlock()
 		stopClose()
 		ws.stopActor()
@@ -619,7 +624,7 @@ func (m *httpManager) lWSConnect(s *moelua.State, args []moelua.Value) ([]moelua
 			m.pushOpResult(owner, reqOpID, false, nil, derr.Error(), respInfo)
 			return
 		}
-		ws := m.registerWS(conn, owner, 0, actorCtx, rtCfg)
+		ws := m.registerWS(conn, owner, nil, actorCtx, rtCfg)
 		if ws == nil {
 			_ = conn.CloseNow()
 			m.pushOpResult(owner, reqOpID, false, nil, "http manager closed", nil)
