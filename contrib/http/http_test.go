@@ -2278,16 +2278,17 @@ end)
 }
 
 func TestSendClientDisconnectFiresOnClose(t *testing.T) {
+	const bodySize = 131072
 	for _, proto := range []struct {
-		name     string
-		h2c      bool
-		bodySize int
+		name string
+		h2c  bool
 	}{
-		{name: "h2c", h2c: true, bodySize: 131072},
-		{name: "http1", h2c: false, bodySize: 12 << 20},
+		{name: "h2c", h2c: true},
+		{name: "http1", h2c: false},
 	} {
 		for _, path := range []string{"ok", "send", "auto"} {
 			t.Run(proto.name+"/"+path, func(t *testing.T) {
+				streamReq := !proto.h2c && path != "ok"
 				customFS := fstest.MapFS{
 					"service/main.lua": &fstest.MapFile{Data: []byte(fmt.Sprintf(`
 local sn <const> = require "spacenet.manager"
@@ -2295,9 +2296,15 @@ local http <const> = require "spacenet.http"
 
 sn.start(function()
 	local calls, done, ok, closed = 0, false, false, false
+	local entered, gate = false, nil
 	local srv = assert(http.listen("127.0.0.1:0", function(req, res)
 		if req.path == "/ping" then return "online" end
 		res:on_close(function() calls = calls + 1 end)
+		if req.method == "POST" then
+			entered = true
+			gate = coroutine.running()
+			sn.wait()
+		end
 		local body = string.rep("x", %d)
 		if req.path == "/auto" then
 			return 200, body
@@ -2305,16 +2312,24 @@ sn.start(function()
 		ok = res:send(200, body)
 		closed = res:is_closed()
 		done = true
-	end, { h2c = true }))
+	end, { h2c = true, stream_request_body = %t }))
 	sn.dispatch("lua", function(_, _, key)
 		if key == "addr" then sn.retpack(srv:addr())
+		elseif key == "entered" then sn.retpack(entered)
+		elseif key == "release" then
+			if gate then
+				local co = gate
+				gate = nil
+				sn.wakeup(co)
+			end
+			sn.retpack(true)
 		elseif key == "stats" then sn.retpack(calls, done, ok or false, closed)
-		elseif key == "stop" then sn.retpack(srv:close(500)) end
+		elseif key == "stop" then sn.retpack(srv:close(2000)) end
 	end)
 	sn.register(".disc")
 	sn.error("DISC_READY")
 end)
-`, proto.bodySize))},
+`, bodySize, streamReq))},
 				}
 
 				logs := &syncBuf{}
@@ -2344,7 +2359,8 @@ end)
 					return v
 				}
 
-				addr := "http://" + call("addr")[0].(string)
+				rawAddr := call("addr")[0].(string)
+				addr := "http://" + rawAddr
 				var protos stdhttp.Protocols
 				if proto.h2c {
 					protos.SetUnencryptedHTTP2(true)
@@ -2352,39 +2368,59 @@ end)
 					protos.SetHTTP1(true)
 				}
 				tr := &stdhttp.Transport{
-					Protocols:      &protos,
-					ReadBufferSize: 4096,
-					HTTP2:          &stdhttp.HTTP2Config{MaxReceiveBufferPerStream: 65536},
-				}
-				if !proto.h2c {
-					dialer := &net.Dialer{}
-					tr.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
-						c, err := dialer.DialContext(ctx, network, address)
-						if tc, ok := c.(*net.TCPConn); ok {
-							_ = tc.SetReadBuffer(4096)
-						}
-						return c, err
-					}
+					Protocols: &protos,
+					HTTP2:     &stdhttp.HTTP2Config{MaxReceiveBufferPerStream: 65536},
 				}
 				defer tr.CloseIdleConnections()
 				client := &stdhttp.Client{Timeout: 5 * time.Second, Transport: tr}
 
-				resp, err := client.Get(addr + "/" + path)
-				if err != nil {
-					t.Fatalf("GET /%s: %v", path, err)
-				}
-				if path == "ok" {
-					body, rerr := io.ReadAll(resp.Body)
-					_ = resp.Body.Close()
-					if rerr != nil || len(body) != proto.bodySize {
-						t.Fatalf("GET /ok body len=%d err=%v", len(body), rerr)
+				if streamReq {
+					conn, err := net.DialTimeout("tcp", rawAddr, 5*time.Second)
+					if err != nil {
+						t.Fatalf("dial %s: %v", rawAddr, err)
 					}
-				} else {
-					if proto.h2c {
-						time.Sleep(60 * time.Millisecond)
+					if tc, ok := conn.(*net.TCPConn); ok {
+						if err := tc.SetLinger(0); err != nil {
+							_ = conn.Close()
+							t.Fatalf("SetLinger(0): %v", err)
+						}
 					}
-					_ = resp.Body.Close()
+					reqLine := fmt.Sprintf("POST /%s HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\n", path)
+					if _, err := io.WriteString(conn, reqLine); err != nil {
+						_ = conn.Close()
+						t.Fatalf("write request: %v", err)
+					}
+					deadline := time.Now().Add(5 * time.Second)
+					for call("entered")[0] != true {
+						if time.Now().After(deadline) {
+							_ = conn.Close()
+							t.Fatal("handler did not enter")
+						}
+						time.Sleep(5 * time.Millisecond)
+					}
+					_ = conn.Close()
+					time.Sleep(50 * time.Millisecond)
+					if before := call("stats"); before[0] != int64(0) || before[1] != false {
+						t.Fatalf("expected exchange still open before cmdResSend, got %+v", before)
+					}
+					call("release")
 					time.Sleep(150 * time.Millisecond)
+				} else {
+					resp, err := client.Get(addr + "/" + path)
+					if err != nil {
+						t.Fatalf("GET /%s: %v", path, err)
+					}
+					if path == "ok" {
+						body, rerr := io.ReadAll(resp.Body)
+						_ = resp.Body.Close()
+						if rerr != nil || len(body) != bodySize {
+							t.Fatalf("GET /ok body len=%d err=%v", len(body), rerr)
+						}
+					} else {
+						time.Sleep(60 * time.Millisecond)
+						_ = resp.Body.Close()
+						time.Sleep(150 * time.Millisecond)
+					}
 				}
 
 				ping, err := client.Get(addr + "/ping")
@@ -2403,6 +2439,9 @@ end)
 						t.Fatalf("ok stats = %+v", stats)
 					}
 					return
+				}
+				if path == "send" && (stats[1] != true || stats[2] != false || stats[3] != true) {
+					t.Fatalf("%s/%s expected write failure stats, got %+v", proto.name, path, stats)
 				}
 				if stats[0] != int64(1) {
 					t.Fatalf("%s/%s expected 1 on_close callback after client disconnect, got %+v", proto.name, path, stats)
