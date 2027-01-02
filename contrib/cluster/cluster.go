@@ -578,7 +578,7 @@ func lUnpackResponse(s *moelua.State, args []moelua.Value) ([]moelua.Value, erro
 	if len(buf) < 5 {
 		return nil, nil
 	}
-	session := uint32(buf[0]) | uint32(buf[1])<<8 | uint32(buf[2])<<16 | uint32(buf[3])<<24
+	session := binary.LittleEndian.Uint32([]byte(buf[:4]))
 	switch buf[4] {
 	case 0:
 		sv, err := s.NewString(buf[5:])
@@ -596,7 +596,7 @@ func lUnpackResponse(s *moelua.State, args []moelua.Value) ([]moelua.Value, erro
 		if len(buf) != 9 {
 			return nil, nil
 		}
-		sz := uint32(buf[5]) | uint32(buf[6])<<8 | uint32(buf[7])<<16 | uint32(buf[8])<<24
+		sz := binary.LittleEndian.Uint32([]byte(buf[5:9]))
 		return []moelua.Value{moelua.Int(int64(session)), moelua.Bool(true), moelua.Int(int64(sz)), moelua.Bool(true)}, nil
 	case 3:
 		sv, err := s.NewString(buf[5:])

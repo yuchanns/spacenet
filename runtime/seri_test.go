@@ -3,6 +3,7 @@ package runtime
 import (
 	"bytes"
 	"io/fs"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -147,36 +148,38 @@ func TestSeriGoValuesValidationAndRoundTrip(t *testing.T) {
 	invalidCases := []struct {
 		name string
 		wire []byte
-		want string
 	}{
 		{
 			name: "non_comparable_table_key",
 			wire: nonCompWire,
-			want: "non-comparable",
 		},
 		{
 			name: "non_integer_extended_array_size_tag",
 			wire: []byte{combineType(seriTypeTable, seriMaxCookie-1), combineType(seriTypeBoolean, 1)},
-			want: "invalid",
 		},
 		{
 			name: "negative_extended_array_size",
 			wire: append([]byte{combineType(seriTypeTable, seriMaxCookie-1)}, appendSeriInt(nil, -5)...),
-			want: "invalid",
 		},
 	}
 	for _, tc := range invalidCases {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := UnpackGoValues(tc.wire); err == nil {
-				t.Fatalf("expected error (%s) for invalid Go seri wire", tc.want)
+				t.Fatal("expected error for invalid Go seri wire")
 			}
 		})
 	}
 
-	// PackGoValues / UnpackGoValues symmetry for map[any]any and narrow integer types.
+	// PackGoValues / UnpackGoValues symmetry for narrow integers, map[any]any, and []byte with embedded NUL.
 	orig := []any{
 		int8(-7), int16(300), uint(9), uint8(250), uint16(60000),
 		map[any]any{int64(1): "one", "k": true},
+		[]byte("A\x00B"),
+	}
+	want := []any{
+		int64(-7), int64(300), int64(9), int64(250), int64(60000),
+		map[any]any{int64(1): "one", "k": true},
+		"A\x00B",
 	}
 	goWire, err := PackGoValues(orig...)
 	if err != nil {
@@ -185,6 +188,9 @@ func TestSeriGoValuesValidationAndRoundTrip(t *testing.T) {
 	rtVals, err := UnpackGoValues(goWire)
 	if err != nil {
 		t.Fatalf("UnpackGoValues failed: %v", err)
+	}
+	if !reflect.DeepEqual(rtVals, want) {
+		t.Fatalf("UnpackGoValues = %#v, want %#v", rtVals, want)
 	}
 	if _, err := PackGoValues(rtVals...); err != nil {
 		t.Fatalf("re-packing UnpackGoValues output failed: %v", err)
