@@ -216,7 +216,8 @@ func buildServerTLSConfig(base *tls.Config, node *runtime.Node, o *tlsOpts) (*tl
 		if hasCert {
 			cfg.Certificates = []tls.Certificate{cert}
 		}
-		if o.clientCAFile != "" || o.clientCAPEM != "" {
+		hasClientCAOverride := o.clientCAFile != "" || o.clientCAPEM != ""
+		if hasClientCAOverride {
 			pool := x509.NewCertPool()
 			if err := appendCertPool(pool, node, o.clientCAFile, o.clientCAPEM); err != nil {
 				return nil, err
@@ -225,7 +226,7 @@ func buildServerTLSConfig(base *tls.Config, node *runtime.Node, o *tlsOpts) (*tl
 		}
 		switch strings.ToLower(strings.TrimSpace(o.clientAuth)) {
 		case "":
-			if cfg.ClientCAs != nil {
+			if hasClientCAOverride {
 				cfg.ClientAuth = tls.RequireAndVerifyClientCert
 			}
 		case "none":

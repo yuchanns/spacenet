@@ -974,6 +974,22 @@ spacenet.start(function()
 	assert(r_tls.status == 200 and r_tls.body == "no-mtls-ok", "client_auth=none override failed")
 	assert(tls_srv:close())
 
+	-- 1b. Preserving base ClientAuth when listener omits client_auth and client_ca_*
+	local preserve_srv = assert(http.listen("127.0.0.1:0", function(req, res)
+		return 200, "preserve-base-ok"
+	end, {
+		tls = {
+			cert_file = "certs/server.crt",
+			key_file = "certs/server.key",
+		},
+	}))
+	-- Base config has ClientAuth=RequireAndVerifyClientCert, so omitting client cert must fail.
+	local r_mtls_fail, r_mtls_err = http.get("https://" .. preserve_srv:addr() .. "/check", {
+		tls = { insecure_skip_verify = false, ca_file = "certs/ca.pem" },
+	})
+	assert(r_mtls_fail == nil and r_mtls_err ~= nil, "expected inherited mTLS enforcement")
+	assert(preserve_srv:close())
+
 	-- 2. Full-duplex HTTP/1.1 streaming + WS handshake header forwarding + <close> error unwind
 	local srv = assert(http.listen("127.0.0.1:0", function(req, res)
 		if req.path == "/duplex" then
@@ -1308,4 +1324,57 @@ end)
 	case <-time.After(2 * time.Second):
 		t.Fatal("active websocket stayed open after server shutdown")
 	}
+}
+
+func TestBaseTLSClientAuthPreservedWithoutOverride(t *testing.T) {
+	pki := generateTestPKI(t)
+	customFS := fstest.MapFS{
+		"certs/ca.pem":     &fstest.MapFile{Data: []byte(pki.caPEM)},
+		"certs/server.crt": &fstest.MapFile{Data: []byte(pki.serverCRT)},
+		"certs/server.key": &fstest.MapFile{Data: []byte(pki.serverKEY)},
+		"service/main.lua": &fstest.MapFile{Data: []byte(`
+local spacenet = require "spacenet"
+local http = require "spacenet.http"
+
+spacenet.start(function()
+	local srv = assert(http.listen("127.0.0.1:0", function(req, res)
+		return 200, "optional-mtls-ok"
+	end, {
+		tls = {
+			cert_file = "certs/server.crt",
+			key_file = "certs/server.key",
+		},
+	}))
+	-- Base config uses VerifyClientCertIfGiven with ClientCAs; omitting client cert must still succeed.
+	local r = assert(http.get("https://" .. srv:addr() .. "/ok", {
+		tls = { ca_file = "certs/ca.pem" },
+	}))
+	assert(r.status == 200 and r.body == "optional-mtls-ok", "unexpected resp: " .. tostring(r.body))
+	assert(srv:close())
+	spacenet.error("BASE_CLIENT_AUTH_PRESERVED_OK")
+	spacenet.exit()
+end)
+`)},
+	}
+
+	logs := &syncBuf{}
+	node, err := spacenet.New(
+		spacenet.WithThreads(4),
+		spacenet.WithLogOutput(logs),
+		spacenet.WithContrib(sphttp.New(sphttp.WithBaseTLSConfig(&tls.Config{
+			MinVersion: tls.VersionTLS12,
+			ClientCAs:  pki.caPool,
+			ClientAuth: tls.VerifyClientCertIfGiven,
+		}))),
+		spacenet.WithFS(customFS),
+		spacenet.WithStart("main"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.Close()
+	if err := node.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitLog(t, logs, "BASE_CLIENT_AUTH_PRESERVED_OK", 10*time.Second)
 }
