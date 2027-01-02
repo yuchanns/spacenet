@@ -244,7 +244,6 @@ const (
 	cmdResStreamStart
 	cmdResStreamWrite
 	cmdResClose
-	cmdResAbort
 	cmdResUpgradeWS
 )
 
@@ -271,7 +270,7 @@ type httpExchange struct {
 	abortStatus int
 	abortMsg    string
 	writing     bool
-	rc          *stdhttp.ResponseController
+	writer      stdhttp.ResponseWriter
 	abortWG     sync.WaitGroup
 	queue       []exchangeCmd
 	notifyCh    chan struct{}
@@ -282,14 +281,14 @@ type httpExchange struct {
 	reqReadWG   sync.WaitGroup
 }
 
-func newHTTPExchange(mgr *httpManager, srv *httpServer, reqBody io.Reader, rc *stdhttp.ResponseController) *httpExchange {
+func newHTTPExchange(mgr *httpManager, srv *httpServer, reqBody io.Reader, writer stdhttp.ResponseWriter) *httpExchange {
 	return &httpExchange{
 		id:       mgr.allocID(),
 		mgr:      mgr,
 		serverID: srv.id,
 		owner:    srv.owner,
 		actorCtx: srv.actorCtx,
-		rc:       rc,
+		writer:   writer,
 		notifyCh: make(chan struct{}, 1),
 		reqBody:  reqBody,
 		reqEOF:   reqBody == nil,
@@ -322,17 +321,17 @@ func (ex *httpExchange) abort(status int, msg string) {
 		ex.abortStatus = status
 		ex.abortMsg = msg
 	}
-	var interruptRC *stdhttp.ResponseController
-	if ex.writing && ex.rc != nil {
-		interruptRC = ex.rc
+	var writer stdhttp.ResponseWriter
+	if ex.writing && ex.writer != nil {
+		writer = ex.writer
 		ex.abortWG.Add(1)
 	}
 	ex.mu.Unlock()
 
-	if interruptRC != nil {
+	if writer != nil {
 		// Unblock any in-flight Write/Flush without holding ex.mu. abortWG ensures
 		// ServeHTTP cannot return (or recycle ResponseWriter) until SetWriteDeadline finishes.
-		_ = interruptRC.SetWriteDeadline(time.Unix(1, 0))
+		_ = stdhttp.NewResponseController(writer).SetWriteDeadline(time.Unix(1, 0))
 		ex.abortWG.Done()
 	}
 
@@ -474,7 +473,7 @@ func (srv *httpServer) ServeHTTP(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 		// req:read() and res:write() never race on response writer flags.
 		_ = rc.EnableFullDuplex()
 	}
-	ex := newHTTPExchange(srv.mgr, srv, reqBodyReader, rc)
+	ex := newHTTPExchange(srv.mgr, srv, reqBodyReader, w)
 	if !srv.mgr.addExchange(ex) {
 		stdhttp.Error(w, "server closed", stdhttp.StatusServiceUnavailable)
 		return
@@ -670,11 +669,7 @@ func (srv *httpServer) ServeHTTP(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 					if cmd.opID != 0 {
 						srv.mgr.pushOpResult(srv.owner, cmd.opID, false, nil, aerr.Error(), nil)
 					}
-					for _, rest := range cmds[i+1:] {
-						if rest.opID != 0 {
-							srv.mgr.pushOpResult(srv.owner, rest.opID, false, nil, "http exchange closed", nil)
-						}
-					}
+					failExchangeOps(srv.mgr, srv.owner, cmds[i+1:], "http exchange closed")
 					return
 				}
 				ws := srv.mgr.registerWS(conn, srv.owner, srv, srv.actorCtx, wsCfg.runtime)
@@ -683,11 +678,7 @@ func (srv *httpServer) ServeHTTP(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 					if cmd.opID != 0 {
 						srv.mgr.pushOpResult(srv.owner, cmd.opID, false, nil, "server closed", nil)
 					}
-					for _, rest := range cmds[i+1:] {
-						if rest.opID != 0 {
-							srv.mgr.pushOpResult(srv.owner, rest.opID, false, nil, "http exchange closed", nil)
-						}
-					}
+					failExchangeOps(srv.mgr, srv.owner, cmds[i+1:], "http exchange closed")
 					return
 				}
 				wsPtr.Store(ws)
@@ -699,11 +690,7 @@ func (srv *httpServer) ServeHTTP(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 				}
 				// Finish exchange immediately so no further HTTP commands target it,
 				// while holding ServeHTTP open until the WebSocket finishes (required for HTTP/2).
-				for _, rest := range cmds[i+1:] {
-					if rest.opID != 0 {
-						srv.mgr.pushOpResult(srv.owner, rest.opID, false, nil, "http exchange upgraded to websocket", nil)
-					}
-				}
+				failExchangeOps(srv.mgr, srv.owner, cmds[i+1:], "http exchange upgraded to websocket")
 				ex.finish(rc)
 				select {
 				case <-ws.doneCh:
@@ -724,30 +711,7 @@ func (srv *httpServer) ServeHTTP(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 				if cmd.opID != 0 {
 					srv.mgr.pushOpResult(srv.owner, cmd.opID, true, nil, "", nil)
 				}
-				for _, rest := range cmds[i+1:] {
-					if rest.opID != 0 {
-						srv.mgr.pushOpResult(srv.owner, rest.opID, false, nil, "http exchange closed", nil)
-					}
-				}
-				return
-
-			case cmdResAbort:
-				if !headersSent {
-					status := cmd.status
-					if status >= 100 && status <= 599 {
-						stdhttp.Error(w, string(cmd.body), status)
-					}
-					headersSent = true
-				}
-				srv.mgr.pushEvent(srv.owner, &httpEvent{
-					kind:       evExchangeClosed,
-					exchangeID: ex.id,
-				})
-				for _, rest := range cmds[i+1:] {
-					if rest.opID != 0 {
-						srv.mgr.pushOpResult(srv.owner, rest.opID, false, nil, "http exchange aborted", nil)
-					}
-				}
+				failExchangeOps(srv.mgr, srv.owner, cmds[i+1:], "http exchange closed")
 				return
 			}
 		}

@@ -2151,3 +2151,128 @@ end)
 		})
 	}
 }
+
+func TestQueuedStreamStartKillthreadReturns503(t *testing.T) {
+	customFS := fstest.MapFS{
+		"service/main.lua": &fstest.MapFile{Data: []byte(`
+local sn <const> = require "spacenet.manager"
+local http <const> = require "spacenet.http"
+
+sn.start(function()
+	local srv = assert(http.listen("127.0.0.1:0", function(req, res)
+		if req.path == "/normal" then
+			assert(res:start_stream(201, { ["X-Begun"] = "yes" }))
+			return
+		end
+		if req.path == "/after-headers" then
+			assert(res:start_stream(201, { ["X-Begun"] = "yes" }))
+			local co = coroutine.running()
+			sn.fork(function() sn.killthread(co) end)
+			sn.sleep(50)
+			return
+		end
+		local co = coroutine.running()
+		sn.fork(function() sn.killthread(co) end)
+		if req.path == "/send" then
+			res:send(202, "ok")
+		elseif req.path == "/start" then
+			res:start_stream(201, { ["X-Begun"] = "yes" })
+		else
+			res:sse_start()
+		end
+	end, { h2c = true }))
+	sn.dispatch("lua", function(_, _, key)
+		if key == "addr" then sn.retpack(srv:addr())
+		elseif key == "stop" then sn.retpack(srv:close(500)) end
+	end)
+	sn.register(".qs")
+	sn.error("QS_READY")
+end)
+`)},
+	}
+
+	logs := &syncBuf{}
+	node, err := spacenet.New(
+		spacenet.WithThreads(2),
+		spacenet.WithLogOutput(logs),
+		spacenet.WithContrib(sphttp.New()),
+		spacenet.WithFS(customFS),
+		spacenet.WithStart("main"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.Close()
+	if err := node.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitLog(t, logs, "QS_READY", 10*time.Second)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	addrRes, err := node.Call(ctx, ".qs", "addr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseURL := "http://" + addrRes[0].(string)
+
+	for _, proto := range []string{"http1", "h2c"} {
+		t.Run(proto, func(t *testing.T) {
+			var protos stdhttp.Protocols
+			if proto == "h2c" {
+				protos.SetUnencryptedHTTP2(true)
+			} else {
+				protos.SetHTTP1(true)
+			}
+			tr := &stdhttp.Transport{Protocols: &protos}
+			defer tr.CloseIdleConnections()
+			client := &stdhttp.Client{Timeout: 5 * time.Second, Transport: tr}
+
+			for _, p := range []string{"/normal", "/after-headers", "/send", "/start", "/sse"} {
+				for i := 0; i < 20; i++ {
+					resp, err := client.Post(baseURL+p, "text/plain", strings.NewReader("x"))
+					if err != nil {
+						if p == "/normal" || p == "/after-headers" {
+							t.Fatalf("%s %s #%d: %v", proto, p, i, err)
+						}
+						// killthread during an in-flight Write/Flush interrupts the stream via SetWriteDeadline.
+						continue
+					}
+					body, rerr := io.ReadAll(resp.Body)
+					_ = resp.Body.Close()
+					if p == "/normal" || p == "/after-headers" {
+						if rerr != nil || resp.StatusCode != 201 || resp.Header.Get("X-Begun") != "yes" {
+							t.Fatalf("%s %s #%d = %d hdr=%v err=%v", proto, p, i, resp.StatusCode, resp.Header, rerr)
+						}
+						continue
+					}
+					if resp.StatusCode == 503 {
+						if rerr != nil {
+							t.Fatalf("%s %s #%d 503 read: %v", proto, p, i, rerr)
+						}
+						continue
+					}
+					switch p {
+					case "/send":
+						if resp.StatusCode == 202 && (rerr != nil || string(body) == "ok") {
+							continue
+						}
+					case "/start":
+						if resp.StatusCode == 201 && resp.Header.Get("X-Begun") == "yes" {
+							continue
+						}
+					case "/sse":
+						if resp.StatusCode == 200 && strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
+							continue
+						}
+					}
+					t.Fatalf("%s %s #%d got unexpected response: status=%d ct=%q body=%q err=%v", proto, p, i, resp.StatusCode, resp.Header.Get("Content-Type"), string(body), rerr)
+				}
+			}
+		})
+	}
+	stopRes, err := node.Call(ctx, ".qs", "stop")
+	if err != nil || stopRes[0] != true {
+		t.Fatalf("stop = %+v err=%v", stopRes, err)
+	}
+}

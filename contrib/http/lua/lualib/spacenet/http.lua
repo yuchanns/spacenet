@@ -129,12 +129,8 @@ function Response:__close()
 	local id = self._exchange_id
 	if exchanges[id] then
 		if not self._closed and not self._upgraded then
-			if self._streaming then
-				driver.res_abort(id, 0, "")
-			else
-				self._sent = true
-				driver.res_abort(id, 503, "service unavailable")
-			end
+			self._sent = true
+			driver.res_abort(id, 503, "service unavailable")
 			notify_exchange_closed(id)
 		end
 		exchanges[id] = nil
@@ -181,12 +177,9 @@ local function dispatch_http_event(_, _, kind, a, b, c, d, e)
 			local ok, r1, r2, r3 = xpcall(handler, debug_traceback, req, res)
 			if not ok then
 				spacenet.error("http handler error: " .. tostring(r1))
-				if not res._sent and not res._upgraded and not res._closed then
+				if not res._upgraded and not res._closed then
 					res._sent = true
 					driver.res_abort(exchange_id, 500, "internal server error")
-					notify_exchange_closed(exchange_id)
-				elseif res._streaming and not res._closed then
-					driver.res_abort(exchange_id, 0, "")
 					notify_exchange_closed(exchange_id)
 				end
 			elseif not res._sent and not res._upgraded and not res._closed then
