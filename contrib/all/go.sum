@@ -8,8 +8,8 @@ github.com/yuchanns/spacenet/contrib/cluster v0.1.0-alpha.3 h1:utOvGc3dSoDxnmhN4
 github.com/yuchanns/spacenet/contrib/cluster v0.1.0-alpha.3/go.mod h1:/2Fi/owoqdUDIaVrCES234iLoHSqbrB126+SMOnv5Nc=
 github.com/yuchanns/spacenet/contrib/crypt v0.1.0-alpha.3 h1:tg+GsYroA8xQk+FlL1JcGJsqzGBM+1mHi3FfB+amrbw=
 github.com/yuchanns/spacenet/contrib/crypt v0.1.0-alpha.3/go.mod h1:qttC/yaKERRH6EqZFQ4bUa31FP/3yklxhhmbuCFlVDk=
-github.com/yuchanns/spacenet/contrib/http v0.1.0-alpha.3.0.20270102094515-6690e64b62d3 h1:DihrbXXumYuXuC/ONeBnyVpnunooaIPP1HJ3jKfnO2g=
-github.com/yuchanns/spacenet/contrib/http v0.1.0-alpha.3.0.20270102094515-6690e64b62d3/go.mod h1:F+FrNyHut42pWwnmKflXFjuSS+bqLjd27epsocM2mM4=
+github.com/yuchanns/spacenet/contrib/http v0.1.0-alpha.3.0.20270102103034-e5a3ebe8d368 h1:3waOcZGiKCDnb2wLz8C9l/fy5hv980H6mgkTKOKfHp8=
+github.com/yuchanns/spacenet/contrib/http v0.1.0-alpha.3.0.20270102103034-e5a3ebe8d368/go.mod h1:F+FrNyHut42pWwnmKflXFjuSS+bqLjd27epsocM2mM4=
 github.com/yuchanns/spacenet/contrib/share v0.1.0-alpha.3 h1:E16AiCD7ayFmQngaVsoFl6FwGxHQUOLIiAihwpKzD+w=
 github.com/yuchanns/spacenet/contrib/share v0.1.0-alpha.3/go.mod h1:tgbfv5nVgMRnMfrb/oNbJIiU8WkaCpozimr55a9LNiQ=
 github.com/yuchanns/spacenet/contrib/socket v0.1.0-alpha.3.0.20270102084517-ddab0fae31e8 h1:1Mts35uMxmcNStOTDremOjYRKT//cBG1S257Qo6SmF8=
