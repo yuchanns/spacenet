@@ -1154,19 +1154,38 @@ func TestUpstreamTestSocket(t *testing.T) {
 			}
 			_ = conn.Close()
 
-			// Wait for the spawned agent to close and exit cleanly.
-			agentDeadline := time.Now().Add(5 * time.Second)
-			for time.Now().Before(agentDeadline) {
-				if strings.Contains(logs.String(), "KILL self") && strings.Contains(stdout.String(), "connect from ") {
-					break
+			// Wait for the spawned testsocket agent instance to log both the connection and its own exit.
+			agentDone := func() bool {
+				out := logs.String()
+				var agentHandle string
+				for _, line := range strings.Split(out, "\n") {
+					line = strings.TrimSuffix(line, "\r")
+					if h, _, ok := strings.Cut(line, " LAUNCH snlua testsocket agent "); ok && h != "" {
+						agentHandle = h
+						break
+					}
 				}
+				if agentHandle == "" || !strings.Contains(stdout.String(), "connect from ") {
+					return false
+				}
+				wantKill := agentHandle + " KILL self"
+				for _, line := range strings.Split(out, "\n") {
+					if strings.TrimSuffix(line, "\r") == wantKill {
+						return true
+					}
+				}
+				return false
+			}
+			agentDeadline := time.Now().Add(5 * time.Second)
+			for !agentDone() && time.Now().Before(agentDeadline) {
 				time.Sleep(15 * time.Millisecond)
+			}
+			if !agentDone() {
+				t.Fatalf("testsocket agent did not connect and exit cleanly:\nstdout:\n%s\nlogs:\n%s", stdout.String(), logs.String())
 			}
 			if strings.Contains(logs.String(), "lua call [") || strings.Contains(logs.String(), "launch error") {
 				t.Fatalf("testsocket errored:\n%s", logs.String())
 			}
-			// Explicitly close before next subtest rebinds 127.0.0.1:8001.
-			_ = node.Close()
 		})
 	}
 }

@@ -873,28 +873,43 @@ end)
 				if err := node.Start(); err != nil {
 					t.Fatal(err)
 				}
-				deadline := time.Now().Add(8 * time.Second)
-				for time.Now().Before(deadline) {
-					out := stdout.String()
-					if strings.Count(out, "Remote message2") >= 10 && strings.Contains(out, "======>") {
-						break
+				parseOutput := func(out string) (remoteStart, remoteChannel, localFirst bool, remoteFirst, remoteSecond int) {
+					for _, line := range strings.Split(out, "\n") {
+						line = strings.TrimSuffix(line, "\r")
+						if line == "remote start" {
+							remoteStart = true
+							continue
+						}
+						fields := strings.Split(line, "\t")
+						switch {
+						case len(fields) >= 2 && fields[0] == "remote channel" && fields[1] != "":
+							remoteChannel = true
+						case len(fields) == 4 && fields[0] == "======>" && fields[3] == "Remote message":
+							localFirst = true
+						case len(fields) == 2 && strings.Contains(fields[0], " <=== "):
+							switch fields[1] {
+							case "Remote message":
+								remoteFirst++
+							case "Remote message2":
+								remoteSecond++
+							}
+						}
 					}
+					return
+				}
+				isComplete := func(out string) bool {
+					remoteStart, remoteChannel, localFirst, remoteFirst, remoteSecond := parseOutput(out)
+					return remoteStart && remoteChannel && localFirst && remoteFirst >= 10 && remoteSecond >= 10
+				}
+				deadline := time.Now().Add(8 * time.Second)
+				for !isComplete(stdout.String()) && time.Now().Before(deadline) {
 					time.Sleep(15 * time.Millisecond)
 				}
 				out := stdout.String()
-				for _, want := range []string{
-					"remote start",
-					"remote channel\t",
-					"======>",
-					"Remote message",
-					"Remote message2",
-				} {
-					if !strings.Contains(out, want) {
-						t.Fatalf("missing %q in testmulticast2 stdout:\n%s\nlogs:\n%s", want, out, logs.String())
-					}
-				}
-				if got := strings.Count(out, "Remote message2"); got < 10 {
-					t.Fatalf("expected >=10 'Remote message2' deliveries, got %d:\n%s", got, out)
+				if !isComplete(out) {
+					remoteStart, remoteChannel, localFirst, remoteFirst, remoteSecond := parseOutput(out)
+					t.Fatalf("incomplete testmulticast2 output (remoteStart=%v remoteChannel=%v localFirst=%v remoteFirst=%d remoteSecond=%d):\n%s\nlogs:\n%s",
+						remoteStart, remoteChannel, localFirst, remoteFirst, remoteSecond, out, logs.String())
 				}
 				if strings.Contains(logs.String(), "lua call [") || strings.Contains(logs.String(), "launch error") {
 					t.Fatalf("testmulticast2 errored:\n%s", logs.String())
