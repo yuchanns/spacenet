@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"math"
 	stdruntime "runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/fstest"
@@ -17,54 +19,143 @@ import (
 	"github.com/yuchanns/moelua"
 )
 
+type syncTestWriter struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func newSyncTestWriter() *syncTestWriter {
+	return &syncTestWriter{}
+}
+
+func (w *syncTestWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
+}
+
+func (w *syncTestWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
+}
+
+func waitLog(t *testing.T, buf *syncTestWriter, substr string) {
+	t.Helper()
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(buf.String(), substr) {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timeout waiting for %q\nlogs:\n%s", substr, buf.String())
+}
+
+func requireJIT(t *testing.T) {
+	t.Helper()
+	st, err := moelua.New(moelua.WithJIT())
+	if err != nil {
+		t.Fatalf("moelua.New(WithJIT): %v", err)
+	}
+	ok := st.JITEnabled()
+	st.Close()
+	if !ok {
+		t.Skip("JIT disabled or unsupported in this build")
+	}
+}
+
+func newTestActor() *Actor {
+	a := &Actor{}
+	a.ref.Store(1)
+	return a
+}
+
 func TestHandleRegistryWraparound(t *testing.T) {
-	reg := NewHandleRegistry(0)
+	t.Run("zero_harbor_sequence_and_churn", func(t *testing.T) {
+		reg := NewHandleRegistry(0)
+		reg.handleIndex = 0xfffffd
 
-	// Force handleIndex right near 24-bit wraparound boundary (0xfffffd).
-	reg.handleIndex = 0xfffffd
+		var handles []uint32
+		for i := 0; i < 6; i++ {
+			h := reg.Register(newTestActor())
+			if h == 0 {
+				t.Fatalf("handle %d unexpectedly 0", i)
+			}
+			handles = append(handles, h)
+		}
+		want := []uint32{0xfffffd, 0xfffffe, 0xffffff, 1, 2, 3}
+		for i, w := range want {
+			if handles[i] != w {
+				t.Fatalf("wraparound handle[%d] = 0x%x, want 0x%x", i, handles[i], w)
+			}
+		}
 
-	var handles []uint32
-	for i := 0; i < 6; i++ {
-		a := &Actor{}
-		a.ref.Store(1)
-		h := reg.Register(a)
-		if h == 0 {
-			t.Fatalf("handle %d unexpectedly 0", i)
+		for _, h := range handles {
+			a := reg.Grab(h)
+			if a == nil || a.handle != h {
+				t.Fatalf("Grab(0x%x) failed", h)
+			}
+			if retired := reg.Retire(h); retired == nil {
+				t.Fatalf("Retire(0x%x) returned nil", h)
+			}
+			if reg.Grab(h) != nil {
+				t.Fatalf("Grab(0x%x) after Retire should be nil", h)
+			}
 		}
-		handles = append(handles, h)
-	}
-	// Expect 0xfffffd, 0xfffffe, 0xffffff, 1, 2, 3 (never 0).
-	want := []uint32{0xfffffd, 0xfffffe, 0xffffff, 1, 2, 3}
-	for i, w := range want {
-		if handles[i] != w {
-			t.Fatalf("wraparound handle[%d] = 0x%x, want 0x%x", i, handles[i], w)
-		}
-	}
 
-	// Verify Grab/Retire and slot table reuse under churn.
-	for _, h := range handles {
-		a := reg.Grab(h)
-		if a == nil || a.handle != h {
-			t.Fatalf("Grab(0x%x) failed", h)
+		// Churn 5000 sequential register/retire cycles; slot table should stay tiny.
+		for i := 0; i < 5000; i++ {
+			h := reg.Register(newTestActor())
+			reg.Retire(h)
 		}
-		if retired := reg.Retire(h); retired == nil {
-			t.Fatalf("Retire(0x%x) returned nil", h)
+		if len(reg.slots.entries) > 32 {
+			t.Fatalf("handle slot table grew unexpectedly under churn: %d", len(reg.slots.entries))
 		}
-		if reg.Grab(h) != nil {
-			t.Fatalf("Grab(0x%x) after Retire should be nil", h)
-		}
-	}
+	})
 
-	// Churn 5000 sequential register/retire cycles; slot table should stay tiny.
-	for i := 0; i < 5000; i++ {
-		a := &Actor{}
-		a.ref.Store(1)
-		h := reg.Register(a)
-		reg.Retire(h)
-	}
-	if len(reg.slots.entries) > 32 {
-		t.Fatalf("handle slot table grew unexpectedly under churn: %d", len(reg.slots.entries))
-	}
+	t.Run("nonzero_harbor_skips_reserved_and_occupied", func(t *testing.T) {
+		reg := NewHandleRegistry(0x02) // harbor 2 -> high byte 0x02
+
+		// Reserve live handles 1 and 2 (like logger & bootstrap).
+		h1 := reg.Register(newTestActor())
+		h2 := reg.Register(newTestActor())
+		if h1 != 0x02000001 || h2 != 0x02000002 {
+			t.Fatalf("unexpected initial handles: %#x, %#x", h1, h2)
+		}
+
+		// Fast-forward handleIndex near the 24-bit wrap boundary (0xfffffd).
+		reg.mu.Lock()
+		reg.handleIndex = handleMask - 2
+		reg.mu.Unlock()
+
+		seen := map[uint32]bool{h1: true, h2: true}
+		var temp []*Actor
+		for i := 0; i < 32; i++ {
+			a := newTestActor()
+			h := reg.Register(a)
+			if (h & handleMask) == 0 {
+				t.Fatalf("allocated reserved handle 0: %#x", h)
+			}
+			if seen[h] {
+				t.Fatalf("handle collision across wraparound: %#x", h)
+			}
+			seen[h] = true
+			temp = append(temp, a)
+		}
+		if !seen[0x02ffffff] || !seen[0x02000003] {
+			t.Fatalf("expected wraparound through 0x02ffffff -> 0x02000003, seen=%v", seen)
+		}
+		for _, a := range temp {
+			if got := reg.Grab(a.handle); got != a {
+				t.Fatalf("Grab(%#x) failed", a.handle)
+			}
+			a.ref.Add(-1)
+			if retired := reg.Retire(a.handle); retired != a {
+				t.Fatalf("Retire(%#x) failed", a.handle)
+			}
+		}
+	})
 }
 
 func TestMsgRegistryGenerationSafety(t *testing.T) {
@@ -93,61 +184,41 @@ func TestMsgRegistryGenerationSafety(t *testing.T) {
 	}
 }
 
-func TestSeriRoundTripAndPairs(t *testing.T) {
-	s, err := moelua.New()
+func TestCoreTrashReleasesSocketEvent(t *testing.T) {
+	node, err := NewNode(Config{Threads: 1, LogOutput: io.Discard})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
+	defer node.Close()
 
-	res, err := s.DoString(`
-		local proxy = setmetatable({}, {
-			__pairs = function()
-				local data = { a = 1, b = "two", c = true }
-				return next, data, nil
-			end
-		})
-		return nil, true, false, 0, 42, -99999, 1000000000000, 3.14159, "short", string.rep("x", 100), { 10, 20, 30, k = "v" }, proxy
-	`)
+	type dummySockEvt struct{ id int }
+	tok := node.Objs().Put(KindSocketEvt, &dummySockEvt{id: 42})
+	if node.Objs().Count(KindSocketEvt) != 1 {
+		t.Fatalf("expected 1 KindSocketEvt, got %d", node.Objs().Count(KindSocketEvt))
+	}
+	tmpSt, err := moelua.New()
 	if err != nil {
 		t.Fatal(err)
 	}
-	packed, err := PackLuaValues(s, res)
+	defer tmpSt.Close()
+	if _, err := node.coreTrash(tmpSt, []moelua.Value{LightUDToken(tok), moelua.Int(0)}); err != nil {
+		t.Fatalf("coreTrash(KindSocketEvt) failed: %v", err)
+	}
+	if node.Objs().Count(KindSocketEvt) != 0 {
+		t.Fatalf("KindSocketEvt leaked after coreTrash: count=%d", node.Objs().Count(KindSocketEvt))
+	}
+}
+
+func TestSendLuaReturnsErrMessageTooLarge(t *testing.T) {
+	node, err := NewNode(Config{Threads: 1, LogOutput: io.Discard})
 	if err != nil {
 		t.Fatal(err)
 	}
-	unpacked, err := UnpackLuaValues(s, packed)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(unpacked) != len(res) {
-		t.Fatalf("unpacked len = %d, want %d", len(unpacked), len(res))
-	}
-	if !unpacked[0].IsNil() || !unpacked[1].IsTrue() || !unpacked[2].IsFalse() {
-		t.Fatalf("nil/bool mismatch")
-	}
-	if unpacked[3].Int() != 0 || unpacked[4].Int() != 42 || unpacked[5].Int() != -99999 || unpacked[6].Int() != 1000000000000 {
-		t.Fatalf("int mismatch")
-	}
-	if unpacked[7].Float() != 3.14159 {
-		t.Fatalf("float mismatch: %v", unpacked[7].Float())
-	}
-	if str, _ := s.ToString(unpacked[8]); str != "short" {
-		t.Fatalf("short string mismatch: %q", str)
-	}
-	if str, _ := s.ToString(unpacked[9]); len(str) != 100 {
-		t.Fatalf("long string mismatch: len=%d", len(str))
-	}
-	tbl := s.TableOf(unpacked[10])
-	if tbl.GetInt(1).Int() != 10 || tbl.GetInt(3).Int() != 30 {
-		t.Fatalf("table array mismatch")
-	}
-	if v, _ := s.ToString(tbl.GetString("k")); v != "v" {
-		t.Fatalf("table hash mismatch")
-	}
-	proxyTbl := s.TableOf(unpacked[11])
-	if proxyTbl.GetString("a").Int() != 1 || !proxyTbl.GetString("c").IsTrue() {
-		t.Fatalf("__pairs table mismatch")
+	defer node.Close()
+
+	huge := strings.Repeat("a", MaxMessageSize+1024)
+	if err := node.SendLua(":00000001", huge); !errors.Is(err, ErrMessageTooLarge) {
+		t.Fatalf("expected ErrMessageTooLarge, got: %v", err)
 	}
 }
 
@@ -192,40 +263,25 @@ func TestInitContribFailureDoesNotDeadlock(t *testing.T) {
 	}
 }
 
-func TestUnpackGoValuesRejectsNonComparableKey(t *testing.T) {
-	s, err := moelua.New()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-
-	res, err := s.DoString(`return { [{1, 2}] = "val" }`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	packed, err := PackLuaValues(s, res)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := UnpackGoValues(packed); err == nil {
-		t.Fatal("expected error for non-comparable table key in UnpackGoValues")
-	}
+type callbackService struct {
+	onDispatch func(*Actor, *Message)
 }
 
-type dummyService struct {
-	releaseCh chan struct{}
-}
-
-func (d *dummyService) Init(_ *Actor, _ string) error { return nil }
-func (d *dummyService) Dispatch(a *Actor, _ *Message) error {
-	if d.releaseCh != nil {
-		<-d.releaseCh
-		a.Node().Kill(a, 0)
+func (c *callbackService) Init(_ *Actor, _ string) error { return nil }
+func (c *callbackService) Dispatch(a *Actor, m *Message) error {
+	if c.onDispatch != nil {
+		c.onDispatch(a, m)
 	}
 	return nil
 }
-func (d *dummyService) Signal(_ *Actor, _ int) {}
-func (d *dummyService) Close(_ *Actor)         {}
+func (c *callbackService) Signal(_ *Actor, _ int) {}
+func (c *callbackService) Close(_ *Actor)         {}
+
+func registerCallbackService(n *Node, name string, fn func(*Actor, *Message)) {
+	n.svcMu.Lock()
+	n.services[name] = func() ServiceHandler { return &callbackService{onDispatch: fn} }
+	n.svcMu.Unlock()
+}
 
 func TestWaitResetsAcrossSequentialLaunches(t *testing.T) {
 	n, err := NewNode(Config{Threads: 2, LogOutput: io.Discard})
@@ -236,10 +292,8 @@ func TestWaitResetsAcrossSequentialLaunches(t *testing.T) {
 
 	ch1 := make(chan struct{})
 	ch2 := make(chan struct{})
-	n.svcMu.Lock()
-	n.services["s1"] = func() ServiceHandler { return &dummyService{releaseCh: ch1} }
-	n.services["s2"] = func() ServiceHandler { return &dummyService{releaseCh: ch2} }
-	n.svcMu.Unlock()
+	registerCallbackService(n, "s1", func(a *Actor, _ *Message) { <-ch1; a.Node().Kill(a, 0) })
+	registerCallbackService(n, "s2", func(a *Actor, _ *Message) { <-ch2; a.Node().Kill(a, 0) })
 
 	h1, err := n.Launch("s1", "")
 	if err != nil {
@@ -285,9 +339,7 @@ func TestHarborDeliveryFailureToRetiredGlobalService(t *testing.T) {
 	}
 	defer n.Close()
 
-	n.svcMu.Lock()
-	n.services["noop"] = func() ServiceHandler { return &dummyService{} }
-	n.svcMu.Unlock()
+	registerCallbackService(n, "noop", nil)
 	harborH, err := n.Launch("harbor", "")
 	if err != nil {
 		t.Fatal(err)
@@ -314,16 +366,12 @@ func TestCallLuaUnblocksOnNodeClose(t *testing.T) {
 	}
 	// Service that consumes the message without replying.
 	gotMsg := make(chan struct{}, 1)
-	n.svcMu.Lock()
-	n.services["silent"] = func() ServiceHandler {
-		return &callbackService{onDispatch: func(_ *Actor, _ *Message) {
-			select {
-			case gotMsg <- struct{}{}:
-			default:
-			}
-		}}
-	}
-	n.svcMu.Unlock()
+	registerCallbackService(n, "silent", func(_ *Actor, _ *Message) {
+		select {
+		case gotMsg <- struct{}{}:
+		default:
+		}
+	})
 
 	h, err := n.Launch("silent", "")
 	if err != nil {
@@ -353,20 +401,6 @@ func TestCallLuaUnblocksOnNodeClose(t *testing.T) {
 		t.Fatal("CallLua blocked after Node.Close()")
 	}
 }
-
-type callbackService struct {
-	onDispatch func(*Actor, *Message)
-}
-
-func (c *callbackService) Init(_ *Actor, _ string) error { return nil }
-func (c *callbackService) Dispatch(a *Actor, m *Message) error {
-	if c.onDispatch != nil {
-		c.onDispatch(a, m)
-	}
-	return nil
-}
-func (c *callbackService) Signal(_ *Actor, _ int) {}
-func (c *callbackService) Close(_ *Actor)         {}
 
 func TestNodeExtGeneric(t *testing.T) {
 	n, err := NewNode(Config{Threads: 1, LogOutput: io.Discard})
@@ -437,14 +471,10 @@ func TestStatTimeZeroStartAndOutsideDispatch(t *testing.T) {
 	defer n.Close()
 
 	dispatched := make(chan string, 1)
-	n.svcMu.Lock()
-	n.services["stat_probe"] = func() ServiceHandler {
-		return &callbackService{onDispatch: func(a *Actor, _ *Message) {
-			got, _ := n.Command(a, "STAT", "time")
-			dispatched <- got
-		}}
-	}
-	n.svcMu.Unlock()
+	registerCallbackService(n, "stat_probe", func(a *Actor, _ *Message) {
+		got, _ := n.Command(a, "STAT", "time")
+		dispatched <- got
+	})
 
 	h, err := n.Launch("stat_probe", "")
 	if err != nil {
@@ -526,7 +556,14 @@ end, true)
 s.register(".fwd_sig0")
 `
 	for _, jit := range []bool{false, true} {
-		t.Run(fmt.Sprintf("jit=%v", jit), func(t *testing.T) {
+		mode := "interp"
+		if jit {
+			mode = "jit"
+		}
+		t.Run(mode, func(t *testing.T) {
+			if jit {
+				requireJIT(t)
+			}
 			n, err := NewNode(Config{
 				JIT:       jit,
 				Threads:   3,

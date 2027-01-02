@@ -2,7 +2,6 @@ package runtime_test
 
 import (
 	"errors"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -10,38 +9,31 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
-	"time"
 
 	"github.com/yuchanns/spacenet/runtime"
 )
 
-type permDeniedFS struct{}
+type permDeniedFS struct {
+	statFS fstest.MapFS
+}
 
-type permDeniedInfo struct{}
-
-func (permDeniedInfo) Name() string       { return "secret.pem" }
-func (permDeniedInfo) Size() int64        { return 10 }
-func (permDeniedInfo) Mode() fs.FileMode  { return 0o600 }
-func (permDeniedInfo) ModTime() time.Time { return time.Time{} }
-func (permDeniedInfo) IsDir() bool        { return false }
-func (permDeniedInfo) Sys() any           { return nil }
-
-func (permDeniedFS) Open(name string) (fs.File, error) {
-	if name == "secret.pem" {
+func (p permDeniedFS) Open(name string) (fs.File, error) {
+	if _, ok := p.statFS[name]; ok {
 		return nil, fs.ErrPermission
 	}
 	return nil, fs.ErrNotExist
 }
 
-func (permDeniedFS) Stat(name string) (fs.FileInfo, error) {
-	if name == "secret.pem" {
-		return permDeniedInfo{}, nil
-	}
-	return nil, fs.ErrNotExist
+func (p permDeniedFS) Stat(name string) (fs.FileInfo, error) {
+	return p.statFS.Stat(name)
 }
 
 func TestLayeredFSReadFilePreservesPermissionError(t *testing.T) {
-	vfs := runtime.NewLayeredFS("", true, permDeniedFS{})
+	vfs := runtime.NewLayeredFS("", true, permDeniedFS{
+		statFS: fstest.MapFS{
+			"secret.pem": &fstest.MapFile{Data: make([]byte, 10), Mode: 0o600},
+		},
+	})
 	_, _, err := vfs.ReadFile("secret.pem")
 	if err == nil {
 		t.Fatal("expected error reading permission-denied file")
@@ -115,22 +107,5 @@ func TestLayeredFSReadFileStatPermissionNoFallback(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-func TestSendLuaReturnsErrMessageTooLarge(t *testing.T) {
-	node, err := runtime.NewNode(runtime.Config{
-		Threads:   1,
-		LogOutput: io.Discard,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer node.Close()
-
-	huge := strings.Repeat("a", runtime.MaxMessageSize+1024)
-	err = node.SendLua(":00000001", huge)
-	if !errors.Is(err, runtime.ErrMessageTooLarge) {
-		t.Fatalf("expected runtime.ErrMessageTooLarge, got: %v", err)
 	}
 }

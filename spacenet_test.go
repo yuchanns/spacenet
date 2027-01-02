@@ -73,13 +73,17 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
-func jitSupported() bool {
+func requireJIT(t *testing.T) {
+	t.Helper()
 	s, err := moelua.New(moelua.WithJIT())
 	if err != nil {
-		return false
+		t.Fatalf("moelua.New(WithJIT): %v", err)
 	}
-	defer s.Close()
-	return s.JITEnabled()
+	ok := s.JITEnabled()
+	s.Close()
+	if !ok {
+		t.Skip("JIT disabled or unsupported in this build")
+	}
 }
 
 func waitForCondition(t *testing.T, timeout time.Duration, desc string, logs, stdout *syncBuffer, check func(logs, stdout string) bool) {
@@ -130,6 +134,13 @@ func findLaunchedHandle(logs, svc string) string {
 		}
 	}
 	return ""
+}
+
+func waitServiceExit(svc string) func(logs, stdout string) bool {
+	return func(logs, _ string) bool {
+		h := findLaunchedHandle(logs, svc)
+		return h != "" && strings.Contains(logs, h+" KILL self")
+	}
 }
 
 func waitForLog(t *testing.T, buf *syncBuffer, substr string, timeout time.Duration) {
@@ -322,13 +333,10 @@ func TestUpstreamCoreSkynetTests(t *testing.T) {
 		verify        func(t *testing.T, logs, stdout string)
 	}{
 		{
-			name:    "testunpackn",
-			start:   "testunpackn",
-			timeout: 5 * time.Second,
-			waitDone: func(logs, stdout string) bool {
-				h := findLaunchedHandle(logs, "testunpackn")
-				return h != "" && strings.Contains(logs, h+" KILL self")
-			},
+			name:     "testunpackn",
+			start:    "testunpackn",
+			timeout:  5 * time.Second,
+			waitDone: waitServiceExit("testunpackn"),
 			verify: func(t *testing.T, logs, stdout string) {
 				if !strings.Contains(logs, "skynet.unpackn tests passed") {
 					t.Fatalf("missing unpackn pass marker:\n%s", logs)
@@ -368,10 +376,7 @@ func TestUpstreamCoreSkynetTests(t *testing.T) {
 			start:         "testselect",
 			timeout:       8 * time.Second,
 			allowedErrors: []string{"testselect.lua:15: ERROR"},
-			waitDone: func(logs, stdout string) bool {
-				h := findLaunchedHandle(logs, "testselect")
-				return h != "" && strings.Contains(logs, h+" KILL self")
-			},
+			waitDone:      waitServiceExit("testselect"),
 			verify: func(t *testing.T, logs, stdout string) {
 				for _, want := range []string{"RESP SLEEP 1", "RESP SLEEP 6", "Error", "Ping : PING", "Timeout : true", "ping in CALL 10", "ping in CALL 20"} {
 					if !strings.Contains(logs, want) {
@@ -381,18 +386,12 @@ func TestUpstreamCoreSkynetTests(t *testing.T) {
 			},
 		},
 		{
-			name:    "testtimeout",
-			start:   "testtimeout",
-			timeout: 8 * time.Second,
-			waitDone: func(logs, stdout string) bool {
-				h := findLaunchedHandle(logs, "testtimeout")
-				return h != "" && strings.Contains(logs, h+" KILL self")
-			},
+			name:     "testtimeout",
+			start:    "testtimeout",
+			timeout:  8 * time.Second,
+			waitDone: waitServiceExit("testtimeout"),
 			verify: func(t *testing.T, logs, stdout string) {
 				h := findLaunchedHandle(logs, "testtimeout")
-				if h == "" {
-					t.Fatalf("missing testtimeout handle:\n%s", logs)
-				}
 				if !strings.Contains(logs, h+" false") || !strings.Contains(logs, h+" true") {
 					t.Fatalf("missing timeout/success markers for %s:\n%s", h, logs)
 				}
@@ -456,13 +455,10 @@ func TestUpstreamCoreSkynetTests(t *testing.T) {
 			},
 		},
 		{
-			name:    "testcoroutine_profile",
-			start:   "testcoroutine",
-			timeout: 12 * time.Second,
-			waitDone: func(logs, stdout string) bool {
-				h := findLaunchedHandle(logs, "testcoroutine")
-				return h != "" && strings.Contains(logs, h+" KILL self")
-			},
+			name:     "testcoroutine_profile",
+			start:    "testcoroutine",
+			timeout:  12 * time.Second,
+			waitDone: waitServiceExit("testcoroutine"),
 			verify: func(t *testing.T, logs, stdout string) {
 				for _, want := range []string{
 					"Main thead :",
@@ -514,7 +510,7 @@ func TestUpstreamCoreSkynetTests(t *testing.T) {
 				return strings.Contains(stdout, "in 100\t")
 			},
 			verify: func(t *testing.T, logs, stdout string) {
-				for _, want := range []string{"in 1\t", "in 2\t", "in 3\t", "in 4\t", "in 100\t"} {
+				for _, want := range []string{"in 1\t", "in 2\t", "in 3\t", "in 4\t"} {
 					if !strings.Contains(stdout, want) {
 						t.Fatalf("missing %q in time stdout:\n%s\nlogs:\n%s", want, stdout, logs)
 					}
@@ -530,13 +526,10 @@ func TestUpstreamCoreSkynetTests(t *testing.T) {
 			},
 		},
 		{
-			name:    "testtimer",
-			start:   "testtimer",
-			timeout: 15 * time.Second,
-			waitDone: func(logs, stdout string) bool {
-				h := findLaunchedHandle(logs, "testtimer")
-				return h != "" && strings.Contains(logs, h+" KILL self")
-			},
+			name:     "testtimer",
+			start:    "testtimer",
+			timeout:  15 * time.Second,
+			waitDone: waitServiceExit("testtimer"),
 			verify: func(t *testing.T, logs, stdout string) {
 				for _, want := range []string{
 					"test timeout 10",
@@ -695,13 +688,11 @@ func TestUpstreamCoreSkynetTests(t *testing.T) {
 	}
 
 	for _, mode := range modes {
-		mode := mode
 		t.Run(mode.name, func(t *testing.T) {
-			if mode.jit && !jitSupported() {
-				t.Skip("JIT disabled or unsupported in this build")
+			if mode.jit {
+				requireJIT(t)
 			}
 			for _, tc := range cases {
-				tc := tc
 				t.Run(tc.name, func(t *testing.T) {
 					stdout := &syncBuffer{}
 					opts := append([]spacenet.Option{spacenet.WithOutput(stdout)}, upstreamOpts...)
