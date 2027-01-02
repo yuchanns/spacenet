@@ -14,10 +14,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math/big"
 	"net"
 	stdhttp "net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -58,6 +61,77 @@ func waitLog(t *testing.T, buf *syncBuf, substr string, timeout time.Duration) {
 		time.Sleep(15 * time.Millisecond)
 	}
 	t.Fatalf("timeout waiting for %q\nlogs:\n%s", substr, buf.String())
+}
+
+func extractLogField(t *testing.T, buf *syncBuf, key string) string {
+	t.Helper()
+	prefix := key + "="
+	var val string
+	for _, line := range strings.Split(buf.String(), "\n") {
+		if idx := strings.Index(line, prefix); idx >= 0 {
+			val = strings.TrimSpace(line[idx+len(prefix):])
+		}
+	}
+	if val == "" {
+		t.Fatalf("missing %s in logs:\n%s", prefix, buf.String())
+	}
+	return val
+}
+
+func requireJIT(t *testing.T) {
+	t.Helper()
+	s, err := moelua.New(moelua.WithJIT())
+	if err != nil {
+		t.Fatalf("moelua.New(WithJIT): %v", err)
+	}
+	ok := s.JITEnabled()
+	s.Close()
+	if !ok {
+		t.Skip("JIT disabled or unsupported in this build")
+	}
+}
+
+func startHTTPNodeWithContrib(t *testing.T, threads int, startSvc string, fsys fs.FS, httpContrib spacenet.Option, extra ...spacenet.Option) (*spacenet.Node, *syncBuf) {
+	t.Helper()
+	logs := &syncBuf{}
+	opts := []spacenet.Option{
+		spacenet.WithThreads(threads),
+		spacenet.WithLogOutput(logs),
+		httpContrib,
+		spacenet.WithFS(fsys),
+		spacenet.WithStart(startSvc),
+	}
+	opts = append(opts, extra...)
+	node, err := spacenet.New(opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = node.Close() })
+	if err := node.Start(); err != nil {
+		t.Fatal(err)
+	}
+	return node, logs
+}
+
+func startHTTPNode(t *testing.T, threads int, startSvc string, fsys fs.FS, extra ...spacenet.Option) (*spacenet.Node, *syncBuf) {
+	t.Helper()
+	return startHTTPNodeWithContrib(t, threads, startSvc, fsys, spacenet.WithContrib(sphttp.New()), extra...)
+}
+
+func newProtoClient(t *testing.T, h2c bool, timeout time.Duration, maxRecvPerStream int) *stdhttp.Client {
+	t.Helper()
+	var protos stdhttp.Protocols
+	if h2c {
+		protos.SetUnencryptedHTTP2(true)
+	} else {
+		protos.SetHTTP1(true)
+	}
+	tr := &stdhttp.Transport{Protocols: &protos}
+	if maxRecvPerStream > 0 {
+		tr.HTTP2 = &stdhttp.HTTP2Config{MaxReceiveBufferPerStream: maxRecvPerStream}
+	}
+	t.Cleanup(tr.CloseIdleConnections)
+	return &stdhttp.Client{Timeout: timeout, Transport: tr}
 }
 
 type testPKI struct {
@@ -136,6 +210,27 @@ func generateTestPKI(t *testing.T) testPKI {
 		clientKEY: cKEY,
 		caPool:    pool,
 	}
+}
+
+func (p testPKI) writeDiskFiles(t *testing.T) (caPath, certPath, keyPath string) {
+	t.Helper()
+	dir := t.TempDir()
+	caPath = filepath.Join(dir, "ca.pem")
+	certPath = filepath.Join(dir, "server-cert.pem")
+	keyPath = filepath.Join(dir, "server-key.pem")
+	for _, f := range []struct {
+		path string
+		data string
+	}{
+		{caPath, p.caPEM},
+		{certPath, p.serverCRT},
+		{keyPath, p.serverKEY},
+	} {
+		if err := os.WriteFile(f.path, []byte(f.data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return caPath, certPath, keyPath
 }
 
 func TestHTTPServerClientAndURL(t *testing.T) {
@@ -233,21 +328,7 @@ end)
 `)},
 	}
 
-	logs := &syncBuf{}
-	node, err := spacenet.New(
-		spacenet.WithThreads(4),
-		spacenet.WithLogOutput(logs),
-		spacenet.WithContrib(sphttp.New()),
-		spacenet.WithFS(customFS),
-		spacenet.WithStart("main"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer node.Close()
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
+	_, logs := startHTTPNode(t, 4, "main", customFS)
 	waitLog(t, logs, "CORE_HTTP_ALL_OK", 15*time.Second)
 }
 
@@ -277,30 +358,30 @@ spacenet.start(function()
 	}))
 	local https_url = "https://" .. srv:addr()
 
-	-- Default TLS verification MUST reject untrusted self-signed CA!
+	-- Default TLS verification MUST reject untrusted self-signed CA.
 	local bad_resp, bad_err = http.get(https_url .. "/untrusted")
 	assert(bad_resp == nil and bad_err ~= nil, "expected TLS verify failure without CA")
 
-	-- Trusted via VFS ca_file -> succeeds with HTTP/2!
+	-- Trusted via VFS ca_file -> succeeds with HTTP/2.
 	local ok1 = assert(http.get(https_url .. "/vfs-ca", {
 		tls = { ca_file = "certs/ca.pem" },
 	}))
 	assert(ok1.status == 200 and ok1.proto == "HTTP/2.0" and ok1.body == "HTTP/2.0:/vfs-ca",
 		"unexpected h2 resp: " .. tostring(ok1.proto) .. " " .. tostring(ok1.body))
 
-	-- Trusted via inline ca_pem
+	-- Trusted via inline ca_pem.
 	local ok2 = assert(http.get(https_url .. "/pem-ca", {
 		tls = { ca_pem = CA_PEM },
 	}))
 	assert(ok2.status == 200 and ok2.body == "HTTP/2.0:/pem-ca")
 
-	-- Explicit insecure_skip_verify opt-in works
+	-- Explicit insecure_skip_verify opt-in works.
 	local ok3 = assert(http.get(https_url .. "/skip", {
 		tls = { insecure_skip_verify = true },
 	}))
 	assert(ok3.status == 200 and ok3.body == "HTTP/2.0:/skip")
 
-	-- 2. mTLS server requiring verified client certificate
+	-- 2. mTLS server requiring verified client certificate.
 	local mtls_srv = assert(http.listen("127.0.0.1:0", function(req, res)
 		return 200, "mtls-ok:" .. req.proto
 	end, {
@@ -323,7 +404,7 @@ spacenet.start(function()
 	}))
 	assert(with_cert.status == 200 and with_cert.body == "mtls-ok:HTTP/2.0")
 
-	-- 3. Unencrypted HTTP/2 (h2c) server for Go client check
+	-- 3. Unencrypted HTTP/2 (h2c) server for Go client check.
 	local h2c_srv = assert(http.listen("127.0.0.1:0", function(req, res)
 		return 200, "h2c:" .. req.proto .. ":" .. req.path
 	end, { h2c = true }))
@@ -344,42 +425,11 @@ end)
 `, pki.caPEM, pki.clientCRT, pki.clientKEY))},
 	}
 
-	logs := &syncBuf{}
-	node, err := spacenet.New(
-		spacenet.WithThreads(4),
-		spacenet.WithLogOutput(logs),
-		spacenet.WithContrib(sphttp.New()),
-		spacenet.WithFS(customFS),
-		spacenet.WithStart("main"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer node.Close()
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
+	node, logs := startHTTPNode(t, 4, "main", customFS)
 	waitLog(t, logs, "TLS_HTTP2_OK", 15*time.Second)
 
-	// Extract H2C_ADDR and verify unencrypted HTTP/2 from Go stdlib client.
-	var h2cAddr string
-	for _, line := range strings.Split(logs.String(), "\n") {
-		if idx := strings.Index(line, "H2C_ADDR="); idx >= 0 {
-			h2cAddr = strings.TrimSpace(line[idx+len("H2C_ADDR="):])
-		}
-	}
-	if h2cAddr == "" {
-		t.Fatalf("missing H2C_ADDR in logs:\n%s", logs.String())
-	}
-
-	var protos stdhttp.Protocols
-	protos.SetUnencryptedHTTP2(true)
-	h2cClient := &stdhttp.Client{
-		Timeout: 5 * time.Second,
-		Transport: &stdhttp.Transport{
-			Protocols: &protos,
-		},
-	}
+	h2cAddr := extractLogField(t, logs, "H2C_ADDR")
+	h2cClient := newProtoClient(t, true, 5*time.Second, 0)
 	resp, err := h2cClient.Get("http://" + h2cAddr + "/hello")
 	if err != nil {
 		t.Fatalf("Go h2c GET failed: %v", err)
@@ -392,6 +442,228 @@ end)
 
 	if _, err := node.Call(context.Background(), ".tls_main", "stop"); err != nil {
 		t.Fatalf("stop failed: %v", err)
+	}
+}
+
+// TestHTTPSAndWSSDiskCertsAndGoInterop verifies real on-disk cert_file/key_file/ca_file
+// loading (OS filesystem branch), SpaceNet HTTPS/WSS same-port server interop with
+// Go's net/http HTTP/2 TLS client, and SpaceNet http.get against Go's httptest.NewTLSServer.
+func TestHTTPSAndWSSDiskCertsAndGoInterop(t *testing.T) {
+	pki := generateTestPKI(t)
+	caPath, certPath, keyPath := pki.writeDiskFiles(t)
+
+	goTLS := httptest.NewTLSServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+		_, _ = w.Write([]byte("from-go-tls:" + r.URL.Path))
+	}))
+	defer goTLS.Close()
+	goCAPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: goTLS.Certificate().Raw}))
+
+	customFS := fstest.MapFS{
+		"service/https_wss_disk.lua": &fstest.MapFile{Data: []byte(fmt.Sprintf(`
+local spacenet = require "spacenet"
+require "spacenet.manager"
+local http = require "spacenet.http"
+
+local CA = %q
+local CERT = %q
+local KEY = %q
+local GO_TLS_URL = %q
+local GO_CA_PEM = %q
+
+spacenet.start(function()
+	local srv = assert(http.listen("127.0.0.1:0", function(req, res)
+		if req.path == "/ws" then
+			local ws = res:upgrade({ subprotocols = { "echo.v1" } })
+			if not ws then return end
+			while true do
+				local msg, binary = ws:receive()
+				if msg == nil then break end
+				ws:send("wss-echo:" .. msg, binary)
+			end
+			ws:close()
+			return
+		end
+		res:send(200, "spacenet-https:" .. req.path .. ":" .. req.proto)
+	end, {
+		tls = { cert_file = CERT, key_file = KEY },
+	}))
+	local addr = srv:addr()
+	spacenet.error("DISK_TLS_ADDR=" .. addr)
+
+	-- 1. SpaceNet http.get -> SpaceNet HTTPS server using on-disk ca_file (HTTP/2).
+	local resp1 = assert(http.get("https://" .. addr .. "/hello", {
+		tls = { ca_file = CA },
+	}))
+	assert(resp1.status == 200 and resp1.body == "spacenet-https:/hello:HTTP/2.0",
+		"spacenet https failed: " .. tostring(resp1.status) .. " " .. tostring(resp1.body))
+
+	-- 2. SpaceNet http.get -> Go httptest.NewTLSServer using inline CA PEM.
+	local resp2 = assert(http.get(GO_TLS_URL .. "/ping", {
+		tls = { ca_pem = GO_CA_PEM },
+	}))
+	assert(resp2.status == 200 and resp2.body == "from-go-tls:/ping",
+		"go https failed: " .. tostring(resp2.status) .. " " .. tostring(resp2.body))
+
+	-- 3. Same-port WSS client -> SpaceNet HTTPS+WSS server using on-disk ca_file.
+	local ws = assert(http.ws.connect("wss://" .. addr .. "/ws", {
+		subprotocols = { "echo.v1" },
+		tls = { ca_file = CA },
+	}))
+	assert(ws:subprotocol() == "echo.v1")
+	assert(ws:send("secret-wss"))
+	local msg, binary = ws:receive()
+	assert(msg == "wss-echo:secret-wss" and binary == false, "wss echo mismatch: " .. tostring(msg))
+	ws:close(1000, "done")
+
+	spacenet.dispatch("lua", function(_, _, cmd)
+		if cmd == "stop" then
+			srv:close()
+			spacenet.retpack("stopped")
+			spacenet.exit()
+		end
+	end)
+	spacenet.register(".disk_tls")
+	spacenet.error("DISK_TLS_READY")
+end)
+`, filepath.ToSlash(caPath), filepath.ToSlash(certPath), filepath.ToSlash(keyPath), goTLS.URL, goCAPEM))},
+	}
+
+	node, logs := startHTTPNode(t, 4, "https_wss_disk", customFS)
+	waitLog(t, logs, "DISK_TLS_READY", 15*time.Second)
+
+	addr := extractLogField(t, logs, "DISK_TLS_ADDR")
+	goClient := &stdhttp.Client{
+		Timeout: 10 * time.Second,
+		Transport: &stdhttp.Transport{
+			TLSClientConfig:   &tls.Config{RootCAs: pki.caPool},
+			ForceAttemptHTTP2: true,
+		},
+	}
+	resp, err := goClient.Get("https://" + addr + "/from-go-client")
+	if err != nil {
+		t.Fatalf("Go HTTPS GET failed: %v\nlogs:\n%s", err, logs.String())
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 || resp.Proto != "HTTP/2.0" || string(body) != "spacenet-https:/from-go-client:HTTP/2.0" {
+		t.Fatalf("unexpected Go HTTPS response: status=%d proto=%s body=%q", resp.StatusCode, resp.Proto, string(body))
+	}
+
+	if _, err := node.Call(context.Background(), ".disk_tls", "stop"); err != nil {
+		t.Fatalf("stop failed: %v", err)
+	}
+}
+
+func TestBaseTLSConfigInheritanceAndOverrides(t *testing.T) {
+	pki := generateTestPKI(t)
+
+	cases := []struct {
+		name      string
+		baseTLS   *tls.Config
+		luaScript string
+	}{
+		{
+			name: "require_mtls_and_skip_verify_overrides_and_preservation",
+			baseTLS: &tls.Config{
+				MinVersion:         tls.VersionTLS12,
+				InsecureSkipVerify: true,
+				ClientCAs:          pki.caPool,
+				ClientAuth:         tls.RequireAndVerifyClientCert,
+			},
+			luaScript: `
+local spacenet = require "spacenet"
+local http = require "spacenet.http"
+
+spacenet.start(function()
+	-- 1. Listener client_auth = "none" and per-request insecure_skip_verify = false override base TLS.
+	local tls_srv = assert(http.listen("127.0.0.1:0", function()
+		return 200, "no-mtls-ok"
+	end, {
+		tls = {
+			cert_file = "certs/server.crt",
+			key_file = "certs/server.key",
+			client_auth = "none",
+		},
+	}))
+	local r_inherit = assert(http.get("https://" .. tls_srv:addr() .. "/check"))
+	assert(r_inherit.status == 200 and r_inherit.body == "no-mtls-ok", "base InsecureSkipVerify inheritance failed")
+
+	local r_strict, r_strict_err = http.get("https://" .. tls_srv:addr() .. "/check", {
+		tls = { insecure_skip_verify = false },
+	})
+	assert(r_strict == nil and r_strict_err ~= nil, "explicit insecure_skip_verify=false did not re-enable verification")
+
+	local r_tls = assert(http.get("https://" .. tls_srv:addr() .. "/check", {
+		tls = { insecure_skip_verify = false, ca_file = "certs/ca.pem" },
+	}))
+	assert(r_tls.status == 200 and r_tls.body == "no-mtls-ok", "client_auth=none override failed")
+	assert(tls_srv:close())
+
+	-- 2. Omitting client_auth and client_ca_* preserves base RequireAndVerifyClientCert.
+	local preserve_srv = assert(http.listen("127.0.0.1:0", function()
+		return 200, "preserve-base-ok"
+	end, {
+		tls = {
+			cert_file = "certs/server.crt",
+			key_file = "certs/server.key",
+		},
+	}))
+	local r_mtls_fail, r_mtls_err = http.get("https://" .. preserve_srv:addr() .. "/check", {
+		tls = { insecure_skip_verify = false, ca_file = "certs/ca.pem" },
+	})
+	assert(r_mtls_fail == nil and r_mtls_err ~= nil, "expected inherited mTLS enforcement")
+	assert(preserve_srv:close())
+
+	spacenet.error("BASE_TLS_CASE_OK")
+	spacenet.exit()
+end)
+`,
+		},
+		{
+			name: "optional_client_cert_preserved_without_override",
+			baseTLS: &tls.Config{
+				MinVersion: tls.VersionTLS12,
+				ClientCAs:  pki.caPool,
+				ClientAuth: tls.VerifyClientCertIfGiven,
+			},
+			luaScript: `
+local spacenet = require "spacenet"
+local http = require "spacenet.http"
+
+spacenet.start(function()
+	local srv = assert(http.listen("127.0.0.1:0", function()
+		return 200, "optional-mtls-ok"
+	end, {
+		tls = {
+			cert_file = "certs/server.crt",
+			key_file = "certs/server.key",
+		},
+	}))
+	local r = assert(http.get("https://" .. srv:addr() .. "/ok", {
+		tls = { ca_file = "certs/ca.pem" },
+	}))
+	assert(r.status == 200 and r.body == "optional-mtls-ok", "unexpected resp: " .. tostring(r.body))
+	assert(srv:close())
+	spacenet.error("BASE_TLS_CASE_OK")
+	spacenet.exit()
+end)
+`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			customFS := fstest.MapFS{
+				"certs/ca.pem":     &fstest.MapFile{Data: []byte(pki.caPEM)},
+				"certs/server.crt": &fstest.MapFile{Data: []byte(pki.serverCRT)},
+				"certs/server.key": &fstest.MapFile{Data: []byte(pki.serverKEY)},
+				"service/main.lua": &fstest.MapFile{Data: []byte(tc.luaScript)},
+			}
+			_, logs := startHTTPNodeWithContrib(t, 4, "main", customFS,
+				spacenet.WithContrib(sphttp.New(sphttp.WithBaseTLSConfig(tc.baseTLS))),
+			)
+			waitLog(t, logs, "BASE_TLS_CASE_OK", 15*time.Second)
+		})
 	}
 }
 
@@ -447,7 +719,7 @@ spacenet.start(function()
 	}))
 	local base = "http://" .. srv:addr()
 
-	-- 1. Lua streaming client reads SSE events from Lua SSE server
+	-- 1. Lua streaming client reads SSE events from Lua SSE server.
 	local st = assert(http.get(base .. "/sse", { stream = true }))
 	assert(st.status == 200)
 	assert(st.headers["content-type"]:find("text/event-stream", 1, true))
@@ -464,12 +736,12 @@ spacenet.start(function()
 	assert(full:find("id: 42\nevent: tick\nretry: 1500\ndata: line1\ndata: line2\n\n", 1, true), "bad sse event: " .. full)
 	assert(full:find("id: 43\nevent: done\ndata: bye\n\n", 1, true), "missing done event: " .. full)
 
-	-- 2. Streamed request body upload (256 KiB)
+	-- 2. Streamed request body upload (256 KiB).
 	local payload = string.rep("0123456789abcdef", 16384)
 	local up = assert(http.post(base .. "/upload", payload))
 	assert(up.status == 200 and up.body == "bytes=" .. tostring(#payload), "upload mismatch: " .. tostring(up.body))
 
-	-- 3. Expose SSE abort endpoint to Go client so we verify immediate disconnect cancellation
+	-- 3. Expose SSE abort endpoint to Go client so we verify immediate disconnect cancellation.
 	spacenet.error("SSE_ADDR=" .. srv:addr())
 	spacenet.dispatch("lua", function(_, _, cmd)
 		if cmd == "check" then
@@ -486,35 +758,10 @@ end)
 `)},
 	}
 
-	logs := &syncBuf{}
-	node, err := spacenet.New(
-		spacenet.WithThreads(4),
-		spacenet.WithLogOutput(logs),
-		spacenet.WithContrib(sphttp.New()),
-		spacenet.WithFS(customFS),
-		spacenet.WithStart("main"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer node.Close()
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
+	node, logs := startHTTPNode(t, 4, "main", customFS)
 	waitLog(t, logs, "SSE_READY", 15*time.Second)
 
-	var addr string
-	for _, line := range strings.Split(logs.String(), "\n") {
-		if idx := strings.Index(line, "SSE_ADDR="); idx >= 0 {
-			addr = strings.TrimSpace(line[idx+len("SSE_ADDR="):])
-		}
-	}
-	if addr == "" {
-		t.Fatalf("missing SSE_ADDR in logs:\n%s", logs.String())
-	}
-
-	// Open SSE stream, verify first event arrives immediately (headers flushed before closing),
-	// then drop client connection and verify on_close fires on Lua server.
+	addr := extractLogField(t, logs, "SSE_ADDR")
 	ctx, cancel := context.WithCancel(context.Background())
 	req, _ := stdhttp.NewRequestWithContext(ctx, stdhttp.MethodGet, "http://"+addr+"/sse-abort", nil)
 	resp, err := stdhttp.DefaultClient.Do(req)
@@ -551,13 +798,12 @@ spacenet.start(function()
 		if req.path == "/health" then
 			return 200, "ok:" .. req.proto
 		elseif req.path == "/ws" then
-			-- Pre-101 auth rejection preserving HTTP 401 + header + body
 			if req.headers["authorization"] ~= "Bearer token123" then
 				res:send(401, "missing token", { ["WWW-Authenticate"] = 'Bearer realm="bcs"' })
 				return
 			end
 			local max_sz = tonumber(req.query_params.max) or (1024 * 1024)
-			local ws, err = res:upgrade({
+			local ws = res:upgrade({
 				subprotocols = { "starlink.v2", "chat" },
 				max_message_bytes = max_sz,
 			})
@@ -593,11 +839,11 @@ spacenet.start(function()
 	local addr = srv:addr()
 	local tls_opt = { ca_file = "certs/ca.pem" }
 
-	-- 1. Regular HTTPS request on the SAME port (HTTP/2)
+	-- 1. Regular HTTPS request on the SAME port (HTTP/2).
 	local health = assert(http.get("https://" .. addr .. "/health", { tls = tls_opt }))
 	assert(health.status == 200 and health.body == "ok:HTTP/2.0", "health: " .. tostring(health.body))
 
-	-- 2. Pre-101 rejection preserves HTTP 401 status and headers
+	-- 2. Pre-101 rejection preserves HTTP 401 status and headers.
 	local unauth, uerr, uresp = http.ws.connect("wss://" .. addr .. "/ws", {
 		subprotocols = { "starlink.v2" },
 		tls = tls_opt,
@@ -606,7 +852,7 @@ spacenet.start(function()
 	assert(uresp.status == 401, "expected 401, got " .. tostring(uresp.status))
 	assert(uresp.headers["www-authenticate"] == 'Bearer realm="bcs"', "missing www-authenticate")
 
-	-- 3. Authenticated WSS on SAME port: subprotocol, binary NUL, 512 KiB (>256 KiB), ping, timeout, concurrent sends
+	-- 3. Authenticated WSS on SAME port: subprotocol, binary NUL, 512 KiB, ping, timeout, concurrent sends.
 	local ws = assert(http.ws.connect("wss://" .. addr .. "/ws", {
 		headers = { Authorization = "Bearer token123" },
 		subprotocols = { "starlink.v2" },
@@ -616,24 +862,21 @@ spacenet.start(function()
 		tls = tls_opt,
 	}))
 	assert(ws:subprotocol() == "starlink.v2")
-
-	-- Explicit ping
 	assert(ws:ping(2000))
 
-	-- Binary frame containing NUL bytes + 512 KiB large payload
 	local bin_payload = "\0\1\2\255" .. string.rep("B", 512 * 1024)
 	assert(ws:send(bin_payload, true))
 	local got_bin, is_bin = ws:receive(5000)
 	assert(is_bin == true and got_bin == bin_payload, "binary 512KiB echo mismatch")
 
-	-- Non-destructive receive(timeout_ms) leaves socket alive
+	-- Non-destructive receive(timeout_ms) leaves socket alive.
 	assert(ws:send("DELAY", false))
 	local tmsg, terr = ws:receive(30)
 	assert(tmsg == nil and terr == "timeout" and not ws:is_closed(), "expected non-destructive timeout")
 	local delayed, dbin = ws:receive(2000)
 	assert(delayed == "delayed-ok" and dbin == false, "socket must stay alive after receive timeout: " .. tostring(delayed))
 
-	-- Concurrent sends from multiple coroutines while receiving
+	-- Concurrent sends from multiple coroutines while receiving.
 	local expected = {}
 	for i = 1, 8 do
 		expected["c-" .. i] = true
@@ -647,14 +890,14 @@ spacenet.start(function()
 		expected[m] = nil
 	end
 
-	-- Custom 4001 close code + reason
+	-- Custom 4001 close code + reason.
 	assert(ws:send("CLOSE_4001", false))
 	local cmsg, creason, ccode = ws:receive(5000)
 	assert(cmsg == nil and ccode == 4001 and creason == "auth revoked",
 		"expected 4001/auth revoked, got " .. tostring(ccode) .. " / " .. tostring(creason))
 	assert(ws:is_closed())
 
-	-- 4. 2-byte close code 1000 (empty reason)
+	-- 4. 2-byte close code 1000 (empty reason).
 	local ws2 = assert(http.ws.connect("wss://" .. addr .. "/ws", {
 		headers = { Authorization = "Bearer token123" },
 		subprotocols = { "starlink.v2" },
@@ -664,7 +907,7 @@ spacenet.start(function()
 	local c2, r2, code2 = ws2:receive(5000)
 	assert(c2 == nil and code2 == 1000, "expected close code 1000, got " .. tostring(code2) .. " " .. tostring(r2))
 
-	-- 5. Server max_message_bytes -> 1009 StatusMessageTooBig
+	-- 5. Server max_message_bytes -> 1009 StatusMessageTooBig.
 	local ws3 = assert(http.ws.connect("wss://" .. addr .. "/ws?max=128", {
 		headers = { Authorization = "Bearer token123" },
 		subprotocols = { "starlink.v2" },
@@ -681,21 +924,7 @@ end)
 `)},
 	}
 
-	logs := &syncBuf{}
-	node, err := spacenet.New(
-		spacenet.WithThreads(4),
-		spacenet.WithLogOutput(logs),
-		spacenet.WithContrib(sphttp.New()),
-		spacenet.WithFS(customFS),
-		spacenet.WithStart("main"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer node.Close()
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
+	_, logs := startHTTPNode(t, 4, "main", customFS)
 	waitLog(t, logs, "WS_WSS_ALL_OK", 20*time.Second)
 }
 
@@ -730,25 +959,11 @@ end)
 `)},
 	}
 
-	logs := &syncBuf{}
-	node, err := spacenet.New(
-		spacenet.WithThreads(4),
-		spacenet.WithLogOutput(logs),
-		spacenet.WithContrib(sphttp.New()),
-		spacenet.WithFS(customFS),
-		spacenet.WithStart("main"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer node.Close()
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
+	node, logs := startHTTPNode(t, 4, "main", customFS)
 	waitLog(t, logs, "WEB_READY_w1", 10*time.Second)
 	waitLog(t, logs, "WEB_READY_w2", 10*time.Second)
 
-	// 1. Dynamic target routing + multi-value headers + max body bytes
+	// 1. Dynamic target routing + multi-value headers + max body bytes.
 	srv := httptest.NewServer(sphttp.NewHandler(node, "",
 		sphttp.WithMaxBodyBytes(32),
 		sphttp.WithTargetFunc(func(r *stdhttp.Request) string {
@@ -773,7 +988,7 @@ end)
 		t.Fatalf("unexpected headers: %#v", resp.Header)
 	}
 
-	// 2. MaxBodyBytes -> 413
+	// 2. MaxBodyBytes -> 413.
 	bigResp, err := stdhttp.Post(srv.URL+"/v1/big", "text/plain", strings.NewReader(strings.Repeat("x", 64)))
 	if err != nil {
 		t.Fatal(err)
@@ -783,7 +998,7 @@ end)
 		t.Fatalf("expected 413, got %d", bigResp.StatusCode)
 	}
 
-	// 3. Safe default 502 (never leak internal error details)
+	// 3. Safe default 502 (never leak internal error details).
 	r502, err := stdhttp.Get(srv.URL + "/boom")
 	if err != nil {
 		t.Fatal(err)
@@ -794,7 +1009,7 @@ end)
 		t.Fatalf("expected safe 502, got %d %q", r502.StatusCode, string(b502))
 	}
 
-	// 4. Custom error handler
+	// 4. Custom error handler.
 	var gotErr error
 	customErrSrv := httptest.NewServer(sphttp.NewHandler(node, ".w1",
 		sphttp.WithErrorHandler(func(w stdhttp.ResponseWriter, r *stdhttp.Request, err error) {
@@ -813,7 +1028,7 @@ end)
 		t.Fatalf("expected 418 + captured error, got %d err=%v", rt.StatusCode, gotErr)
 	}
 
-	// 5. Payload exceeding runtime.MaxMessageSize maps cleanly to 413
+	// 5. Payload exceeding runtime.MaxMessageSize maps cleanly to 413.
 	unbounded := httptest.NewServer(sphttp.NewHandler(node, ".w1", sphttp.WithMaxBodyBytes(0)))
 	defer unbounded.Close()
 	huge := strings.Repeat("a", runtime.MaxMessageSize+16)
@@ -827,7 +1042,7 @@ end)
 	}
 }
 
-func TestActorExitAndNodeCloseCleanup(t *testing.T) {
+func TestActorExitCleansUpListenerAndInFlightRequests(t *testing.T) {
 	customFS := fstest.MapFS{
 		"service/ephemeral.lua": &fstest.MapFile{Data: []byte(`
 local spacenet = require "spacenet"
@@ -863,34 +1078,11 @@ end)
 `)},
 	}
 
-	logs := &syncBuf{}
-	node, err := spacenet.New(
-		spacenet.WithThreads(4),
-		spacenet.WithLogOutput(logs),
-		spacenet.WithContrib(sphttp.New()),
-		spacenet.WithFS(customFS),
-		spacenet.WithStart("main"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer node.Close()
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
+	node, logs := startHTTPNode(t, 4, "main", customFS)
 	waitLog(t, logs, "EPH_READY", 10*time.Second)
 
-	var addr string
-	for _, line := range strings.Split(logs.String(), "\n") {
-		if idx := strings.Index(line, "EPH_ADDR="); idx >= 0 {
-			addr = strings.TrimSpace(line[idx+len("EPH_ADDR="):])
-		}
-	}
-	if addr == "" {
-		t.Fatalf("missing EPH_ADDR:\n%s", logs.String())
-	}
+	addr := extractLogField(t, logs, "EPH_ADDR")
 
-	// Start an in-flight request that sleeps inside the Lua actor, then kill the actor.
 	errCh := make(chan error, 1)
 	statusCh := make(chan int, 1)
 	go func() {
@@ -936,62 +1128,14 @@ end)
 	t.Fatalf("listener at %s remained open after owning actor exited", addr)
 }
 
-func TestCodexRegressionEdgeCases(t *testing.T) {
-	pki := generateTestPKI(t)
-
+func TestHTTPFullDuplexWSHandshakeAndCloseUnwind(t *testing.T) {
 	customFS := fstest.MapFS{
-		"certs/ca.pem":     &fstest.MapFile{Data: []byte(pki.caPEM)},
-		"certs/server.crt": &fstest.MapFile{Data: []byte(pki.serverCRT)},
-		"certs/server.key": &fstest.MapFile{Data: []byte(pki.serverKEY)},
 		"service/main.lua": &fstest.MapFile{Data: []byte(`
 local spacenet = require "spacenet"
 require "spacenet.manager"
 local http = require "spacenet.http"
 
 spacenet.start(function()
-	-- 1. Base TLS requires mTLS and skips client cert verify, but per-listener
-	-- client_auth = "none" and per-request insecure_skip_verify = false override both.
-	local tls_srv = assert(http.listen("127.0.0.1:0", function(req, res)
-		return 200, "no-mtls-ok"
-	end, {
-		tls = {
-			cert_file = "certs/server.crt",
-			key_file = "certs/server.key",
-			client_auth = "none",
-		},
-	}))
-	-- Inheriting base InsecureSkipVerify = true succeeds without CA
-	local r_inherit = assert(http.get("https://" .. tls_srv:addr() .. "/check"))
-	assert(r_inherit.status == 200 and r_inherit.body == "no-mtls-ok", "base InsecureSkipVerify inheritance failed")
-	-- Explicit insecure_skip_verify = false MUST re-enable verification and reject untrusted CA
-	local r_strict, r_strict_err = http.get("https://" .. tls_srv:addr() .. "/check", {
-		tls = { insecure_skip_verify = false },
-	})
-	assert(r_strict == nil and r_strict_err ~= nil, "explicit insecure_skip_verify=false did not re-enable cert verification")
-	-- Explicit insecure_skip_verify = false + trusted CA succeeds
-	local r_tls = assert(http.get("https://" .. tls_srv:addr() .. "/check", {
-		tls = { insecure_skip_verify = false, ca_file = "certs/ca.pem" },
-	}))
-	assert(r_tls.status == 200 and r_tls.body == "no-mtls-ok", "client_auth=none override failed")
-	assert(tls_srv:close())
-
-	-- 1b. Preserving base ClientAuth when listener omits client_auth and client_ca_*
-	local preserve_srv = assert(http.listen("127.0.0.1:0", function(req, res)
-		return 200, "preserve-base-ok"
-	end, {
-		tls = {
-			cert_file = "certs/server.crt",
-			key_file = "certs/server.key",
-		},
-	}))
-	-- Base config has ClientAuth=RequireAndVerifyClientCert, so omitting client cert must fail.
-	local r_mtls_fail, r_mtls_err = http.get("https://" .. preserve_srv:addr() .. "/check", {
-		tls = { insecure_skip_verify = false, ca_file = "certs/ca.pem" },
-	})
-	assert(r_mtls_fail == nil and r_mtls_err ~= nil, "expected inherited mTLS enforcement")
-	assert(preserve_srv:close())
-
-	-- 2. Full-duplex HTTP/1.1 streaming + WS handshake header forwarding + <close> error unwind
 	local srv = assert(http.listen("127.0.0.1:0", function(req, res)
 		if req.path == "/duplex" then
 			assert(res:start_stream(200, { ["X-Duplex"] = "1" }))
@@ -1007,7 +1151,7 @@ spacenet.start(function()
 			res:close()
 		elseif req.path == "/ws" then
 			res:header("X-Handshake", "forwarded")
-			local ws, err = res:upgrade({ subprotocols = { "app.v1" } })
+			local ws = res:upgrade({ subprotocols = { "app.v1" } })
 			if not ws then return end
 			local msg, bin = ws:receive(5000)
 			if msg ~= nil then
@@ -1017,8 +1161,7 @@ spacenet.start(function()
 		end
 	end, { stream_request_body = true }))
 
-	-- Verify <close> on Server and WebSocket discards error argument on error unwind
-	-- and preserves the original error rather than masking it with a secondary __close error.
+	-- Verify <close> on Server and WebSocket preserves original error on unwind.
 	local ok_srv_unwind, err_srv_unwind = pcall(function()
 		local tmp_srv <close> = assert(http.listen("127.0.0.1:0", function() return 200, "x" end))
 		error("unwind-server", 0)
@@ -1033,7 +1176,7 @@ spacenet.start(function()
 	assert(not ok_ws_unwind and err_ws_unwind == "unwind-ws",
 		"expected original unwind-ws error, got: " .. tostring(err_ws_unwind))
 
-	spacenet.error("EDGE_ADDR=" .. srv:addr())
+	spacenet.error("DUPLEX_ADDR=" .. srv:addr())
 	spacenet.dispatch("lua", function(_, _, cmd)
 		if cmd == "stop" then
 			srv:close()
@@ -1041,45 +1184,18 @@ spacenet.start(function()
 			spacenet.exit()
 		end
 	end)
-	spacenet.register(".edge_main")
-	spacenet.error("EDGE_READY")
+	spacenet.register(".duplex_main")
+	spacenet.error("DUPLEX_READY")
 end)
 `)},
 	}
 
-	logs := &syncBuf{}
-	node, err := spacenet.New(
-		spacenet.WithThreads(4),
-		spacenet.WithLogOutput(logs),
-		spacenet.WithContrib(sphttp.New(sphttp.WithBaseTLSConfig(&tls.Config{
-			MinVersion:         tls.VersionTLS12,
-			InsecureSkipVerify: true,
-			ClientCAs:          pki.caPool,
-			ClientAuth:         tls.RequireAndVerifyClientCert,
-		}))),
-		spacenet.WithFS(customFS),
-		spacenet.WithStart("main"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer node.Close()
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
-	waitLog(t, logs, "EDGE_READY", 15*time.Second)
+	node, logs := startHTTPNode(t, 4, "main", customFS)
+	waitLog(t, logs, "DUPLEX_READY", 15*time.Second)
 
-	var addr string
-	for _, line := range strings.Split(logs.String(), "\n") {
-		if idx := strings.Index(line, "EDGE_ADDR="); idx >= 0 {
-			addr = strings.TrimSpace(line[idx+len("EDGE_ADDR="):])
-		}
-	}
-	if addr == "" {
-		t.Fatalf("missing EDGE_ADDR:\n%s", logs.String())
-	}
+	addr := extractLogField(t, logs, "DUPLEX_ADDR")
 
-	// Verify WS handshake header forwarding on 101 response.
+	// 1. Verify WS handshake header forwarding on 101 response.
 	wsCtx, wsCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer wsCancel()
 	conn, wsResp, err := websocket.Dial(wsCtx, "ws://"+addr+"/ws", &websocket.DialOptions{
@@ -1098,7 +1214,7 @@ end)
 	}
 	_ = conn.Close(websocket.StatusNormalClosure, "")
 
-	// Verify HTTP/1.1 full-duplex: server flushes headers + first chunk before client closes request pipe!
+	// 2. Verify HTTP/1.1 full-duplex: server flushes headers + first chunk before client closes request pipe.
 	pr, pw := io.Pipe()
 	req, _ := stdhttp.NewRequest(stdhttp.MethodPost, "http://"+addr+"/duplex", pr)
 	respCh := make(chan *stdhttp.Response, 1)
@@ -1122,7 +1238,6 @@ end)
 	if duplexResp.Header.Get("X-Duplex") != "1" {
 		t.Fatalf("missing X-Duplex header")
 	}
-	// Now write request body AFTER response headers already arrived!
 	go func() {
 		_, _ = pw.Write([]byte("duplex-body"))
 		_ = pw.Close()
@@ -1133,7 +1248,7 @@ end)
 		t.Fatalf("duplex body = %q err=%v", string(body), err)
 	}
 
-	if _, err := node.Call(context.Background(), ".edge_main", "stop"); err != nil {
+	if _, err := node.Call(context.Background(), ".duplex_main", "stop"); err != nil {
 		t.Fatalf("stop failed: %v", err)
 	}
 }
@@ -1162,8 +1277,6 @@ spacenet.start(function()
 				end
 				read_done = true
 			end)
-			-- Give forked req:read() time to block on the paused client upload,
-			-- then write response data concurrently while req:read() is still blocked.
 			spacenet.sleep(3)
 			assert(res:write("early-push:"))
 			while not read_done do
@@ -1172,7 +1285,6 @@ spacenet.start(function()
 			assert(res:write("got:" .. table.concat(read_buf)))
 			res:close()
 		elseif req.path == "/early-finish" then
-			-- Start a req:read() that blocks on an unfinished upload, then finish response early.
 			spacenet.fork(function()
 				req:read(1024)
 			end)
@@ -1199,32 +1311,10 @@ end)
 `)},
 	}
 
-	logs := &syncBuf{}
-	node, err := spacenet.New(
-		spacenet.WithThreads(4),
-		spacenet.WithLogOutput(logs),
-		spacenet.WithContrib(sphttp.New()),
-		spacenet.WithFS(customFS),
-		spacenet.WithStart("main"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer node.Close()
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
+	node, logs := startHTTPNode(t, 4, "main", customFS)
 	waitLog(t, logs, "CONC_READY", 15*time.Second)
 
-	var addr string
-	for _, line := range strings.Split(logs.String(), "\n") {
-		if idx := strings.Index(line, "CONC_ADDR="); idx >= 0 {
-			addr = strings.TrimSpace(line[idx+len("CONC_ADDR="):])
-		}
-	}
-	if addr == "" {
-		t.Fatalf("missing CONC_ADDR:\n%s", logs.String())
-	}
+	addr := extractLogField(t, logs, "CONC_ADDR")
 
 	// 1. Concurrent req:read() blocked on paused upload MUST NOT block res:write().
 	pr, pw := io.Pipe()
@@ -1330,68 +1420,15 @@ end)
 	}
 }
 
-func TestBaseTLSClientAuthPreservedWithoutOverride(t *testing.T) {
-	pki := generateTestPKI(t)
-	customFS := fstest.MapFS{
-		"certs/ca.pem":     &fstest.MapFile{Data: []byte(pki.caPEM)},
-		"certs/server.crt": &fstest.MapFile{Data: []byte(pki.serverCRT)},
-		"certs/server.key": &fstest.MapFile{Data: []byte(pki.serverKEY)},
-		"service/main.lua": &fstest.MapFile{Data: []byte(`
-local spacenet = require "spacenet"
-local http = require "spacenet.http"
-
-spacenet.start(function()
-	local srv = assert(http.listen("127.0.0.1:0", function(req, res)
-		return 200, "optional-mtls-ok"
-	end, {
-		tls = {
-			cert_file = "certs/server.crt",
-			key_file = "certs/server.key",
-		},
-	}))
-	-- Base config uses VerifyClientCertIfGiven with ClientCAs; omitting client cert must still succeed.
-	local r = assert(http.get("https://" .. srv:addr() .. "/ok", {
-		tls = { ca_file = "certs/ca.pem" },
-	}))
-	assert(r.status == 200 and r.body == "optional-mtls-ok", "unexpected resp: " .. tostring(r.body))
-	assert(srv:close())
-	spacenet.error("BASE_CLIENT_AUTH_PRESERVED_OK")
-	spacenet.exit()
-end)
-`)},
-	}
-
-	logs := &syncBuf{}
-	node, err := spacenet.New(
-		spacenet.WithThreads(4),
-		spacenet.WithLogOutput(logs),
-		spacenet.WithContrib(sphttp.New(sphttp.WithBaseTLSConfig(&tls.Config{
-			MinVersion: tls.VersionTLS12,
-			ClientCAs:  pki.caPool,
-			ClientAuth: tls.VerifyClientCertIfGiven,
-		}))),
-		spacenet.WithFS(customFS),
-		spacenet.WithStart("main"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer node.Close()
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
-	waitLog(t, logs, "BASE_CLIENT_AUTH_PRESERVED_OK", 10*time.Second)
-}
-
-func TestStreamAbortOnCloseAndConcurrentReadCleanup(t *testing.T) {
+func TestStreamAbortAndSSEOnCloseSemantics(t *testing.T) {
 	customFS := fstest.MapFS{
 		"service/main.lua": &fstest.MapFile{Data: []byte(`
-local spacenet = require "spacenet"
+local sn = require "spacenet.manager"
 local http = require "spacenet.http"
 
-spacenet.start(function()
-	-- 1. Forced server shutdown timeout aborting active SSE MUST fire on_close exactly once
-	-- and set is_closed(); graceful res:close() and upgraded WS MUST NOT fire on_close.
+sn.start(function()
+	-- 1. Forced server shutdown timeout aborting active SSE fires on_close once
+	--    and sets is_closed(); graceful res:close() and upgraded WS fire 0.
 	local sse_on_close_count = 0
 	local sse_is_closed = false
 	local sse_started = false
@@ -1400,35 +1437,28 @@ spacenet.start(function()
 
 	local srv1 = assert(http.listen("127.0.0.1:0", function(req, res)
 		if req.path == "/graceful" then
-			res:on_close(function()
-				graceful_on_close_count = graceful_on_close_count + 1
-			end)
+			res:on_close(function() graceful_on_close_count = graceful_on_close_count + 1 end)
 			assert(res:sse_start())
 			assert(res:write("ok"))
 			assert(res:close())
 			return
 		elseif req.path == "/ws" then
-			res:on_close(function()
-				ws_on_close_count = ws_on_close_count + 1
-			end)
+			res:on_close(function() ws_on_close_count = ws_on_close_count + 1 end)
 			local ws = assert(res:upgrade())
 			ws:send("hi", false)
 			ws:receive(2000)
 			return
 		end
-		res:on_close(function()
-			sse_on_close_count = sse_on_close_count + 1
-		end)
+		res:on_close(function() sse_on_close_count = sse_on_close_count + 1 end)
 		assert(res:sse_start())
 		assert(res:sse_event("open", "1"))
 		sse_started = true
-		-- Park handler without writing until forced server shutdown aborts the exchange.
 		for _ = 1, 200 do
 			if res:is_closed() then
 				sse_is_closed = true
 				break
 			end
-			spacenet.sleep(2)
+			sn.sleep(2)
 		end
 	end))
 
@@ -1441,12 +1471,10 @@ spacenet.start(function()
 	local first_chunk = assert(st1:read(1024))
 	assert(first_chunk:find("event: open", 1, true), "unexpected first SSE chunk: " .. tostring(first_chunk))
 	while not sse_started do
-		spacenet.sleep(1)
+		sn.sleep(1)
 	end
-	-- Shutdown with a short timeout so Shutdown expires and calls abortExchanges + Close.
 	local ok_close = srv1:close(50)
 	assert(not ok_close, "expected shutdown timeout error on active SSE stream")
-	-- Drain client side until EOF/error.
 	st1:read(1024)
 	st1:close()
 	ws_chk:close_now()
@@ -1455,80 +1483,160 @@ spacenet.start(function()
 		if sse_on_close_count > 0 and sse_is_closed then
 			break
 		end
-		spacenet.sleep(2)
+		sn.sleep(2)
 	end
-	spacenet.sleep(5)
+	sn.sleep(5)
 	assert(sse_on_close_count == 1, "expected SSE on_close count 1, got " .. tostring(sse_on_close_count))
 	assert(sse_is_closed, "SSE res:is_closed() remained false after forced shutdown abort")
 	assert(graceful_on_close_count == 0, "graceful res:close() must not fire on_close, got " .. tostring(graceful_on_close_count))
 	assert(ws_on_close_count == 0, "upgraded WS must not fire HTTP res:on_close, got " .. tostring(ws_on_close_count))
 
-	-- 2. Rejected concurrent client StreamResponse:read must NOT mark _closed or skip close cleanup.
-	local server_saw_client_close = false
-	local srv2 = assert(http.listen("127.0.0.1:0", function(req, res)
-		res:on_close(function()
-			server_saw_client_close = true
-		end)
+	-- 2. SSE handler exception fires on_close once, while normal return and post-upgrade WS exception fire 0.
+	local seen = {}
+	local sse_srv = assert(http.listen("127.0.0.1:0", function(req, res)
+		local path = req.path
+		res:on_close(function() seen[path] = (seen[path] or 0) + 1 end)
+		if path == "/ws-exc" then
+			local w = assert(res:upgrade())
+			w:close_now()
+			error("post-upgrade error", 0)
+		end
 		assert(res:sse_start())
-		assert(res:sse_event("first", "hello"))
-		-- Hold stream open without writing so client read #1 blocks, then wait for client close.
-		for _ = 1, 200 do
-			if res:is_closed() then
-				break
-			end
-			spacenet.sleep(2)
+		if path == "/exception" then
+			error("stream handler failed", 0)
 		end
 	end))
+	local base = "http://" .. sse_srv:addr()
 
-	local st2 = assert(http.get("http://" .. srv2:addr() .. "/hold", { stream = true }))
-	local c1 = assert(st2:read(1024))
-	assert(c1:find("event: first", 1, true))
+	local st_exc = assert(http.get(base .. "/exception", { stream = true }))
+	st_exc:read()
+	st_exc:close()
+	local r_norm = assert(http.get(base .. "/normal"))
+	assert(r_norm.status == 200)
+	local ws_exc = assert(http.ws.connect("ws://" .. sse_srv:addr() .. "/ws-exc"))
+	ws_exc:receive(500)
+	ws_exc:close_now()
 
-	local read1_done = false
-	spacenet.fork(function()
-		st2:read(1024)
-		read1_done = true
-	end)
-	-- Let read #1 enter Go body.Read(), then issue a concurrent read #2 which must be rejected.
-	spacenet.sleep(3)
-	local c2, err2 = st2:read(1024)
-	assert(c2 == nil and err2 == "concurrent read on response stream", "expected concurrent read err, got: " .. tostring(err2))
-
-	-- Because read #2 was rejected synchronously, st2 MUST NOT be marked closed yet;
-	-- explicit st2:close() MUST close the underlying HTTP body so both read #1 and server unwind!
-	st2:close()
-	for _ = 1, 100 do
-		if read1_done and server_saw_client_close then
+	for _ = 1, 80 do
+		if (seen["/exception"] or 0) == 1 then
 			break
 		end
-		spacenet.sleep(2)
+		sn.sleep(1)
 	end
-	assert(read1_done, "blocked read #1 did not unblock after st2:close() following concurrent read rejection")
-	assert(server_saw_client_close, "server did not see client disconnect after st2:close() following concurrent read rejection")
+	assert(seen["/exception"] == 1, "expected /exception on_close=1, got " .. tostring(seen["/exception"]))
+	assert((seen["/normal"] or 0) == 0, "expected /normal on_close=0, got " .. tostring(seen["/normal"]))
+	assert((seen["/ws-exc"] or 0) == 0, "expected /ws-exc on_close=0, got " .. tostring(seen["/ws-exc"]))
+	assert(sse_srv:close(500))
 
-	assert(srv2:close(1000))
-	spacenet.error("STREAM_CLEANUP_REGRESSION_OK")
-	spacenet.exit()
+	sn.error("STREAM_ABORT_ONCLOSE_OK")
+	sn.exit()
 end)
 `)},
 	}
 
-	logs := &syncBuf{}
-	node, err := spacenet.New(
-		spacenet.WithThreads(4),
-		spacenet.WithLogOutput(logs),
-		spacenet.WithContrib(sphttp.New()),
-		spacenet.WithFS(customFS),
-		spacenet.WithStart("main"),
-	)
-	if err != nil {
-		t.Fatal(err)
+	_, logs := startHTTPNode(t, 4, "main", customFS)
+	waitLog(t, logs, "STREAM_ABORT_ONCLOSE_OK", 15*time.Second)
+}
+
+func TestClientStreamConcurrentReadAndPrematureWakeup(t *testing.T) {
+	customFS := fstest.MapFS{
+		"service/main.lua": &fstest.MapFile{Data: []byte(`
+local sn = require "spacenet.manager"
+local http = require "spacenet.http"
+
+sn.start(function()
+	-- 1. Premature spacenet.wakeup(reader) during ws:receive() must not drop frames.
+	local ws_srv = assert(http.listen("127.0.0.1:0", function(_, res)
+		local ws = assert(res:upgrade())
+		sn.sleep(10)
+		assert(ws:send("one"))
+		assert(ws:send("two"))
+		ws:close(4001, "bye")
+	end))
+	local ws = assert(http.ws.connect("ws://" .. ws_srv:addr()))
+	local first_msg, first_done = nil, false
+	local reader = sn.fork(function()
+		first_msg = ws:receive(1000)
+		first_done = true
+	end)
+	sn.sleep(2)
+	sn.wakeup(reader)
+	sn.sleep(2)
+	assert(not first_done, "premature wakeup returned early from ws:receive()")
+	for _ = 1, 150 do
+		if first_done then break end
+		sn.sleep(1)
+	end
+	assert(first_done and first_msg == "one", "premature wakeup dropped first ws frame: " .. tostring(first_msg))
+	assert(ws:receive(1000) == "two", "expected second ws frame 'two'")
+	local third_msg, third_reason, third_code = ws:receive(1000)
+	assert(third_msg == nil and third_code == 4001 and third_reason == "bye",
+		"expected 4001/bye, got " .. tostring(third_code) .. "/" .. tostring(third_reason))
+	ws:close_now()
+	assert(ws_srv:close(500))
+
+	-- 2. Rejected concurrent client StreamResponse:read must not mark _closed or skip close cleanup;
+	--    premature wakeup during StreamResponse:read still unwinds cleanly on st:close().
+	local seen_close = {}
+	local hold_srv = assert(http.listen("127.0.0.1:0", function(req, res)
+		local path = req.path
+		res:on_close(function() seen_close[path] = (seen_close[path] or 0) + 1 end)
+		assert(res:sse_start())
+		if path == "/concurrent" then
+			assert(res:sse_event("first", "hello"))
+		end
+		for _ = 1, 200 do
+			if res:is_closed() then break end
+			sn.sleep(2)
+		end
+	end))
+	local base = "http://" .. hold_srv:addr()
+
+	local st_conc = assert(http.get(base .. "/concurrent", { stream = true }))
+	local c1 = assert(st_conc:read(1024))
+	assert(c1:find("event: first", 1, true))
+	local read1_done = false
+	sn.fork(function()
+		st_conc:read(1024)
+		read1_done = true
+	end)
+	sn.sleep(3)
+	local c2, err2 = st_conc:read(1024)
+	assert(c2 == nil and err2 == "concurrent read on response stream", "expected concurrent read err, got: " .. tostring(err2))
+	st_conc:close()
+	for _ = 1, 100 do
+		if read1_done and (seen_close["/concurrent"] or 0) == 1 then break end
+		sn.sleep(2)
+	end
+	assert(read1_done, "blocked read #1 did not unblock after st_conc:close()")
+	assert(seen_close["/concurrent"] == 1, "server did not see disconnect on /concurrent")
+
+	local st_wake = assert(http.get(base .. "/interrupted", { stream = true }))
+	local wake_read_done = false
+	local co = sn.fork(function()
+		st_wake:read()
+		wake_read_done = true
+	end)
+	sn.sleep(3)
+	sn.wakeup(co)
+	sn.sleep(3)
+	st_wake:close()
+	for _ = 1, 80 do
+		if wake_read_done and (seen_close["/interrupted"] or 0) == 1 then break end
+		sn.sleep(1)
+	end
+	assert(wake_read_done, "interrupted stream reader did not finish on st_wake:close()")
+	assert(seen_close["/interrupted"] == 1, "expected /interrupted on_close=1, got " .. tostring(seen_close["/interrupted"]))
+
+	assert(hold_srv:close(1000))
+	sn.error("CLIENT_STREAM_WAKE_OK")
+	sn.exit()
+end)
+`)},
 	}
-	defer node.Close()
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
-	waitLog(t, logs, "STREAM_CLEANUP_REGRESSION_OK", 15*time.Second)
+
+	_, logs := startHTTPNode(t, 4, "main", customFS)
+	waitLog(t, logs, "CLIENT_STREAM_WAKE_OK", 15*time.Second)
 }
 
 func TestSlowWSCloseShutdownAndGC(t *testing.T) {
@@ -1542,14 +1650,8 @@ func TestSlowWSCloseShutdownAndGC(t *testing.T) {
 		{"gc-queued", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logs := &syncBuf{}
-			node, err := spacenet.New(
-				spacenet.WithThreads(3),
-				spacenet.WithLogOutput(logs),
-				spacenet.WithContrib(sphttp.New()),
-				spacenet.WithStart("close_test"),
-				spacenet.WithFS(fstest.MapFS{
-					"service/close_test.lua": {Data: []byte(`
+			fsys := fstest.MapFS{
+				"service/close_test.lua": {Data: []byte(`
 local sn = require "spacenet.manager"
 local http = require "spacenet.http"
 sn.start(function()
@@ -1581,15 +1683,8 @@ sn.start(function()
 	sn.error("CLOSER_READY")
 end)
 `)},
-				}),
-			)
-			if err != nil {
-				t.Fatal(err)
 			}
-			defer node.Close()
-			if err := node.Start(); err != nil {
-				t.Fatal(err)
-			}
+			node, logs := startHTTPNode(t, 3, "close_test", fsys)
 			waitLog(t, logs, "CLOSER_READY", 5*time.Second)
 
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -1619,7 +1714,6 @@ end)
 				}
 			}
 			time.Sleep(100 * time.Millisecond)
-			// Stop reading on the client so the server's ws:close handshake waits for peer ACK.
 			call("begin")
 
 			start := time.Now()
@@ -1640,7 +1734,6 @@ end)
 			}
 			elapsed := time.Since(start)
 
-			// Verify actor stays responsive immediately after GC / shutdown.
 			if pong := call("ping"); len(pong) == 0 || pong[0] != "pong" {
 				t.Fatalf("actor unresponsive after %s: %v", tc.name, pong)
 			}
@@ -1661,130 +1754,6 @@ end)
 			}
 		})
 	}
-}
-
-func TestPrematureWakeupAndSSEExceptionOnClose(t *testing.T) {
-	customFS := fstest.MapFS{
-		"service/main.lua": &fstest.MapFile{Data: []byte(`
-local sn = require "spacenet.manager"
-local http = require "spacenet.http"
-
-sn.start(function()
-	-- 1. Premature spacenet.wakeup(reader) during ws:receive() must not drop frames.
-	local ws_srv = assert(http.listen("127.0.0.1:0", function(_, res)
-		local ws = assert(res:upgrade())
-		sn.sleep(10)
-		assert(ws:send("one"))
-		assert(ws:send("two"))
-		ws:close(4001, "bye")
-	end))
-	local ws = assert(http.ws.connect("ws://" .. ws_srv:addr()))
-	local first_msg, first_done = nil, false
-	local reader = sn.fork(function()
-		first_msg = ws:receive(1000)
-		first_done = true
-	end)
-	sn.sleep(2)
-	sn.wakeup(reader)
-	sn.sleep(2)
-	assert(not first_done, "premature wakeup returned early from ws:receive()")
-	for _ = 1, 150 do
-		if first_done then
-			break
-		end
-		sn.sleep(1)
-	end
-	assert(first_done and first_msg == "one", "premature wakeup dropped first ws frame: " .. tostring(first_msg))
-	local second_msg = ws:receive(1000)
-	assert(second_msg == "two", "expected second ws frame 'two', got: " .. tostring(second_msg))
-	local third_msg, third_reason, third_code = ws:receive(1000)
-	assert(third_msg == nil and third_code == 4001 and third_reason == "bye",
-		"expected 4001/bye, got " .. tostring(third_code) .. "/" .. tostring(third_reason))
-	ws:close_now()
-	assert(ws_srv:close(500))
-
-	-- 2. Premature spacenet.wakeup during StreamResponse:read + SSE handler exception on_close.
-	local seen = {}
-	local sse_srv = assert(http.listen("127.0.0.1:0", function(req, res)
-		local path = req.path
-		res:on_close(function()
-			seen[path] = (seen[path] or 0) + 1
-		end)
-		if path == "/ws-exc" then
-			local w = assert(res:upgrade())
-			w:close_now()
-			error("post-upgrade error", 0)
-		end
-		assert(res:sse_start())
-		if path == "/exception" then
-			error("stream handler failed", 0)
-		end
-		if path == "/normal" then
-			return
-		end
-		for _ = 1, 150 do
-			if res:is_closed() then
-				break
-			end
-			sn.sleep(1)
-		end
-	end))
-	local base = "http://" .. sse_srv:addr()
-
-	local st_exc = assert(http.get(base .. "/exception", { stream = true }))
-	st_exc:read()
-	st_exc:close()
-	local r_norm = assert(http.get(base .. "/normal"))
-	assert(r_norm.status == 200)
-	local ws_exc = assert(http.ws.connect("ws://" .. sse_srv:addr() .. "/ws-exc"))
-	ws_exc:receive(500)
-	ws_exc:close_now()
-
-	local st_wake = assert(http.get(base .. "/interrupted", { stream = true }))
-	local read_done = false
-	local co = sn.fork(function()
-		st_wake:read()
-		read_done = true
-	end)
-	sn.sleep(3)
-	sn.wakeup(co)
-	sn.sleep(3)
-	st_wake:close()
-	for _ = 1, 80 do
-		if read_done and (seen["/interrupted"] or 0) == 1 then
-			break
-		end
-		sn.sleep(1)
-	end
-	assert(read_done, "interrupted stream reader did not finish on st:close()")
-	assert(seen["/interrupted"] == 1, "expected /interrupted on_close=1, got " .. tostring(seen["/interrupted"]))
-	assert(seen["/exception"] == 1, "expected /exception on_close=1, got " .. tostring(seen["/exception"]))
-	assert((seen["/normal"] or 0) == 0, "expected /normal on_close=0, got " .. tostring(seen["/normal"]))
-	assert((seen["/ws-exc"] or 0) == 0, "expected /ws-exc on_close=0, got " .. tostring(seen["/ws-exc"]))
-
-	assert(sse_srv:close(500))
-	sn.error("WAKE_AND_EXC_REGRESSION_OK")
-	sn.exit()
-end)
-`)},
-	}
-
-	logs := &syncBuf{}
-	node, err := spacenet.New(
-		spacenet.WithThreads(4),
-		spacenet.WithLogOutput(logs),
-		spacenet.WithContrib(sphttp.New()),
-		spacenet.WithFS(customFS),
-		spacenet.WithStart("main"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer node.Close()
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
-	waitLog(t, logs, "WAKE_AND_EXC_REGRESSION_OK", 15*time.Second)
 }
 
 type dataAndErrReader struct {
@@ -1858,31 +1827,10 @@ end)
 `)},
 	}
 
-	logs := &syncBuf{}
-	node, err := spacenet.New(
-		spacenet.WithThreads(2),
-		spacenet.WithLogOutput(logs),
+	_, logs := startHTTPNodeWithContrib(t, 2, "main", customFS,
 		spacenet.WithContrib(sphttp.New(sphttp.WithHTTPClient(customClient))),
-		spacenet.WithFS(customFS),
-		spacenet.WithStart("main"),
 	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer node.Close()
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
 	waitLog(t, logs, "DATA_AND_ERR_STREAM_OK", 10*time.Second)
-}
-
-func jitSupported() bool {
-	s, err := moelua.New(moelua.WithJIT())
-	if err != nil {
-		return false
-	}
-	defer s.Close()
-	return s.JITEnabled()
 }
 
 func TestHandlerKillthreadCleanup(t *testing.T) {
@@ -1936,8 +1884,8 @@ sn.start(function()
 		assert(retained == 0, "retained " .. prefix .. "=" .. retained)
 	end
 
-	-- 2. Handler killed while client SSE stream is still live must abort exchange
-	--    (client reads EOF before srv:close), fire on_close once, and normal return fires 0.
+	-- 2. Handler killed while client SSE stream is still live must abort exchange,
+	--    fire on_close once, and normal return fires 0.
 	local handler_co, callbacks
 	local srv2 = assert(http.listen("127.0.0.1:0", function(_, res)
 		handler_co = coroutine.running()
@@ -1988,28 +1936,14 @@ end)
 			mode = "jit"
 		}
 		t.Run(mode, func(t *testing.T) {
-			if jit && !jitSupported() {
-				t.Skip("MoeLua JIT not available in this build")
-			}
-			logs := &syncBuf{}
-			opts := []spacenet.Option{
-				spacenet.WithThreads(2),
-				spacenet.WithLogOutput(logs),
-				spacenet.WithContrib(sphttp.New()),
-				spacenet.WithFS(customFS),
-				spacenet.WithStart("main"),
-			}
 			if jit {
-				opts = append(opts, spacenet.WithJIT())
+				requireJIT(t)
 			}
-			node, err := spacenet.New(opts...)
-			if err != nil {
-				t.Fatal(err)
+			var extra []spacenet.Option
+			if jit {
+				extra = append(extra, spacenet.WithJIT())
 			}
-			defer node.Close()
-			if err := node.Start(); err != nil {
-				t.Fatal(err)
-			}
+			_, logs := startHTTPNode(t, 2, "main", customFS, extra...)
 			waitLog(t, logs, "KILLTHREAD_CLEANUP_OK", 15*time.Second)
 		})
 	}
@@ -2017,13 +1951,13 @@ end)
 
 func TestPausedConsumerKillthreadAbort(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		proto string
-		mode  string
+		name string
+		h2c  bool
+		mode string
 	}{
-		{name: "h2c_sse", proto: "h2c", mode: "sse"},
-		{name: "http1_sse", proto: "http1", mode: "sse"},
-		{name: "h2c_send", proto: "h2c", mode: "send"},
+		{name: "h2c_sse", h2c: true, mode: "sse"},
+		{name: "http1_sse", h2c: false, mode: "sse"},
+		{name: "h2c_send", h2c: true, mode: "send"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			handlerBody := `
@@ -2066,21 +2000,7 @@ end)
 `)},
 			}
 
-			logs := &syncBuf{}
-			node, err := spacenet.New(
-				spacenet.WithThreads(3),
-				spacenet.WithLogOutput(logs),
-				spacenet.WithContrib(sphttp.New()),
-				spacenet.WithFS(customFS),
-				spacenet.WithStart("main"),
-			)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer node.Close()
-			if err := node.Start(); err != nil {
-				t.Fatal(err)
-			}
+			node, logs := startHTTPNode(t, 3, "main", customFS)
 			waitLog(t, logs, "BP_READY", 10*time.Second)
 
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -2094,18 +2014,7 @@ end)
 			}
 
 			addr := "http://" + call("addr")[0].(string)
-			var protos stdhttp.Protocols
-			if tc.proto == "h2c" {
-				protos.SetUnencryptedHTTP2(true)
-			} else {
-				protos.SetHTTP1(true)
-			}
-			tr := &stdhttp.Transport{
-				Protocols: &protos,
-				HTTP2:     &stdhttp.HTTP2Config{MaxReceiveBufferPerStream: 65536},
-			}
-			defer tr.CloseIdleConnections()
-			client := &stdhttp.Client{Timeout: 8 * time.Second, Transport: tr}
+			client := newProtoClient(t, tc.h2c, 8*time.Second, 65536)
 
 			st, err := client.Get(addr + "/stream")
 			if err != nil {
@@ -2153,7 +2062,7 @@ end)
 	}
 }
 
-func TestQueuedStreamStartKillthreadReturns503(t *testing.T) {
+func TestStreamStartKillthreadBeforeAndAfterHeaders(t *testing.T) {
 	customFS := fstest.MapFS{
 		"service/main.lua": &fstest.MapFile{Data: []byte(`
 local sn <const> = require "spacenet.manager"
@@ -2192,21 +2101,7 @@ end)
 `)},
 	}
 
-	logs := &syncBuf{}
-	node, err := spacenet.New(
-		spacenet.WithThreads(2),
-		spacenet.WithLogOutput(logs),
-		spacenet.WithContrib(sphttp.New()),
-		spacenet.WithFS(customFS),
-		spacenet.WithStart("main"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer node.Close()
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
+	node, logs := startHTTPNode(t, 2, "main", customFS)
 	waitLog(t, logs, "QS_READY", 10*time.Second)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -2217,45 +2112,41 @@ end)
 	}
 	baseURL := "http://" + addrRes[0].(string)
 
-	for _, proto := range []string{"http1", "h2c"} {
-		t.Run(proto, func(t *testing.T) {
-			var protos stdhttp.Protocols
-			if proto == "h2c" {
-				protos.SetUnencryptedHTTP2(true)
-			} else {
-				protos.SetHTTP1(true)
-			}
-			tr := &stdhttp.Transport{Protocols: &protos}
-			defer tr.CloseIdleConnections()
-			client := &stdhttp.Client{Timeout: 5 * time.Second, Transport: tr}
-
+	for _, proto := range []struct {
+		name string
+		h2c  bool
+	}{
+		{name: "http1", h2c: false},
+		{name: "h2c", h2c: true},
+	} {
+		t.Run(proto.name, func(t *testing.T) {
+			client := newProtoClient(t, proto.h2c, 5*time.Second, 0)
 			for _, p := range []string{"/normal", "/after-headers", "/send", "/start", "/sse"} {
 				for i := 0; i < 20; i++ {
 					resp, err := client.Post(baseURL+p, "text/plain", strings.NewReader("x"))
 					if err != nil {
 						if p == "/normal" {
-							t.Fatalf("%s %s #%d: %v", proto, p, i, err)
+							t.Fatalf("%s %s #%d: %v", proto.name, p, i, err)
 						}
-						// killthread during/after headers aborts the stream via ErrAbortHandler or SetWriteDeadline.
 						continue
 					}
 					body, rerr := io.ReadAll(resp.Body)
 					_ = resp.Body.Close()
 					if p == "/normal" {
 						if rerr != nil || resp.StatusCode != 201 || resp.Header.Get("X-Begun") != "yes" {
-							t.Fatalf("%s %s #%d = %d hdr=%v err=%v", proto, p, i, resp.StatusCode, resp.Header, rerr)
+							t.Fatalf("%s %s #%d = %d hdr=%v err=%v", proto.name, p, i, resp.StatusCode, resp.Header, rerr)
 						}
 						continue
 					}
 					if p == "/after-headers" {
 						if resp.StatusCode != 201 || resp.Header.Get("X-Begun") != "yes" || rerr == nil {
-							t.Fatalf("%s %s #%d expected aborted 201 stream, got status=%d hdr=%v err=%v", proto, p, i, resp.StatusCode, resp.Header, rerr)
+							t.Fatalf("%s %s #%d expected aborted 201 stream, got status=%d hdr=%v err=%v", proto.name, p, i, resp.StatusCode, resp.Header, rerr)
 						}
 						continue
 					}
 					if resp.StatusCode == 503 {
 						if rerr != nil {
-							t.Fatalf("%s %s #%d 503 read: %v", proto, p, i, rerr)
+							t.Fatalf("%s %s #%d 503 read: %v", proto.name, p, i, rerr)
 						}
 						continue
 					}
@@ -2273,7 +2164,7 @@ end)
 							continue
 						}
 					}
-					t.Fatalf("%s %s #%d got unexpected response: status=%d ct=%q body=%q err=%v", proto, p, i, resp.StatusCode, resp.Header.Get("Content-Type"), string(body), rerr)
+					t.Fatalf("%s %s #%d got unexpected response: status=%d ct=%q body=%q err=%v", proto.name, p, i, resp.StatusCode, resp.Header.Get("Content-Type"), string(body), rerr)
 				}
 			}
 		})
@@ -2339,21 +2230,7 @@ end)
 `, bodySize, streamReq))},
 				}
 
-				logs := &syncBuf{}
-				node, err := spacenet.New(
-					spacenet.WithThreads(3),
-					spacenet.WithLogOutput(logs),
-					spacenet.WithContrib(sphttp.New()),
-					spacenet.WithFS(customFS),
-					spacenet.WithStart("main"),
-				)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer node.Close()
-				if err := node.Start(); err != nil {
-					t.Fatal(err)
-				}
+				node, logs := startHTTPNode(t, 3, "main", customFS)
 				waitLog(t, logs, "DISC_READY", 10*time.Second)
 
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -2368,18 +2245,7 @@ end)
 
 				rawAddr := call("addr")[0].(string)
 				addr := "http://" + rawAddr
-				var protos stdhttp.Protocols
-				if proto.h2c {
-					protos.SetUnencryptedHTTP2(true)
-				} else {
-					protos.SetHTTP1(true)
-				}
-				tr := &stdhttp.Transport{
-					Protocols: &protos,
-					HTTP2:     &stdhttp.HTTP2Config{MaxReceiveBufferPerStream: 65536},
-				}
-				defer tr.CloseIdleConnections()
-				client := &stdhttp.Client{Timeout: 5 * time.Second, Transport: tr}
+				client := newProtoClient(t, proto.h2c, 5*time.Second, 65536)
 
 				if streamReq {
 					conn, err := net.DialTimeout("tcp", rawAddr, 5*time.Second)
@@ -2527,21 +2393,7 @@ end)
 `, streamReq))},
 				}
 
-				logs := &syncBuf{}
-				node, err := spacenet.New(
-					spacenet.WithThreads(3),
-					spacenet.WithLogOutput(logs),
-					spacenet.WithContrib(sphttp.New()),
-					spacenet.WithFS(customFS),
-					spacenet.WithStart("main"),
-				)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer node.Close()
-				if err := node.Start(); err != nil {
-					t.Fatal(err)
-				}
+				node, logs := startHTTPNode(t, 3, "main", customFS)
 				waitLog(t, logs, "PREWRITE_READY", 10*time.Second)
 
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -2555,18 +2407,7 @@ end)
 				}
 
 				addr := "http://" + call("addr")[0].(string)
-				var protos stdhttp.Protocols
-				if proto.h2c {
-					protos.SetUnencryptedHTTP2(true)
-				} else {
-					protos.SetHTTP1(true)
-				}
-				tr := &stdhttp.Transport{
-					Protocols: &protos,
-					HTTP2:     &stdhttp.HTTP2Config{MaxReceiveBufferPerStream: 65536},
-				}
-				defer tr.CloseIdleConnections()
-				client := &stdhttp.Client{Timeout: 5 * time.Second, Transport: tr}
+				client := newProtoClient(t, proto.h2c, 5*time.Second, 65536)
 
 				reqCtx, cancelReq := context.WithCancel(ctx)
 				defer cancelReq()
@@ -2651,6 +2492,7 @@ local http <const> = require "spacenet.http"
 
 sn.start(function()
 	local counts = { body = 0, header = 0, stream_err = 0 }
+	local abort_gate = nil
 	local srv = assert(http.listen("127.0.0.1:0", function(req, res)
 		if req.path == "/bad-body" then
 			res:on_close(function() counts.body = counts.body + 1 end)
@@ -2662,12 +2504,20 @@ sn.start(function()
 			res:on_close(function() counts.stream_err = counts.stream_err + 1 end)
 			assert(res:start_stream(200))
 			assert(res:write("partial"))
+			abort_gate = coroutine.running()
+			sn.wait()
 			error("boom after flush")
 		end
 		return 200, "ok"
 	end, { h2c = true }))
 	sn.dispatch("lua", function(_, _, key)
 		if key == "addr" then sn.retpack(srv:addr())
+		elseif key == "trigger_abort" then
+			assert(abort_gate ~= nil, "stream-err handler not parked")
+			local co = abort_gate
+			abort_gate = nil
+			sn.wakeup(co)
+			sn.retpack(true)
 		elseif key == "counts" then sn.retpack(counts.body, counts.header, counts.stream_err)
 		elseif key == "stop" then sn.retpack(srv:close(1000)) end
 	end)
@@ -2677,21 +2527,7 @@ end)
 `)},
 	}
 
-	logs := &syncBuf{}
-	node, err := spacenet.New(
-		spacenet.WithThreads(3),
-		spacenet.WithLogOutput(logs),
-		spacenet.WithContrib(sphttp.New()),
-		spacenet.WithFS(customFS),
-		spacenet.WithStart("main"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer node.Close()
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
+	node, logs := startHTTPNode(t, 3, "main", customFS)
 	waitLog(t, logs, "ABORT_READY", 10*time.Second)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -2713,15 +2549,7 @@ end)
 		{name: "h2c", h2c: true},
 	} {
 		t.Run(proto.name, func(t *testing.T) {
-			var protos stdhttp.Protocols
-			if proto.h2c {
-				protos.SetUnencryptedHTTP2(true)
-			} else {
-				protos.SetHTTP1(true)
-			}
-			tr := &stdhttp.Transport{Protocols: &protos}
-			defer tr.CloseIdleConnections()
-			client := &stdhttp.Client{Timeout: 5 * time.Second, Transport: tr}
+			client := newProtoClient(t, proto.h2c, 5*time.Second, 0)
 
 			for _, p := range []string{"/bad-body", "/bad-header"} {
 				resp, err := client.Get(addr + p)
@@ -2735,13 +2563,22 @@ end)
 				}
 			}
 
+			// Confirm headers + "partial" prefix arrive at the client first, then trigger
+			// the handler exception so post-headers transport abort is verified deterministically.
 			resp, err := client.Get(addr + "/stream-err")
-			if err == nil {
-				body, rerr := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatalf("GET /stream-err headers failed: %v", err)
+			}
+			prefix := make([]byte, len("partial"))
+			if _, err := io.ReadFull(resp.Body, prefix); err != nil || string(prefix) != "partial" {
 				_ = resp.Body.Close()
-				if rerr == nil {
-					t.Fatalf("GET /stream-err succeeded with clean EOF status=%d body=%q; want transport abort", resp.StatusCode, body)
-				}
+				t.Fatalf("GET /stream-err prefix = %q err=%v, want \"partial\"", string(prefix), err)
+			}
+			call("trigger_abort")
+			tail, rerr := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if rerr == nil {
+				t.Fatalf("GET /stream-err ended with clean EOF (tail=%q) after post-headers error; want transport abort", string(tail))
 			}
 		})
 	}

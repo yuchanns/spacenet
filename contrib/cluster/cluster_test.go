@@ -3,6 +3,7 @@ package cluster_test
 import (
 	"bytes"
 	"fmt"
+	"io/fs"
 	"net"
 	"strings"
 	"sync"
@@ -52,6 +53,26 @@ func freeTCPPort(t *testing.T) int {
 	port := ln.Addr().(*net.TCPAddr).Port
 	_ = ln.Close()
 	return port
+}
+
+func startClusterNode(t *testing.T, startSvc string, fsys fs.FS) (*spacenet.Node, *syncBuf) {
+	t.Helper()
+	logs := &syncBuf{}
+	node, err := spacenet.New(
+		spacenet.WithThreads(4),
+		spacenet.WithLogOutput(logs),
+		spacenet.WithContrib(cluster.New()),
+		spacenet.WithFS(fsys),
+		spacenet.WithStart(startSvc),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = node.Close() })
+	if err := node.Start(); err != nil {
+		t.Fatal(err)
+	}
+	return node, logs
 }
 
 // TestTwoNodeClusterRPCAndLargeMultipart spawns two independent spacenet Nodes
@@ -107,7 +128,7 @@ spacenet.start(function()
 	-- Large > 64 KiB multipart RPC (both request and response split into chunks)
 	local big = string.rep("Z", 70000)
 	local r2 = cluster.call("db", "@echo_svc", "echo", big)
-	assert(#r2 == 2 + #big and r2:sub(1, 2) == "A:", "multipart mismatch: len=" .. tostring(#r2))
+	assert(r2 == "A:" .. big, "multipart mismatch: len=" .. tostring(#(r2 or "")))
 
 	-- One-way push (small and multipart)
 	cluster.send("db", "@echo_svc", "push_msg", "async-ok")
@@ -145,38 +166,10 @@ end)
 `, addr))},
 	}
 
-	logsA := &syncBuf{}
-	nodeA, err := spacenet.New(
-		spacenet.WithThreads(4),
-		spacenet.WithLogOutput(logsA),
-		spacenet.WithContrib(cluster.New()),
-		spacenet.WithFS(serverFS),
-		spacenet.WithStart("node_a"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer nodeA.Close()
-	if err := nodeA.Start(); err != nil {
-		t.Fatal(err)
-	}
+	_, logsA := startClusterNode(t, "node_a", serverFS)
 	waitLog(t, logsA, "NODE_A_READY")
 
-	logsB := &syncBuf{}
-	nodeB, err := spacenet.New(
-		spacenet.WithThreads(4),
-		spacenet.WithLogOutput(logsB),
-		spacenet.WithContrib(cluster.New()),
-		spacenet.WithFS(clientFS),
-		spacenet.WithStart("node_b"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer nodeB.Close()
-	if err := nodeB.Start(); err != nil {
-		t.Fatal(err)
-	}
+	_, logsB := startClusterNode(t, "node_b", clientFS)
 	waitLog(t, logsB, "CLUSTER_E2E_OK")
 }
 
@@ -214,7 +207,7 @@ spacenet.start(function()
 	assert(csz == usz)
 	local ca, cb = spacenet.unpack(cmsg, csz)
 	assert(ca == "ping" and cb == 123)
-	-- Free cmsg via packrequest
+	-- Free cmsg via named packrequest
 	local _ = core.packrequest("@dst", 1, cmsg, csz)
 
 	-- Forged/negative sizes in concat must safely return nil without allocating or panicking
@@ -230,28 +223,30 @@ spacenet.start(function()
 	assert(not pcall(core.packrequest, "@dst", 0, m1, s1))
 	assert(not pcall(spacenet.tostring, m1, s1), "session<=0 packrequest must free buffer")
 
-	-- Invalid size type or out-of-bounds size in packrequest/packpush/append/packresponse
-	-- must error WITHOUT consuming caller's buffer.
+	-- Invalid size type or out-of-bounds/negative size in packrequest/packpush/append/packresponse
+	-- must error WITHOUT consuming caller's buffer (including named address inputs).
 	local snCore = require "spacenet.core"
-	local m2, s2 = spacenet.pack("y")
-	assert(not pcall(core.packrequest, "@dst", 1, m2, -5))
-	assert(snCore.unpack(m2, s2) == "y", "negative size packrequest must not consume buffer")
-	snCore.trash(m2, s2)
-
-	for _, name in ipairs { "packrequest", "packpush", "append", "packresponse" } do
-		for _, badSz in ipairs { 99, "non-int" } do
+	local badTargets = {
+		{ name = "packrequest", addr = "@dst" },
+		{ name = "packrequest", addr = 1 },
+		{ name = "packpush", addr = "@dst" },
+		{ name = "append" },
+		{ name = "packresponse" },
+	}
+	for _, tgt in ipairs(badTargets) do
+		for _, badSz in ipairs { -5, 99, "non-int" } do
 			local p, n = spacenet.pack("abc")
 			local ok
-			if name == "append" then
+			if tgt.name == "append" then
 				ok = pcall(core.append, {}, p, badSz)
-			elseif name == "packresponse" then
+			elseif tgt.name == "packresponse" then
 				ok = pcall(core.packresponse, 42, true, p, badSz)
 			else
-				ok = pcall(core[name], 1, 42, p, badSz)
+				ok = pcall(core[tgt.name], tgt.addr, 42, p, badSz)
 			end
-			assert(not ok, name .. " must fail for bad size " .. tostring(badSz))
+			assert(not ok, tgt.name .. " must fail for bad size " .. tostring(badSz))
 			local held, val = pcall(snCore.unpack, p, n)
-			assert(held and val == "abc", name .. " must preserve caller buffer on bad size " .. tostring(badSz))
+			assert(held and val == "abc", tgt.name .. " must preserve caller buffer on bad size " .. tostring(badSz))
 			snCore.trash(p, n)
 		end
 	end
@@ -267,21 +262,7 @@ end)
 `)},
 	}
 
-	logs := &syncBuf{}
-	node, err := spacenet.New(
-		spacenet.WithThreads(4),
-		spacenet.WithLogOutput(logs),
-		spacenet.WithContrib(cluster.New()),
-		spacenet.WithFS(customFS),
-		spacenet.WithStart("core_bounds"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer node.Close()
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
+	_, logs := startClusterNode(t, "core_bounds", customFS)
 	waitLog(t, logs, "CLUSTER_CORE_BOUNDS_OK")
 	if strings.Contains(logs.String(), "error :") {
 		t.Fatalf("cluster core bounds test errored:\n%s", logs.String())

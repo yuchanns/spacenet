@@ -56,6 +56,7 @@ func (b *syncBuf) Write(p []byte) (int, error) {
 	defer b.mu.Unlock()
 	return b.buf.Write(p)
 }
+
 func (b *syncBuf) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -74,13 +75,17 @@ func waitLog(t *testing.T, buf *syncBuf, substr string) {
 	t.Fatalf("timeout waiting for %q\nlogs:\n%s", substr, buf.String())
 }
 
-func jitSupported() bool {
+func requireJIT(t *testing.T) {
+	t.Helper()
 	s, err := moelua.New(moelua.WithJIT())
 	if err != nil {
-		return false
+		t.Fatalf("moelua.New(WithJIT): %v", err)
 	}
-	defer s.Close()
-	return s.JITEnabled()
+	ok := s.JITEnabled()
+	s.Close()
+	if !ok {
+		t.Skip("JIT disabled or unsupported in this build")
+	}
 }
 
 func TestUpstreamCryptAndSHA1Vectors(t *testing.T) {
@@ -107,10 +112,9 @@ end)
 		{name: "interp", jit: false},
 		{name: "jit", jit: true},
 	} {
-		mode := mode
 		t.Run(mode.name, func(t *testing.T) {
-			if mode.jit && !jitSupported() {
-				t.Skip("JIT disabled or unsupported in this build")
+			if mode.jit {
+				requireJIT(t)
 			}
 			logs := &syncBuf{}
 			stdout := &syncBuf{}
@@ -155,25 +159,25 @@ local md5 = require "md5"
 local md5core = require "md5.core"
 
 spacenet.start(function()
-	do
-	local k1 = crypt.randomkey()
-	local k2 = crypt.randomkey()
-	local e1 = crypt.dhexchange(k1)
-	local e2 = crypt.dhexchange(k2)
-	assert(crypt.dhsecret(e2, k1) == crypt.dhsecret(e1, k2))
-
-	local a = crypt.hashkey("alice")
-	local b = crypt.hashkey("bob")
-	local h1 = crypt.hmac64_md5(a, b)
-	local m = md5.sum((a..b):rep(3))
-	local h2 = crypt.xor_str(m:sub(1,8), m:sub(9,16))
-	assert(h1 == h2)
-
-	assert(md5.sumhexa("hello") == "5d41402abc4b2a76b9719d911017c592")
-	local enc = md5.crypt("secret payload", "mykey", "12345678")
-	assert(md5.decrypt(enc, "mykey") == "secret payload")
+	-- 1. DH exchange/secret with random keys and x >= dhPrime boundary (0xffffffffffffffff).
+	for _, pair in ipairs({
+		{ crypt.randomkey(), crypt.randomkey() },
+		{ "\xff\xff\xff\xff\xff\xff\xff\xff", "\x01\x02\x03\x04\x05\x06\x07\x08" },
+	}) do
+		local e1, e2 = crypt.dhexchange(pair[1]), crypt.dhexchange(pair[2])
+		assert(crypt.dhsecret(e2, pair[1]) == crypt.dhsecret(e1, pair[2]))
 	end
-	-- 1. Hex encode/decode round-trip across 0..256 bytes + uppercase + error wording
+
+	-- 2. hmac64_md5, md5.sumhexa, md5.crypt/decrypt, and md5.exor.
+	local a, b = crypt.hashkey("alice"), crypt.hashkey("bob")
+	local m = md5.sum((a .. b):rep(3))
+	assert(crypt.hmac64_md5(a, b) == crypt.xor_str(m:sub(1, 8), m:sub(9, 16)))
+	assert(md5.sumhexa("hello") == "5d41402abc4b2a76b9719d911017c592")
+	assert(md5.decrypt(md5.crypt("secret payload", "mykey", "12345678"), "mykey") == "secret payload")
+	assert(md5core.exor("\x0f\xf0\xaa", "\xff\x0f\x55") == "\xf0\xff\xff")
+	assert(not pcall(md5core.exor, "ab", "a"))
+
+	-- 3. Hex & Base64 round-trip across 0..256 bytes + lenient rules & error wording.
 	local raw = {}
 	for i = 0, 255 do raw[#raw + 1] = string.char(i) end
 	local allBytes = table.concat(raw)
@@ -181,37 +185,27 @@ spacenet.start(function()
 		local sub = allBytes:sub(1, n)
 		local h = crypt.hexencode(sub)
 		assert(#h == n * 2 and crypt.hexdecode(h) == sub and crypt.hexdecode(h:upper()) == sub)
-	end
-	local okOdd, errOdd = pcall(crypt.hexdecode, "abc")
-	assert(not okOdd and tostring(errOdd):find("Invalid hex text size 3", 1, true), tostring(errOdd))
-	local okBad, errBad = pcall(crypt.hexdecode, "zz")
-	assert(not okBad and tostring(errBad):find("Invalid hex text", 1, true), tostring(errBad))
-
-	-- 2. Base64 encode/decode + Skynet lenient rules (missing padding, non-alphabet skipping,
-	--    concatenated 4-char groups) + strict unused-bit & invalid-padding rejection
-	for n = 0, 256 do
-		local sub = allBytes:sub(1, n)
 		assert(crypt.base64decode(crypt.base64encode(sub)) == sub)
 	end
-	assert(crypt.base64decode("QQ") == "A")
-	assert(crypt.base64decode("QUI") == "AB")
-	assert(crypt.base64decode("Q Q =\n=") == "A")
-	assert(crypt.base64decode("QQ==QQ==") == "AA")
-	for _, bad in ipairs({"QR==", "QUJ=", "===", "   ", "QQ==\n"}) do
+	for _, tc in ipairs({
+		{ "abc", "Invalid hex text size 3" },
+		{ "zz", "Invalid hex text" },
+	}) do
+		local ok, err = pcall(crypt.hexdecode, tc[1])
+		assert(not ok and tostring(err):find(tc[2], 1, true), tc[1] .. " -> " .. tostring(err))
+	end
+	for _, tc in ipairs({
+		{ "QQ", "A" },
+		{ "QUI", "AB" },
+		{ "Q Q =\n=", "A" },
+		{ "QQ==QQ==", "AA" },
+	}) do
+		assert(crypt.base64decode(tc[1]) == tc[2], "base64decode(" .. tc[1] .. ")")
+	end
+	for _, bad in ipairs({ "QR==", "QUJ=", "===", "   ", "QQ==\n" }) do
 		local ok, err = pcall(crypt.base64decode, bad)
 		assert(not ok and tostring(err):find("Invalid base64 text", 1, true), bad .. " -> " .. tostring(err))
 	end
-
-	-- 3. md5.exor equal-length XOR + mismatch error
-	assert(md5core.exor("\x0f\xf0\xaa", "\xff\x0f\x55") == "\xf0\xff\xff")
-	assert(not pcall(md5core.exor, "ab", "a"))
-
-	-- 4. DH exchange / secret including x >= dhPrime boundary (0xffffffffffffffff)
-	local k1 = "\xff\xff\xff\xff\xff\xff\xff\xff"
-	local k2 = "\x01\x02\x03\x04\x05\x06\x07\x08"
-	local p1 = crypt.dhexchange(k1)
-	local p2 = crypt.dhexchange(k2)
-	assert(crypt.dhsecret(p1, k2) == crypt.dhsecret(p2, k1))
 
 	spacenet.error("CRYPT_STDLIB_EDGE_OK")
 	spacenet.exit()
