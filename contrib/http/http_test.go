@@ -2284,7 +2284,7 @@ func TestSendClientDisconnectFiresOnClose(t *testing.T) {
 		bodySize int
 	}{
 		{name: "h2c", h2c: true, bodySize: 131072},
-		{name: "http1", h2c: false, bodySize: 6291456},
+		{name: "http1", h2c: false, bodySize: 12 << 20},
 	} {
 		for _, path := range []string{"ok", "send", "auto"} {
 			t.Run(proto.name+"/"+path, func(t *testing.T) {
@@ -2352,8 +2352,19 @@ end)
 					protos.SetHTTP1(true)
 				}
 				tr := &stdhttp.Transport{
-					Protocols: &protos,
-					HTTP2:     &stdhttp.HTTP2Config{MaxReceiveBufferPerStream: 65536},
+					Protocols:      &protos,
+					ReadBufferSize: 4096,
+					HTTP2:          &stdhttp.HTTP2Config{MaxReceiveBufferPerStream: 65536},
+				}
+				if !proto.h2c {
+					dialer := &net.Dialer{}
+					tr.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+						c, err := dialer.DialContext(ctx, network, address)
+						if tc, ok := c.(*net.TCPConn); ok {
+							_ = tc.SetReadBuffer(4096)
+						}
+						return c, err
+					}
 				}
 				defer tr.CloseIdleConnections()
 				client := &stdhttp.Client{Timeout: 5 * time.Second, Transport: tr}
@@ -2369,7 +2380,9 @@ end)
 						t.Fatalf("GET /ok body len=%d err=%v", len(body), rerr)
 					}
 				} else {
-					time.Sleep(60 * time.Millisecond)
+					if proto.h2c {
+						time.Sleep(60 * time.Millisecond)
+					}
 					_ = resp.Body.Close()
 					time.Sleep(150 * time.Millisecond)
 				}
