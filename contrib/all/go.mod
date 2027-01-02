@@ -6,7 +6,7 @@ require (
 	github.com/yuchanns/spacenet v0.1.0-alpha.3.0.20270102084517-ddab0fae31e8
 	github.com/yuchanns/spacenet/contrib/cluster v0.1.0-alpha.3
 	github.com/yuchanns/spacenet/contrib/crypt v0.1.0-alpha.3
-	github.com/yuchanns/spacenet/contrib/http v0.1.0-alpha.3.0.20270102115954-13c735ae505a
+	github.com/yuchanns/spacenet/contrib/http v0.1.0-alpha.3.0.20270102122429-a397413a2918
 	github.com/yuchanns/spacenet/contrib/share v0.1.0-alpha.3
 	github.com/yuchanns/spacenet/contrib/socket v0.1.0-alpha.3.0.20270102084517-ddab0fae31e8
 	github.com/yuchanns/spacenet/contrib/sproto v0.1.0-alpha.3
