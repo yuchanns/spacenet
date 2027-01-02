@@ -394,11 +394,7 @@ func (ex *httpExchange) finish(rc *stdhttp.ResponseController) {
 	ex.abortWG.Wait()
 
 	ex.mgr.removeExchange(ex.id)
-	for _, cmd := range rem {
-		if cmd.opID != 0 {
-			ex.mgr.pushOpResult(ex.owner, cmd.opID, false, nil, "http exchange closed", nil)
-		}
-	}
+	failExchangeOps(ex.mgr, ex.owner, rem, "http exchange closed")
 }
 
 func failExchangeOps(mgr *httpManager, owner uint32, cmds []exchangeCmd, reason string) {
@@ -543,6 +539,12 @@ func (srv *httpServer) ServeHTTP(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 					_, werr = w.Write(cmd.body)
 				}
 				ex.endWrite()
+				if werr != nil {
+					srv.mgr.pushEvent(srv.owner, &httpEvent{
+						kind:       evExchangeClosed,
+						exchangeID: ex.id,
+					})
+				}
 				if cmd.opID != 0 {
 					if werr != nil {
 						srv.mgr.pushOpResult(srv.owner, cmd.opID, false, nil, werr.Error(), nil)

@@ -217,12 +217,9 @@ func (m *httpManager) lRequest(s *moelua.State, args []moelua.Value) ([]moelua.V
 		return []moelua.Value{moelua.Bool(false), mustString(s, err.Error())}, nil
 	}
 
-	maxBody, hasMaxBody, err := optInt64Field(tbl, "max_body_bytes", m.defaultMaxBodyBytes)
+	maxBody, _, err := optInt64Field(tbl, "max_body_bytes", m.defaultMaxBodyBytes)
 	if err != nil {
 		return []moelua.Value{moelua.Bool(false), mustString(s, err.Error())}, nil
-	}
-	if !hasMaxBody {
-		maxBody = m.defaultMaxBodyBytes
 	}
 
 	followRedirects, err := optBoolField(tbl, "follow_redirects", true)
