@@ -978,7 +978,7 @@ func (m *httpManager) lReqRead(s *moelua.State, args []moelua.Value) ([]moelua.V
 	go func() {
 		defer ex.reqReadWG.Done()
 		buf := make([]byte, maxBytes)
-		n, rerr := reader.Read(buf)
+		n, rerr := readChunk(reader, buf)
 
 		ex.mu.Lock()
 		ex.reqReading = false

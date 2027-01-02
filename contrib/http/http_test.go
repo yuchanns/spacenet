@@ -1787,19 +1787,28 @@ end)
 }
 
 type dataAndErrReader struct {
-	sent bool
+	step int
 }
 
 func (r *dataAndErrReader) Read(p []byte) (int, error) {
-	if !r.sent {
-		r.sent = true
+	r.step++
+	switch r.step {
+	case 1:
+		return 0, nil // valid io.Reader no-progress read
+	case 2:
 		n := copy(p, "partial-chunk")
 		return n, errors.New("stream transport reset")
+	default:
+		return 0, io.EOF
 	}
-	return 0, io.EOF
 }
 
 func (r *dataAndErrReader) Close() error { return nil }
+
+type emptyZeroReader struct{}
+
+func (emptyZeroReader) Read([]byte) (int, error) { return 0, nil }
+func (emptyZeroReader) Close() error             { return nil }
 
 type roundTripFunc func(*stdhttp.Request) (*stdhttp.Response, error)
 
@@ -1808,12 +1817,16 @@ func (f roundTripFunc) RoundTrip(r *stdhttp.Request) (*stdhttp.Response, error) 
 func TestRespStreamPreservesReadErrorAlongsideData(t *testing.T) {
 	customClient := &stdhttp.Client{
 		Transport: roundTripFunc(func(req *stdhttp.Request) (*stdhttp.Response, error) {
+			var body io.ReadCloser = &dataAndErrReader{}
+			if req.URL.Path == "/stall" {
+				body = emptyZeroReader{}
+			}
 			return &stdhttp.Response{
 				StatusCode: stdhttp.StatusOK,
 				Status:     "200 OK",
 				Proto:      "HTTP/1.1",
 				Header:     stdhttp.Header{"Content-Type": {"text/plain"}},
-				Body:       &dataAndErrReader{},
+				Body:       body,
 				Request:    req,
 			}, nil
 		}),
@@ -1831,6 +1844,13 @@ sn.start(function()
 	assert(chunk2 == nil and type(err2) == "string" and err2:find("stream transport reset", 1, true),
 		"expected preserved read error on second read, got: " .. tostring(chunk2) .. " / " .. tostring(err2))
 	st:close()
+
+	local st2 = assert(http.get("http://example.invalid/stall", { stream = true }))
+	local c3, err3 = st2:read(64)
+	assert(c3 == nil and type(err3) == "string" and err3:find("multiple Read calls return no data or error", 1, true),
+		"expected ErrNoProgress on stuck (0, nil) reader, got: " .. tostring(c3) .. " / " .. tostring(err3))
+	st2:close()
+
 	sn.error("DATA_AND_ERR_STREAM_OK")
 	sn.exit()
 end)

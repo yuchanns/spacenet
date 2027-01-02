@@ -460,7 +460,7 @@ func (m *httpManager) lRespRead(s *moelua.State, args []moelua.Value) ([]moelua.
 	reqOpID := uint64(opID)
 	go func() {
 		buf := make([]byte, chunkSize)
-		n, rerr := body.Read(buf)
+		n, rerr := readChunk(body, buf)
 
 		st.mu.Lock()
 		st.reading = false
@@ -538,6 +538,19 @@ func mustString(s *moelua.State, str string) moelua.Value {
 		return moelua.Nil()
 	}
 	return v
+}
+
+// readChunk performs one non-empty read from r, retrying (0, nil) no-progress
+// reads up to Go's standard 100-attempt threshold before returning io.ErrNoProgress.
+func readChunk(r io.Reader, buf []byte) (int, error) {
+	const maxEmptyReads = 100
+	for range maxEmptyReads {
+		n, err := r.Read(buf)
+		if n > 0 || err != nil {
+			return n, err
+		}
+	}
+	return 0, io.ErrNoProgress
 }
 
 // checkBytes copies Lua string argument idx (1-based) directly into a Go []byte
