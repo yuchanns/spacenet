@@ -67,7 +67,7 @@ func TestAcceptLoopRetriesRecoverableError(t *testing.T) {
 	}
 	defer node.Close()
 
-	mgr := newManager(node)
+	mgr := newManager(node, socketOptions{})
 	defer mgr.Close()
 
 	// Logger handle is always alive in the node and accepts pushed messages.

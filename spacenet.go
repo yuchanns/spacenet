@@ -118,7 +118,7 @@ func WithFS(fsys fs.FS) Option {
 	}
 }
 
-// WithContrib enables opt-in Go contrib modules (socket, http, tls, crypt, cluster, share, sproto, debug).
+// WithContrib enables opt-in Go contrib modules (socket, http, crypt, cluster, share, sproto).
 func WithContrib(contribs ...*Contrib) Option {
 	return func(c *nodeConfig) {
 		c.contribs = append(c.contribs, contribs...)

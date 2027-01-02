@@ -10,5 +10,4 @@ use (
 	./contrib/share
 	./contrib/socket
 	./contrib/sproto
-	./contrib/tls
 )

@@ -47,15 +47,6 @@ MANIFEST = {
         "lualib/snax/gateserver.lua",
         "service/gate.lua",
     ],
-    "contrib/http/lua": [
-        "lualib/http/httpd.lua",
-        "lualib/http/httpc.lua",
-        "lualib/http/websocket.lua",
-        "lualib/http/url.lua",
-        "lualib/http/sockethelper.lua",
-        "lualib/http/internal.lua",
-        "lualib/http/tlshelper.lua",
-    ],
     "contrib/sproto/lua": [
         "lualib/sproto.lua",
         "lualib/sprotoloader.lua",
@@ -261,6 +252,21 @@ end""",
 \tlocal handle = skynet.call(clusterd, "lua", "proxy", node, address)
 \treturn snax.bind(handle, name)
 end
+
+""",
+            "",
+        ),
+    ],
+    "service/bootstrap.lua": [
+        ('local service = require "spacenet.service"\n', ""),
+        (
+            """\tlocal enablessl = skynet.getenv "enablessl"
+\tif enablessl == "true" then
+\t\tservice.new("ltls_holder", function ()
+\t\t\tlocal c = require "ltls.init.c"
+\t\t\tc.constructor()
+\t\tend)
+\tend
 
 """,
             "",

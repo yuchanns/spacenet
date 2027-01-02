@@ -1482,6 +1482,9 @@ func (n *Node) CallLua(ctx context.Context, target string, args ...any) ([]any, 
 
 	if ret := n.Send(actor, actor.handle, dest, PTypeLua|PTypeTagDontCopy, sess, payload); ret < 0 {
 		svc.cancel(sess)
+		if ret == -2 {
+			return nil, fmt.Errorf("spacenet: failed to send to %q (code %d): %w", target, ret, ErrMessageTooLarge)
+		}
 		return nil, fmt.Errorf("spacenet: failed to send to %q (code %d)", target, ret)
 	}
 
@@ -1508,6 +1511,9 @@ func (n *Node) SendLua(target string, args ...any) error {
 		return err
 	}
 	if s := n.Send(nil, 0, dest, PTypeLua|PTypeTagDontCopy, 0, payload); s < 0 {
+		if s == -2 {
+			return fmt.Errorf("spacenet: failed to send to %q (code %d): %w", target, s, ErrMessageTooLarge)
+		}
 		return fmt.Errorf("spacenet: failed to send to %q (code %d)", target, s)
 	}
 	return nil

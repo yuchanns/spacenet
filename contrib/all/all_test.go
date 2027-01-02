@@ -30,7 +30,6 @@ import (
 	sphttp "github.com/yuchanns/spacenet/contrib/http"
 	"github.com/yuchanns/spacenet/contrib/socket"
 	"github.com/yuchanns/spacenet/contrib/sproto"
-	sptls "github.com/yuchanns/spacenet/contrib/tls"
 )
 
 const skynetAliasPreload = `
@@ -146,8 +145,7 @@ func TestAllContribsLoadTogether(t *testing.T) {
 local spacenet = require "spacenet"
 local socket = require "spacenet.socket"
 local crypt = require "spacenet.crypt"
-local tlshelper = require "http.tlshelper"
-local httpc = require "http.httpc"
+local http = require "spacenet.http"
 local cluster = require "spacenet.cluster"
 local sharetable = require "spacenet.sharetable"
 local sproto = require "sproto"
@@ -155,8 +153,9 @@ local sproto = require "sproto"
 spacenet.start(function()
 	assert(type(socket.listen) == "function")
 	assert(type(crypt.sha1) == "function")
-	assert(type(tlshelper.newctx) == "function")
-	assert(type(httpc.get) == "function")
+	assert(type(http.listen) == "function")
+	assert(type(http.get) == "function")
+	assert(type(http.ws.connect) == "function")
 	assert(type(cluster.open) == "function")
 	assert(type(sharetable.loadtable) == "function")
 	assert(type(sproto.parse) == "function")
@@ -227,7 +226,6 @@ func TestZeroBloatModularity(t *testing.T) {
 		"crypto/x509",
 		"github.com/yuchanns/spacenet/contrib/socket",
 		"github.com/yuchanns/spacenet/contrib/http",
-		"github.com/yuchanns/spacenet/contrib/tls",
 	})
 
 	// contrib/crypt must have zero net/socket/tls dependencies.
@@ -235,12 +233,19 @@ func TestZeroBloatModularity(t *testing.T) {
 		"net",
 		"crypto/tls",
 		"github.com/yuchanns/spacenet/contrib/socket",
+		"github.com/yuchanns/spacenet/contrib/http",
 	})
 
-	// contrib/socket must not pull in contrib/crypt or contrib/tls.
+	// contrib/socket must not pull in contrib/crypt or contrib/http.
 	checkDeps("../socket", []string{
 		"github.com/yuchanns/spacenet/contrib/crypt",
-		"github.com/yuchanns/spacenet/contrib/tls",
+		"github.com/yuchanns/spacenet/contrib/http",
+	})
+
+	// contrib/http must not pull in contrib/socket or contrib/crypt.
+	checkDeps("../http", []string{
+		"github.com/yuchanns/spacenet/contrib/socket",
+		"github.com/yuchanns/spacenet/contrib/crypt",
 	})
 
 	// contrib/share must not pull in contrib/sproto or networking.
@@ -256,93 +261,83 @@ func TestHTTPSAndWSSEndToEnd(t *testing.T) {
 	certSlash := filepath.ToSlash(certPath)
 	keySlash := filepath.ToSlash(keyPath)
 	httpsPort := freeTCPPort(t)
-	wssPort := freeTCPPort(t)
 
 	goTLS := httptest.NewTLSServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 		_, _ = w.Write([]byte("from-go-tls:" + r.URL.Path))
 	}))
 	defer goTLS.Close()
 
+	goCAPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: goTLS.Certificate().Raw}))
+
 	customFS := fstest.MapFS{
 		"service/https_wss_main.lua": &fstest.MapFile{Data: []byte(fmt.Sprintf(`
 local spacenet = require "spacenet"
-local socket = require "spacenet.socket"
-local httpd = require "http.httpd"
-local httpc = require "http.httpc"
-local websocket = require "http.websocket"
-local tls = require "http.tlshelper"
+local http = require "spacenet.http"
 
 local CERT = %q
 local KEY = %q
 local HTTPS_PORT = %d
-local WSS_PORT = %d
 local GO_TLS_URL = %q
+local GO_CA_PEM = %q
 
 spacenet.start(function()
-	local srv_ctx = tls.newctx()
-	srv_ctx:set_cert(CERT, KEY)
-
-	-- 1. HTTPS server (httpd + tlshelper)
-	local hfd = socket.listen("127.0.0.1", HTTPS_PORT)
-	socket.start(hfd, function(id)
-		spacenet.fork(function()
-			socket.start(id)
-			local tctx = tls.newtls("server", srv_ctx)
-			local init = tls.init_responsefunc(id, tctx)
-			local read = tls.readfunc(id, tctx)
-			local write = tls.writefunc(id, tctx)
-			local close = tls.closefunc(tctx)
-			init()
-			local code, url = httpd.read_request(read, 8192)
-			if code == 200 then
-				httpd.write_response(write, 200, "spacenet-https:" .. url)
+	-- 1. Single-port HTTPS (HTTP/1.1 + HTTP/2) + WSS server
+	local srv = assert(http.listen("127.0.0.1:" .. HTTPS_PORT, function(req, res)
+		if req.path == "/ws" then
+			local ws, err = res:upgrade({ subprotocols = { "echo.v1" } })
+			if not ws then return end
+			while true do
+				local msg, binary = ws:receive()
+				if msg == nil then break end
+				ws:send("wss-echo:" .. msg, binary)
 			end
-			socket.close(id)
-			close()
-		end)
-	end)
-
-	-- 2. WSS server (http.websocket + tlshelper)
-	local wfd = socket.listen("127.0.0.1", WSS_PORT)
-	socket.start(wfd, function(id)
-		spacenet.fork(function()
-			local handle = {}
-			function handle.message(wsid, msg)
-				websocket.write(wsid, "wss-echo:" .. msg)
-			end
-			websocket.accept(id, handle, "wss", nil)
-		end)
-	end)
+			ws:close()
+			return
+		end
+		res:send(200, "spacenet-https:" .. req.path .. ":" .. req.proto)
+	end, {
+		tls = { cert_file = CERT, key_file = KEY },
+	}))
 
 	spacenet.error("TLS_SERVERS_READY")
 
-	-- 3. httpc -> spacenet HTTPS server
-	local code1, body1 = httpc.get("https://127.0.0.1:" .. HTTPS_PORT, "/hello")
-	assert(code1 == 200 and body1 == "spacenet-https:/hello", "spacenet https failed: " .. tostring(code1) .. " " .. tostring(body1))
+	-- 2. http.get -> spacenet HTTPS server with real CA verification (HTTP/2 negotiated)
+	local resp1 = assert(http.get("https://127.0.0.1:" .. HTTPS_PORT .. "/hello", {
+		tls = { ca_file = CERT },
+	}))
+	assert(resp1.status == 200 and resp1.body == "spacenet-https:/hello:HTTP/2.0",
+		"spacenet https failed: " .. tostring(resp1.status) .. " " .. tostring(resp1.body))
 
-	-- 4. httpc -> Go httptest.NewTLSServer
-	local code2, body2 = httpc.get(GO_TLS_URL, "/ping")
-	assert(code2 == 200 and body2 == "from-go-tls:/ping", "go https failed: " .. tostring(code2) .. " " .. tostring(body2))
+	-- 3. http.get -> Go httptest.NewTLSServer with inline CA PEM verification
+	local resp2 = assert(http.get(GO_TLS_URL .. "/ping", {
+		tls = { ca_pem = GO_CA_PEM },
+	}))
+	assert(resp2.status == 200 and resp2.body == "from-go-tls:/ping",
+		"go https failed: " .. tostring(resp2.status) .. " " .. tostring(resp2.body))
 
-	-- 5. websocket client -> spacenet WSS server
-	local ws = websocket.connect("wss://127.0.0.1:" .. WSS_PORT .. "/ws")
-	websocket.write(ws, "secret-wss")
-	local msg = websocket.read(ws)
-	assert(msg == "wss-echo:secret-wss", "wss echo mismatch: " .. tostring(msg))
-	websocket.close(ws)
+	-- 4. Same-port WSS client -> spacenet HTTPS+WSS server with real CA verification
+	local ws = assert(http.ws.connect("wss://127.0.0.1:" .. HTTPS_PORT .. "/ws", {
+		subprotocols = { "echo.v1" },
+		tls = { ca_file = CERT },
+	}))
+	assert(ws:subprotocol() == "echo.v1")
+	assert(ws:send("secret-wss"))
+	local msg, binary = ws:receive()
+	assert(msg == "wss-echo:secret-wss" and binary == false, "wss echo mismatch: " .. tostring(msg))
+	ws:close(1000, "done")
 
 	spacenet.error("HTTPS_WSS_ALL_OK")
+	spacenet.sleep(10)
+	srv:close()
 end)
-`, certSlash, keySlash, httpsPort, wssPort, goTLS.URL))},
+`, certSlash, keySlash, httpsPort, goTLS.URL, goCAPEM))},
 	}
 
 	logs := &syncBuf{}
 	node, err := spacenet.New(
 		spacenet.WithThreads(4),
 		spacenet.WithLogOutput(logs),
-		spacenet.WithContrib(sphttp.New(), sptls.New()),
-		spacenet.WithEnv("certfile", certSlash),
-		spacenet.WithEnv("keyfile", keySlash),
+		spacenet.WithContrib(sphttp.New()),
 		spacenet.WithFS(customFS),
 		spacenet.WithStart("https_wss_main"),
 	)
@@ -356,11 +351,20 @@ end)
 
 	waitLog(t, logs, "TLS_SERVERS_READY", 15*time.Second)
 
-	// Verify Go's net/http TLS client against the spacenet HTTPS server.
+	// Verify Go's net/http TLS client (HTTP/2) against the spacenet HTTPS server.
+	certPEM, err := os.ReadFile(certPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(certPEM) {
+		t.Fatal("failed to append test CA cert")
+	}
 	client := &stdhttp.Client{
 		Timeout: 10 * time.Second,
 		Transport: &stdhttp.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+			TLSClientConfig:   &tls.Config{RootCAs: pool},
+			ForceAttemptHTTP2: true,
 		},
 	}
 	resp, err := client.Get(fmt.Sprintf("https://127.0.0.1:%d/from-go-client", httpsPort))
@@ -369,7 +373,7 @@ end)
 	}
 	body, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
-	if resp.StatusCode != 200 || string(body) != "spacenet-https:/from-go-client" {
+	if resp.StatusCode != 200 || string(body) != "spacenet-https:/from-go-client:HTTP/2.0" {
 		t.Fatalf("unexpected Go HTTPS response: %d %q", resp.StatusCode, string(body))
 	}
 

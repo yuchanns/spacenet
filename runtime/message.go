@@ -1,5 +1,10 @@
 package runtime
 
+import "errors"
+
+// ErrMessageTooLarge is returned when an actor message payload exceeds MaxMessageSize.
+var ErrMessageTooLarge = errors.New("spacenet: message exceeds MaxMessageSize")
+
 // Skynet protocol type constants (matching skynet-src/skynet.h).
 const (
 	PTypeText      = 0

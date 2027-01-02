@@ -1,4 +1,3 @@
-local service = require "spacenet.service"
 local skynet = require "spacenet.manager"	-- import skynet.launch, ...
 
 skynet.start(function()
@@ -38,14 +37,6 @@ skynet.start(function()
 		skynet.name("DATACENTER", datacenter)
 	end
 	skynet.newservice "service_mgr"
-
-	local enablessl = skynet.getenv "enablessl"
-	if enablessl == "true" then
-		service.new("ltls_holder", function ()
-			local c = require "ltls.init.c"
-			c.constructor()
-		end)
-	end
 
 	pcall(skynet.newservice,skynet.getenv "start" or "main")
 	skynet.exit()
