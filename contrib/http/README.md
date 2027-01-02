@@ -43,6 +43,8 @@ end)
 ```
 
 > Note: When `http.ws.connect` fails with a non-101 HTTP rejection response, the third return value `resp` includes `status`, `status_text`, `proto`, `headers`, and `body`, where `body` contains the prefix exposed by `github.com/coder/websocket` (up to the first 1024 bytes).
+>
+> Note: A streaming `StreamResponse` or `WebSocket` permits one active reader at a time. Terminating a coroutine with `spacenet.killthread` while a read is in flight does not cancel the pending Go read; wait for the read to finish, or close the stream/socket (or bind it with `<close>` in the owning coroutine) before reconnecting.
 
 ### Integrating with Go's `net/http` Server (`NewHandler`)
 

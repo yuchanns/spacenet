@@ -1,7 +1,6 @@
 package http
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -202,13 +201,12 @@ func (m *httpManager) lRequest(s *moelua.State, args []moelua.Value) ([]moelua.V
 		return []moelua.Value{moelua.Bool(false), mustString(s, err.Error())}, nil
 	}
 
-	var bodyCopy []byte
+	var bodyCopy string
 	if bv := tbl.GetString("body"); !bv.IsNil() {
 		if !bv.IsString() {
 			return []moelua.Value{moelua.Bool(false), mustString(s, "request body must be a string")}, nil
 		}
-		bs, _ := s.ToString(bv)
-		bodyCopy = []byte(bs)
+		bodyCopy, _ = s.ToString(bv)
 	}
 
 	timeoutMs, hasTimeout, err := optInt64Field(tbl, "timeout_ms", int64(defaultClientTimeout/time.Millisecond))
@@ -294,7 +292,7 @@ func (m *httpManager) lRequest(s *moelua.State, args []moelua.Value) ([]moelua.V
 
 		var bodyReader io.Reader
 		if len(bodyCopy) > 0 {
-			bodyReader = bytes.NewReader(bodyCopy)
+			bodyReader = strings.NewReader(bodyCopy)
 		}
 		req, rerr := stdhttp.NewRequestWithContext(ctx, method, rawURL, bodyReader)
 		if rerr != nil {

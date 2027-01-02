@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/yuchanns/moelua"
 	"github.com/yuchanns/spacenet"
 	sphttp "github.com/yuchanns/spacenet/contrib/http"
 	"github.com/yuchanns/spacenet/runtime"
@@ -1873,4 +1874,142 @@ end)
 		t.Fatal(err)
 	}
 	waitLog(t, logs, "DATA_AND_ERR_STREAM_OK", 10*time.Second)
+}
+
+func jitSupported() bool {
+	s, err := moelua.New(moelua.WithJIT())
+	if err != nil {
+		return false
+	}
+	defer s.Close()
+	return s.JITEnabled()
+}
+
+func TestHandlerKillthreadCleanup(t *testing.T) {
+	customFS := fstest.MapFS{
+		"service/main.lua": &fstest.MapFile{Data: []byte(`
+local sn <const> = require "spacenet.manager"
+local http <const> = require "spacenet.http"
+
+sn.start(function()
+	-- 1. Client disconnects; on_close terminates waiting handler via killthread.
+	--    Response table must be released from exchanges and GC'd (0/12 retained).
+	local refs = setmetatable({}, { __mode = "v" })
+	local ended = 0
+	local srv1 = assert(http.listen("127.0.0.1:0", function(req, res)
+		local co = coroutine.running()
+		local kill = req.path == "/kill"
+		refs[req.path .. req.query] = res
+		res:on_close(function()
+			if kill then
+				assert(sn.killthread(co) == co)
+			else
+				assert(sn.wakeup(co))
+			end
+			ended = ended + 1
+		end)
+		assert(res:sse_start())
+		sn.wait()
+	end))
+	local base1 = "http://" .. srv1:addr()
+	for _, mode in ipairs({ "/wake", "/kill" }) do
+		for i = 1, 12 do
+			local before = ended
+			local st = assert(http.get(base1 .. mode .. "?" .. i, { stream = true, timeout_ms = 2000 }))
+			sn.sleep(1)
+			st:close()
+			for _ = 1, 60 do
+				if ended > before then break end
+				sn.sleep(1)
+			end
+			assert(ended == before + 1, "expected on_close for " .. mode .. "?" .. i)
+		end
+	end
+	assert(srv1:close(500), "srv1 close failed")
+	sn.sleep(4)
+	for _ = 1, 4 do collectgarbage("collect") end
+	for _, prefix in ipairs({ "/wake", "/kill" }) do
+		local retained = 0
+		for i = 1, 12 do
+			if refs[prefix .. i] then retained = retained + 1 end
+		end
+		assert(retained == 0, "retained " .. prefix .. "=" .. retained)
+	end
+
+	-- 2. Handler killed while client SSE stream is still live must abort exchange
+	--    (client reads EOF before srv:close), fire on_close once, and normal return fires 0.
+	local handler_co, callbacks
+	local srv2 = assert(http.listen("127.0.0.1:0", function(_, res)
+		handler_co = coroutine.running()
+		res:on_close(function() callbacks = callbacks + 1 end)
+		assert(res:sse_start())
+		sn.wait()
+	end))
+	for _, how in ipairs({ "return", "kill" }) do
+		callbacks = 0
+		local st = assert(http.get("http://" .. srv2:addr(), { stream = true, timeout_ms = 2000 }))
+		local done = false
+		local got_chunk, got_err
+		sn.fork(function()
+			got_chunk, got_err = st:read()
+			done = true
+		end)
+		sn.sleep(4)
+		if how == "kill" then
+			assert(sn.killthread(handler_co) == handler_co)
+		else
+			assert(sn.wakeup(handler_co))
+		end
+		for _ = 1, 40 do
+			if done then break end
+			sn.sleep(1)
+		end
+		assert(done, "client read did not finish for " .. how)
+		assert(got_chunk == nil and got_err == nil, "expected clean EOF for " .. how .. ": " .. tostring(got_err))
+		if how == "kill" then
+			assert(callbacks == 1, "expected 1 on_close on killthread, got " .. callbacks)
+			assert(srv2:close(300), "srv2 close failed after killthread")
+		else
+			assert(callbacks == 0, "expected 0 on_close on normal return, got " .. callbacks)
+		end
+		st:close()
+	end
+
+	sn.error("KILLTHREAD_CLEANUP_OK")
+	sn.exit()
+end)
+`)},
+	}
+
+	for _, jit := range []bool{false, true} {
+		mode := "interp"
+		if jit {
+			mode = "jit"
+		}
+		t.Run(mode, func(t *testing.T) {
+			if jit && !jitSupported() {
+				t.Skip("MoeLua JIT not available in this build")
+			}
+			logs := &syncBuf{}
+			opts := []spacenet.Option{
+				spacenet.WithThreads(2),
+				spacenet.WithLogOutput(logs),
+				spacenet.WithContrib(sphttp.New()),
+				spacenet.WithFS(customFS),
+				spacenet.WithStart("main"),
+			}
+			if jit {
+				opts = append(opts, spacenet.WithJIT())
+			}
+			node, err := spacenet.New(opts...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer node.Close()
+			if err := node.Start(); err != nil {
+				t.Fatal(err)
+			}
+			waitLog(t, logs, "KILLTHREAD_CLEANUP_OK", 15*time.Second)
+		})
+	}
 }

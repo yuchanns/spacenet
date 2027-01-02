@@ -125,6 +125,22 @@ local function notify_exchange_closed(exchange_id)
 	end
 end
 
+function Response:__close()
+	local id = self._exchange_id
+	if exchanges[id] then
+		if not self._closed and not self._upgraded then
+			if not self._sent then
+				self._sent = true
+				driver.res_abort(id, 503, "service unavailable")
+			else
+				driver.res_abort(id, 0, "")
+			end
+			notify_exchange_closed(id)
+		end
+		exchanges[id] = nil
+	end
+end
+
 local function dispatch_http_event(_, _, kind, a, b, c, d, e)
 	if kind == "op" then
 		local op_id, ok, val, err, extra = a, b, c, d, e
@@ -161,6 +177,7 @@ local function dispatch_http_event(_, _, kind, a, b, c, d, e)
 		setmetatable(res, Response)
 		exchanges[exchange_id] = res
 		spacenet.fork(function()
+			local _guard <close> = res
 			local ok, r1, r2, r3 = xpcall(handler, debug_traceback, req, res)
 			if not ok then
 				spacenet.error("http handler error: " .. tostring(r1))
