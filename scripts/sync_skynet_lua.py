@@ -258,6 +258,7 @@ end
         ),
     ],
     "service/bootstrap.lua": [
+        ('local service = require "spacenet.service"\n', ""),
         (
             """\tlocal enablessl = skynet.getenv "enablessl"
 \tif enablessl == "true" then

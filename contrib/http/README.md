@@ -42,6 +42,8 @@ spacenet.start(function()
 end)
 ```
 
+> Note: When `http.ws.connect` fails with a non-101 HTTP rejection response, the third return value `resp` includes `status`, `status_text`, `proto`, `headers`, and `body`, where `body` contains the prefix exposed by `github.com/coder/websocket` (up to the first 1024 bytes).
+
 ### Integrating with Go's `net/http` Server (`NewHandler`)
 
 ```go

@@ -29,7 +29,7 @@ local function next_op_id()
 end
 
 local function wait_op(op_id, co)
-	if pending_ok[op_id] == nil then
+	while pending_ok[op_id] == nil do
 		spacenet.wait(co)
 	end
 	local ok = pending_ok[op_id]
@@ -41,9 +41,6 @@ local function wait_op(op_id, co)
 	pending_val[op_id] = nil
 	pending_err[op_id] = nil
 	pending_extra[op_id] = nil
-	if ok == nil then
-		return false, nil, "operation canceled"
-	end
 	return ok, val, err, extra
 end
 
@@ -116,6 +113,18 @@ local function cleanup_orphan_val(val)
 	end
 end
 
+local function notify_exchange_closed(exchange_id)
+	local res = exchanges[exchange_id]
+	if res then
+		res._closed = true
+		local cb = res._on_close
+		if cb then
+			res._on_close = nil
+			spacenet.fork(cb)
+		end
+	end
+end
+
 local function dispatch_http_event(_, _, kind, a, b, c, d, e)
 	if kind == "op" then
 		local op_id, ok, val, err, extra = a, b, c, d, e
@@ -158,9 +167,10 @@ local function dispatch_http_event(_, _, kind, a, b, c, d, e)
 				if not res._sent and not res._upgraded and not res._closed then
 					res._sent = true
 					driver.res_abort(exchange_id, 500, "internal server error")
+					notify_exchange_closed(exchange_id)
 				elseif res._streaming and not res._closed then
-					res._closed = true
 					driver.res_abort(exchange_id, 0, "")
+					notify_exchange_closed(exchange_id)
 				end
 			elseif not res._sent and not res._upgraded and not res._closed then
 				if type(r1) == "number" then
@@ -176,16 +186,7 @@ local function dispatch_http_event(_, _, kind, a, b, c, d, e)
 			exchanges[exchange_id] = nil
 		end)
 	elseif kind == "ex_closed" then
-		local exchange_id = a
-		local res = exchanges[exchange_id]
-		if res then
-			res._closed = true
-			local cb = res._on_close
-			if cb then
-				res._on_close = nil
-				spacenet.fork(cb)
-			end
-		end
+		notify_exchange_closed(a)
 	end
 end
 

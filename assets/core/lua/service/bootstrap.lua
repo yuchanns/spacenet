@@ -1,4 +1,3 @@
-local service = require "spacenet.service"
 local skynet = require "spacenet.manager"	-- import skynet.launch, ...
 
 skynet.start(function()

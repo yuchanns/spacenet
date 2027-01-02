@@ -525,6 +525,21 @@ func mustString(s *moelua.State, str string) moelua.Value {
 	return v
 }
 
+// checkBytes copies Lua string argument idx (1-based) directly into a Go []byte
+// without an intermediate Go string allocation when the value is already a Lua string.
+func checkBytes(s *moelua.State, args []moelua.Value, idx int) ([]byte, error) {
+	if idx >= 1 && idx <= len(args) {
+		if sv, ok := s.StringView(args[idx-1]); ok {
+			return []byte(sv), nil
+		}
+	}
+	str, err := s.CheckString(args, idx)
+	if err != nil {
+		return nil, err
+	}
+	return []byte(str), nil
+}
+
 // Go net/url helpers exposed to Lua.
 
 func lURLParse(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {

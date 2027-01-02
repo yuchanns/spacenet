@@ -239,7 +239,8 @@ func (m *httpManager) Close() error {
 		m.mu.Unlock()
 
 		for _, ws := range conns {
-			ws.closeNow()
+			ws.lifeCancel()
+			go ws.closeNow()
 		}
 		for _, ex := range exchanges {
 			ex.abort(stdhttp.StatusServiceUnavailable, "node closed")
@@ -309,7 +310,8 @@ func (m *httpManager) cleanupDroppedEvent(ev *httpEvent) {
 		case *wsOpenInfo:
 			if v.id != 0 {
 				if ws := m.takeWS(v.id); ws != nil {
-					ws.closeNow()
+					ws.lifeCancel()
+					go ws.closeNow()
 				}
 			}
 		}

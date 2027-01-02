@@ -42,7 +42,7 @@ func (srv *httpServer) serve() {
 	}
 }
 
-func (srv *httpServer) closeWebSockets() {
+func (srv *httpServer) detachAndCloseWebSocketsAsync() <-chan struct{} {
 	srv.mgr.mu.Lock()
 	srv.closed = true
 	delete(srv.mgr.servers, srv.id)
@@ -54,18 +54,38 @@ func (srv *httpServer) closeWebSockets() {
 		}
 	}
 	srv.mgr.mu.Unlock()
+
+	done := make(chan struct{})
+	if len(conns) == 0 {
+		close(done)
+		return done
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(len(conns))
 	for _, ws := range conns {
 		if ws.stopActor != nil {
 			ws.stopActor()
 		}
-		ws.closeNow()
+		ws.lifeCancel()
+		go func(c *wsConn) {
+			defer wg.Done()
+			c.closeNow()
+			<-c.doneCh
+		}(ws)
 	}
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	return done
 }
 
 func (srv *httpServer) closeImmediate() {
 	srv.closeOnce.Do(func() {
 		close(srv.closedCh)
-		srv.closeWebSockets()
+		_ = srv.ln.Close()
+		srv.detachAndCloseWebSocketsAsync()
 		srv.abortExchanges(stdhttp.StatusServiceUnavailable, "server closed")
 		_ = srv.httpSrv.Close()
 	})
@@ -74,14 +94,25 @@ func (srv *httpServer) closeImmediate() {
 func (srv *httpServer) shutdown(timeout time.Duration) error {
 	var err error
 	srv.closeOnce.Do(func() {
-		close(srv.closedCh)
-		srv.closeWebSockets()
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
+
+		close(srv.closedCh)
+		_ = srv.ln.Close()
+		wsDone := srv.detachAndCloseWebSocketsAsync()
+
 		if serr := srv.httpSrv.Shutdown(ctx); serr != nil {
 			err = serr
 			srv.abortExchanges(stdhttp.StatusServiceUnavailable, "server closed")
 			_ = srv.httpSrv.Close()
+		}
+
+		select {
+		case <-wsDone:
+		case <-ctx.Done():
+			if err == nil {
+				err = ctx.Err()
+			}
 		}
 	})
 	return err
@@ -556,11 +587,11 @@ func (srv *httpServer) ServeHTTP(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 				select {
 				case <-ws.doneCh:
 				case <-srv.closedCh:
-					ws.closeNow()
+					go ws.closeNow()
 				case <-srv.actorCtx.Done():
-					ws.closeNow()
+					go ws.closeNow()
 				case <-srv.mgr.closeCtx.Done():
-					ws.closeNow()
+					go ws.closeNow()
 				}
 				return
 
@@ -983,8 +1014,12 @@ func (m *httpManager) lResSend(s *moelua.State, args []moelua.Value) ([]moelua.V
 		if !args[3].IsString() {
 			return []moelua.Value{moelua.Bool(false), mustString(s, "response body must be a string")}, nil
 		}
-		bs, _ := s.ToString(args[3])
-		body = []byte(bs)
+		if sv, ok := s.StringView(args[3]); ok {
+			body = []byte(sv)
+		} else {
+			bs, _ := s.ToString(args[3])
+			body = []byte(bs)
+		}
 	}
 	var hdrs stdhttp.Header
 	if len(args) >= 5 && !args[4].IsNil() {
@@ -1061,7 +1096,7 @@ func (m *httpManager) lResStreamWrite(s *moelua.State, args []moelua.Value) ([]m
 	if err != nil || opID <= 0 {
 		return nil, errors.New("invalid op_id")
 	}
-	chunk, err := s.CheckString(args, 3)
+	chunkBytes, err := checkBytes(s, args, 3)
 	if err != nil {
 		return nil, err
 	}
@@ -1076,7 +1111,7 @@ func (m *httpManager) lResStreamWrite(s *moelua.State, args []moelua.Value) ([]m
 	if !ex.enqueue(exchangeCmd{
 		kind:  cmdResStreamWrite,
 		opID:  uint64(opID),
-		body:  []byte(chunk),
+		body:  chunkBytes,
 		flush: flush,
 	}) {
 		return []moelua.Value{moelua.Bool(false), mustString(s, "http exchange closed")}, nil

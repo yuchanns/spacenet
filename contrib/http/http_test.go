@@ -1529,3 +1529,259 @@ end)
 	}
 	waitLog(t, logs, "STREAM_CLEANUP_REGRESSION_OK", 15*time.Second)
 }
+
+func TestSlowWSCloseShutdownAndGC(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		useGC     bool
+		fillQueue bool
+	}{
+		{"close-idle", false, false},
+		{"close-queued", false, true},
+		{"gc-queued", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := &syncBuf{}
+			node, err := spacenet.New(
+				spacenet.WithThreads(3),
+				spacenet.WithLogOutput(logs),
+				spacenet.WithContrib(sphttp.New()),
+				spacenet.WithStart("close_test"),
+				spacenet.WithFS(fstest.MapFS{
+					"service/close_test.lua": {Data: []byte(`
+local sn = require "spacenet.manager"
+local http = require "spacenet.http"
+sn.start(function()
+	local active
+	local srv = assert(http.listen("127.0.0.1:0", function(req, res)
+		active = assert(res:upgrade({}))
+		assert(active:send("ready"))
+		sn.sleep(700)
+	end))
+	sn.dispatch("lua", function(_, _, cmd)
+		if cmd == "addr" then
+			sn.retpack(srv:addr())
+		elseif cmd == "ping" then
+			sn.retpack("pong")
+		elseif cmd == "begin" then
+			sn.fork(function() active:close(1000, "goodbye") end)
+			sn.sleep(8)
+			sn.retpack("started")
+		elseif cmd == "gc" then
+			srv = nil
+			collectgarbage("collect")
+			collectgarbage("collect")
+			sn.retpack("collected")
+		else
+			sn.retpack(srv:close(50))
+		end
+	end)
+	sn.register(".closer")
+	sn.error("CLOSER_READY")
+end)
+`)},
+				}),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer node.Close()
+			if err := node.Start(); err != nil {
+				t.Fatal(err)
+			}
+			waitLog(t, logs, "CLOSER_READY", 5*time.Second)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			call := func(cmd string) []any {
+				v, e := node.Call(ctx, ".closer", cmd)
+				if e != nil {
+					t.Fatalf("%s: %v", cmd, e)
+				}
+				return v
+			}
+
+			addr := call("addr")[0].(string)
+			ws, _, err := websocket.Dial(ctx, "ws://"+addr, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ws.CloseNow()
+			if _, payload, err := ws.Read(ctx); err != nil || string(payload) != "ready" {
+				t.Fatalf("read ready = %q err=%v", string(payload), err)
+			}
+			if tc.fillQueue {
+				for i := 0; i < 66; i++ {
+					if err := ws.Write(ctx, websocket.MessageText, []byte("hello")); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			time.Sleep(100 * time.Millisecond)
+			// Stop reading on the client so the server's ws:close handshake waits for peer ACK.
+			call("begin")
+
+			start := time.Now()
+			accepted := make(chan bool, 1)
+			time.AfterFunc(250*time.Millisecond, func() {
+				c, dialErr := net.DialTimeout("tcp", addr, 150*time.Millisecond)
+				if dialErr == nil {
+					_ = c.Close()
+				}
+				accepted <- dialErr == nil
+			})
+
+			var res []any
+			if tc.useGC {
+				res = call("gc")
+			} else {
+				res = call("stop")
+			}
+			elapsed := time.Since(start)
+
+			// Verify actor stays responsive immediately after GC / shutdown.
+			if pong := call("ping"); len(pong) == 0 || pong[0] != "pong" {
+				t.Fatalf("actor unresponsive after %s: %v", tc.name, pong)
+			}
+			if <-accepted {
+				t.Fatalf("listener still accepted TCP connections 250ms after %s", tc.name)
+			}
+			if elapsed > time.Second {
+				t.Fatalf("%s blocked for %s (want < 1s)", tc.name, elapsed)
+			}
+			if !tc.useGC {
+				ok, _ := res[0].(bool)
+				if tc.fillQueue && ok {
+					t.Fatalf("expected srv:close(50) timeout error on stalled WS close handshake, got %v", res)
+				}
+				if !tc.fillQueue && !ok {
+					t.Fatalf("expected srv:close(50) success on idle WS, got %v", res)
+				}
+			}
+		})
+	}
+}
+
+func TestPrematureWakeupAndSSEExceptionOnClose(t *testing.T) {
+	customFS := fstest.MapFS{
+		"service/main.lua": &fstest.MapFile{Data: []byte(`
+local sn = require "spacenet.manager"
+local http = require "spacenet.http"
+
+sn.start(function()
+	-- 1. Premature spacenet.wakeup(reader) during ws:receive() must not drop frames.
+	local ws_srv = assert(http.listen("127.0.0.1:0", function(_, res)
+		local ws = assert(res:upgrade())
+		sn.sleep(10)
+		assert(ws:send("one"))
+		assert(ws:send("two"))
+		ws:close(4001, "bye")
+	end))
+	local ws = assert(http.ws.connect("ws://" .. ws_srv:addr()))
+	local first_msg, first_done = nil, false
+	local reader = sn.fork(function()
+		first_msg = ws:receive(1000)
+		first_done = true
+	end)
+	sn.sleep(2)
+	sn.wakeup(reader)
+	sn.sleep(2)
+	assert(not first_done, "premature wakeup returned early from ws:receive()")
+	for _ = 1, 150 do
+		if first_done then
+			break
+		end
+		sn.sleep(1)
+	end
+	assert(first_done and first_msg == "one", "premature wakeup dropped first ws frame: " .. tostring(first_msg))
+	local second_msg = ws:receive(1000)
+	assert(second_msg == "two", "expected second ws frame 'two', got: " .. tostring(second_msg))
+	local third_msg, third_reason, third_code = ws:receive(1000)
+	assert(third_msg == nil and third_code == 4001 and third_reason == "bye",
+		"expected 4001/bye, got " .. tostring(third_code) .. "/" .. tostring(third_reason))
+	ws:close_now()
+	assert(ws_srv:close(500))
+
+	-- 2. Premature spacenet.wakeup during StreamResponse:read + SSE handler exception on_close.
+	local seen = {}
+	local sse_srv = assert(http.listen("127.0.0.1:0", function(req, res)
+		local path = req.path
+		res:on_close(function()
+			seen[path] = (seen[path] or 0) + 1
+		end)
+		if path == "/ws-exc" then
+			local w = assert(res:upgrade())
+			w:close_now()
+			error("post-upgrade error", 0)
+		end
+		assert(res:sse_start())
+		if path == "/exception" then
+			error("stream handler failed", 0)
+		end
+		if path == "/normal" then
+			return
+		end
+		for _ = 1, 150 do
+			if res:is_closed() then
+				break
+			end
+			sn.sleep(1)
+		end
+	end))
+	local base = "http://" .. sse_srv:addr()
+
+	local st_exc = assert(http.get(base .. "/exception", { stream = true }))
+	st_exc:read()
+	st_exc:close()
+	local r_norm = assert(http.get(base .. "/normal"))
+	assert(r_norm.status == 200)
+	local ws_exc = assert(http.ws.connect("ws://" .. sse_srv:addr() .. "/ws-exc"))
+	ws_exc:receive(500)
+	ws_exc:close_now()
+
+	local st_wake = assert(http.get(base .. "/interrupted", { stream = true }))
+	local read_done = false
+	local co = sn.fork(function()
+		st_wake:read()
+		read_done = true
+	end)
+	sn.sleep(3)
+	sn.wakeup(co)
+	sn.sleep(3)
+	st_wake:close()
+	for _ = 1, 80 do
+		if read_done and (seen["/interrupted"] or 0) == 1 then
+			break
+		end
+		sn.sleep(1)
+	end
+	assert(read_done, "interrupted stream reader did not finish on st:close()")
+	assert(seen["/interrupted"] == 1, "expected /interrupted on_close=1, got " .. tostring(seen["/interrupted"]))
+	assert(seen["/exception"] == 1, "expected /exception on_close=1, got " .. tostring(seen["/exception"]))
+	assert((seen["/normal"] or 0) == 0, "expected /normal on_close=0, got " .. tostring(seen["/normal"]))
+	assert((seen["/ws-exc"] or 0) == 0, "expected /ws-exc on_close=0, got " .. tostring(seen["/ws-exc"]))
+
+	assert(sse_srv:close(500))
+	sn.error("WAKE_AND_EXC_REGRESSION_OK")
+	sn.exit()
+end)
+`)},
+	}
+
+	logs := &syncBuf{}
+	node, err := spacenet.New(
+		spacenet.WithThreads(4),
+		spacenet.WithLogOutput(logs),
+		spacenet.WithContrib(sphttp.New()),
+		spacenet.WithFS(customFS),
+		spacenet.WithStart("main"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.Close()
+	if err := node.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitLog(t, logs, "WAKE_AND_EXC_REGRESSION_OK", 15*time.Second)
+}

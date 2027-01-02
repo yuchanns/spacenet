@@ -217,6 +217,7 @@ func (ws *wsConn) heartbeatLoop(interval, pongTimeout time.Duration) {
 }
 
 func (ws *wsConn) closeNow() {
+	ws.lifeCancel()
 	ws.closeOnce.Do(func() {
 		ws.mu.Lock()
 		if !ws.closed {
@@ -226,7 +227,6 @@ func (ws *wsConn) closeNow() {
 			}
 		}
 		ws.mu.Unlock()
-		ws.lifeCancel()
 		_ = ws.conn.CloseNow()
 	})
 }
@@ -786,7 +786,7 @@ func (m *httpManager) lWSSend(s *moelua.State, args []moelua.Value) ([]moelua.Va
 	if err != nil || opID <= 0 {
 		return nil, errors.New("invalid op_id")
 	}
-	dataStr, err := s.CheckString(args, 3)
+	payload, err := checkBytes(s, args, 3)
 	if err != nil {
 		return nil, err
 	}
@@ -807,7 +807,6 @@ func (m *httpManager) lWSSend(s *moelua.State, args []moelua.Value) ([]moelua.Va
 		return []moelua.Value{moelua.Bool(false), mustString(s, err.Error())}, nil
 	}
 
-	payload := []byte(dataStr)
 	msgType := websocket.MessageText
 	if binary {
 		msgType = websocket.MessageBinary
@@ -939,8 +938,9 @@ func (m *httpManager) lWSCloseNow(s *moelua.State, args []moelua.Value) ([]moelu
 		return nil, err
 	}
 	if ws := m.getWS(uint64(wsID)); ws != nil && ws.owner == actor.Handle() {
-		ws.closeNow()
 		m.removeWS(ws.id)
+		ws.lifeCancel()
+		go ws.closeNow()
 	}
 	return nil, nil
 }
