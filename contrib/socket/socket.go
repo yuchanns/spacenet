@@ -63,11 +63,47 @@ func (e *SocketEvent) FormatSocketLog() (mtype, id, ud int, data []byte, text st
 	return e.Type, e.ID, e.UD, nil, e.Text
 }
 
+// Option configures the socket contrib.
+type Option func(*socketOptions)
+
+type socketOptions struct {
+	maxWriteQueueBytes int64
+	readIdleTimeout    time.Duration
+	writeTimeout       time.Duration
+}
+
+// WithMaxWriteQueueBytes bounds the queued outbound write buffer per socket.
+// When positive, sends that would exceed the cap fail cleanly (returning false)
+// instead of growing the queue unboundedly. Defaults to 0 (unbounded, Skynet parity).
+func WithMaxWriteQueueBytes(n int64) Option {
+	return func(o *socketOptions) { o.maxWriteQueueBytes = n }
+}
+
+// WithReadIdleTimeout sets an optional per-read idle deadline on TCP sockets.
+// When positive, stalled peers trigger SocketTypeError after d without data.
+// Defaults to 0 (no read deadline, Skynet parity).
+func WithReadIdleTimeout(d time.Duration) Option {
+	return func(o *socketOptions) { o.readIdleTimeout = d }
+}
+
+// WithWriteTimeout sets an optional per-write deadline on TCP sockets.
+// When positive, blocked writes trigger SocketTypeError after d.
+// Defaults to 0 (no write deadline, Skynet parity).
+func WithWriteTimeout(d time.Duration) Option {
+	return func(o *socketOptions) { o.writeTimeout = d }
+}
+
 // New returns the socket contrib.
-func New() *contrib.Contrib {
+func New(opts ...Option) *contrib.Contrib {
+	var cfg socketOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
 	return contrib.New("socket",
 		contrib.WithInit(func(n *runtime.Node) (io.Closer, error) {
-			mgr := newManager(n)
+			mgr := newManager(n, cfg)
 			n.SetExt(extKey, mgr)
 			return mgr, nil
 		}),
@@ -186,6 +222,7 @@ type sockEntry struct {
 
 type manager struct {
 	node         *runtime.Node
+	opts         socketOptions
 	nextID       atomic.Int32
 	poolChunkSeq atomic.Uint64
 
@@ -200,9 +237,10 @@ type manager struct {
 	stdinPumpRunning bool
 }
 
-func newManager(n *runtime.Node) *manager {
+func newManager(n *runtime.Node, opts socketOptions) *manager {
 	return &manager{
 		node:    n,
+		opts:    opts,
 		sockets: make(map[int]*sockEntry),
 	}
 }
@@ -487,6 +525,10 @@ func (e *sockEntry) enqueueWrite(m *manager, item writeItem, low bool) bool {
 		e.mu.Unlock()
 		return false
 	}
+	if m.opts.maxWriteQueueBytes > 0 && e.wbSize+int64(len(item.data)) > m.opts.maxWriteQueueBytes {
+		e.mu.Unlock()
+		return false
+	}
 	if e.kind == kindUDP && item.addr == nil && e.udpPeer != nil {
 		peerCopy := *e.udpPeer
 		item.addr = &peerCopy
@@ -582,28 +624,58 @@ func (e *sockEntry) writerLoop(m *manager) {
 			return
 		}
 		var item writeItem
-		if it, ok := e.highQ.pop(); ok {
-			item = it
+		var bufsArr [64][]byte
+		bufs := net.Buffers(bufsArr[:0])
+		var batchBytes int64
+		if e.kind == kindUDP {
+			if it, ok := e.highQ.pop(); ok {
+				item = it
+			} else {
+				item, _ = e.lowQ.pop()
+			}
+			batchBytes = int64(len(item.data))
 		} else {
-			item, _ = e.lowQ.pop()
+			q := &e.highQ
+			if q.len() == 0 {
+				q = &e.lowQ
+			}
+			for len(bufs) < len(bufsArr) {
+				it, ok := q.pop()
+				if !ok {
+					break
+				}
+				bufs = append(bufs, it.data)
+				batchBytes += int64(len(it.data))
+			}
 		}
 		e.writing = true
 		conn := e.conn
 		pc := e.pktConn
 		e.mu.Unlock()
 
-		var n int
+		var n int64
 		var err error
 		if e.kind == kindUDP {
+			var nw int
 			if pc != nil && item.addr != nil {
-				n, err = pc.WriteTo(item.data, item.addr)
+				nw, err = pc.WriteTo(item.data, item.addr)
 			} else if conn != nil {
-				n, err = conn.Write(item.data)
+				nw, err = conn.Write(item.data)
 			} else {
 				err = errors.New("udp socket not bound or connected")
 			}
+			n = int64(nw)
 		} else if conn != nil {
-			n, err = conn.Write(item.data)
+			if m.opts.writeTimeout > 0 {
+				_ = conn.SetWriteDeadline(time.Now().Add(m.opts.writeTimeout))
+			}
+			if len(bufs) == 1 {
+				var nw int
+				nw, err = conn.Write(bufs[0])
+				n = int64(nw)
+			} else {
+				n, err = bufs.WriteTo(conn)
+			}
 		} else {
 			err = errors.New("socket not connected")
 		}
@@ -614,7 +686,7 @@ func (e *sockEntry) writerLoop(m *manager) {
 		}
 
 		e.mu.Lock()
-		e.wbSize -= int64(len(item.data))
+		e.wbSize -= batchBytes
 		if e.wbSize < 0 {
 			e.wbSize = 0
 		}
@@ -659,6 +731,9 @@ func (e *sockEntry) startTCPReader(m *manager) {
 			}
 			e.mu.Unlock()
 
+			if m.opts.readIdleTimeout > 0 {
+				_ = conn.SetReadDeadline(time.Now().Add(m.opts.readIdleTimeout))
+			}
 			n, err := conn.Read(buf)
 			e.mu.Lock()
 			owner := e.owner
@@ -666,6 +741,7 @@ func (e *sockEntry) startTCPReader(m *manager) {
 			errored := e.errored
 			closing := e.closing
 			readClosed := e.readClosed
+			paused := e.paused
 			e.mu.Unlock()
 
 			if n > 0 && !closed && !errored && !readClosed {
@@ -686,6 +762,10 @@ func (e *sockEntry) startTCPReader(m *manager) {
 			if err != nil {
 				if closed || errored || readClosed || closing {
 					return
+				}
+				var ne net.Error
+				if m.opts.readIdleTimeout > 0 && paused && errors.As(err, &ne) && ne.Timeout() {
+					continue
 				}
 				if errors.Is(err, io.EOF) {
 					e.halfCloseRead(m)

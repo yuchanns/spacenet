@@ -1,0 +1,1108 @@
+package http
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"io"
+	"net"
+	stdhttp "net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/yuchanns/moelua"
+)
+
+type httpServer struct {
+	id                uint64
+	mgr               *httpManager
+	owner             uint32
+	actorCtx          context.Context
+	ln                net.Listener
+	addr              string
+	httpSrv           *stdhttp.Server
+	tlsCfg            *tls.Config
+	maxBodyBytes      int64
+	streamRequestBody bool
+
+	closeOnce sync.Once
+	closedCh  chan struct{}
+}
+
+func (srv *httpServer) serve() {
+	if srv.tlsCfg != nil {
+		_ = srv.httpSrv.ServeTLS(srv.ln, "", "")
+	} else {
+		_ = srv.httpSrv.Serve(srv.ln)
+	}
+}
+
+func (srv *httpServer) closeWebSockets() {
+	srv.mgr.mu.Lock()
+	var conns []*wsConn
+	for id, ws := range srv.mgr.wsConns {
+		if ws.serverID == srv.id {
+			conns = append(conns, ws)
+			delete(srv.mgr.wsConns, id)
+		}
+	}
+	srv.mgr.mu.Unlock()
+	for _, ws := range conns {
+		ws.closeNow()
+	}
+}
+
+func (srv *httpServer) closeImmediate() {
+	srv.closeOnce.Do(func() {
+		close(srv.closedCh)
+		srv.mgr.removeServer(srv.id)
+		srv.closeWebSockets()
+		srv.abortExchanges(stdhttp.StatusServiceUnavailable, "server closed")
+		_ = srv.httpSrv.Close()
+	})
+}
+
+func (srv *httpServer) shutdown(timeout time.Duration) error {
+	var err error
+	srv.closeOnce.Do(func() {
+		close(srv.closedCh)
+		srv.mgr.removeServer(srv.id)
+		srv.closeWebSockets()
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		if serr := srv.httpSrv.Shutdown(ctx); serr != nil {
+			err = serr
+			srv.abortExchanges(stdhttp.StatusServiceUnavailable, "server closed")
+			_ = srv.httpSrv.Close()
+		}
+	})
+	return err
+}
+
+func (srv *httpServer) abortExchanges(status int, msg string) {
+	srv.mgr.mu.Lock()
+	var list []*httpExchange
+	for _, ex := range srv.mgr.exchanges {
+		if ex.serverID == srv.id {
+			list = append(list, ex)
+		}
+	}
+	srv.mgr.mu.Unlock()
+	for _, ex := range list {
+		ex.abort(status, msg)
+	}
+}
+
+type serverRequestData struct {
+	method        string
+	path          string
+	rawPath       string
+	query         string
+	queryParams   url.Values
+	host          string
+	remoteAddr    string
+	proto         string
+	isTLS         bool
+	tlsServerName string
+	headers       stdhttp.Header
+	body          []byte
+	streamBody    bool
+}
+
+func encodeServerRequest(s *moelua.State, req *serverRequestData) (moelua.Value, error) {
+	if req == nil {
+		return moelua.Nil(), nil
+	}
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
+
+	tbl, err := s.NewTable(0, 14)
+	if err != nil {
+		return moelua.Nil(), err
+	}
+	if err := s.PinTemp(tbl.Value()); err != nil {
+		return moelua.Nil(), err
+	}
+	setStr := func(k, v string) error {
+		sv, serr := s.NewString(v)
+		if serr != nil {
+			return serr
+		}
+		return tbl.SetString(k, sv)
+	}
+	if err := setStr("method", req.method); err != nil {
+		return moelua.Nil(), err
+	}
+	if err := setStr("path", req.path); err != nil {
+		return moelua.Nil(), err
+	}
+	if err := setStr("raw_path", req.rawPath); err != nil {
+		return moelua.Nil(), err
+	}
+	if err := setStr("query", req.query); err != nil {
+		return moelua.Nil(), err
+	}
+	qpVal, err := encodeQueryValues(s, req.queryParams)
+	if err != nil {
+		return moelua.Nil(), err
+	}
+	if err := tbl.SetString("query_params", qpVal); err != nil {
+		return moelua.Nil(), err
+	}
+	if err := setStr("host", req.host); err != nil {
+		return moelua.Nil(), err
+	}
+	if err := setStr("remote_addr", req.remoteAddr); err != nil {
+		return moelua.Nil(), err
+	}
+	if err := setStr("proto", req.proto); err != nil {
+		return moelua.Nil(), err
+	}
+	if err := tbl.SetString("tls", moelua.Bool(req.isTLS)); err != nil {
+		return moelua.Nil(), err
+	}
+	if req.tlsServerName != "" {
+		if err := setStr("tls_server_name", req.tlsServerName); err != nil {
+			return moelua.Nil(), err
+		}
+	}
+	hdrVal, err := encodeHTTPHeaders(s, req.headers, true)
+	if err != nil {
+		return moelua.Nil(), err
+	}
+	if err := tbl.SetString("headers", hdrVal); err != nil {
+		return moelua.Nil(), err
+	}
+	if !req.streamBody {
+		bv, berr := s.NewString(string(req.body))
+		if berr != nil {
+			return moelua.Nil(), berr
+		}
+		if err := tbl.SetString("body", bv); err != nil {
+			return moelua.Nil(), err
+		}
+	}
+	return tbl.Value(), nil
+}
+
+type exchangeCmdKind uint8
+
+const (
+	cmdResSend exchangeCmdKind = iota + 1
+	cmdResStreamStart
+	cmdResStreamWrite
+	cmdResClose
+	cmdResAbort
+	cmdReqRead
+	cmdResUpgradeWS
+)
+
+type exchangeCmd struct {
+	kind     exchangeCmdKind
+	opID     uint64
+	status   int
+	headers  stdhttp.Header
+	body     []byte
+	flush    bool
+	maxBytes int
+	wsOpts   *wsAcceptConfig
+}
+
+type httpExchange struct {
+	id       uint64
+	mgr      *httpManager
+	serverID uint64
+	owner    uint32
+	actorCtx context.Context
+
+	mu       sync.Mutex
+	closed   bool
+	queue    []exchangeCmd
+	notifyCh chan struct{}
+}
+
+func newHTTPExchange(mgr *httpManager, srv *httpServer) *httpExchange {
+	return &httpExchange{
+		id:       mgr.allocID(),
+		mgr:      mgr,
+		serverID: srv.id,
+		owner:    srv.owner,
+		actorCtx: srv.actorCtx,
+		notifyCh: make(chan struct{}, 1),
+	}
+}
+
+func (ex *httpExchange) enqueue(cmd exchangeCmd) bool {
+	ex.mu.Lock()
+	if ex.closed {
+		ex.mu.Unlock()
+		return false
+	}
+	ex.queue = append(ex.queue, cmd)
+	ex.mu.Unlock()
+	select {
+	case ex.notifyCh <- struct{}{}:
+	default:
+	}
+	return true
+}
+
+func (ex *httpExchange) abort(status int, msg string) {
+	ex.enqueue(exchangeCmd{
+		kind:   cmdResAbort,
+		status: status,
+		body:   []byte(msg),
+	})
+}
+
+func (ex *httpExchange) popAll() []exchangeCmd {
+	ex.mu.Lock()
+	if len(ex.queue) == 0 {
+		ex.mu.Unlock()
+		return nil
+	}
+	cmds := ex.queue
+	ex.queue = nil
+	ex.mu.Unlock()
+	return cmds
+}
+
+func (ex *httpExchange) finish() {
+	ex.mu.Lock()
+	ex.closed = true
+	rem := ex.queue
+	ex.queue = nil
+	ex.mu.Unlock()
+
+	ex.mgr.removeExchange(ex.id)
+	for _, cmd := range rem {
+		if cmd.opID != 0 {
+			ex.mgr.pushOpResult(ex.owner, cmd.opID, false, nil, "http exchange closed", nil)
+		}
+	}
+}
+
+func applyHeaders(dst, src stdhttp.Header) {
+	for k, vals := range src {
+		dst.Del(k)
+		for _, v := range vals {
+			dst.Add(k, v)
+		}
+	}
+}
+
+func (srv *httpServer) ServeHTTP(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+	isWSUpgrade := strings.EqualFold(r.Header.Get("Upgrade"), "websocket")
+
+	var bodyBytes []byte
+	var reqBodyReader io.Reader
+	if srv.streamRequestBody && !isWSUpgrade {
+		if r.Body != nil {
+			reqBodyReader = r.Body
+			if srv.maxBodyBytes > 0 {
+				reqBodyReader = stdhttp.MaxBytesReader(w, r.Body, srv.maxBodyBytes)
+			}
+		}
+	} else if r.Body != nil && !isWSUpgrade {
+		reader := io.Reader(r.Body)
+		if srv.maxBodyBytes > 0 {
+			reader = stdhttp.MaxBytesReader(w, r.Body, srv.maxBodyBytes)
+		}
+		var err error
+		bodyBytes, err = io.ReadAll(reader)
+		if err != nil {
+			var maxErr *stdhttp.MaxBytesError
+			if errors.As(err, &maxErr) {
+				stdhttp.Error(w, "request body too large", stdhttp.StatusRequestEntityTooLarge)
+				return
+			}
+			stdhttp.Error(w, "failed to read request body", stdhttp.StatusBadRequest)
+			return
+		}
+	}
+
+	reqData := &serverRequestData{
+		method:      r.Method,
+		path:        r.URL.Path,
+		rawPath:     r.URL.EscapedPath(),
+		query:       r.URL.RawQuery,
+		queryParams: r.URL.Query(),
+		host:        r.Host,
+		remoteAddr:  r.RemoteAddr,
+		proto:       r.Proto,
+		isTLS:       r.TLS != nil,
+		headers:     r.Header.Clone(),
+		body:        bodyBytes,
+		streamBody:  srv.streamRequestBody && !isWSUpgrade,
+	}
+	if r.TLS != nil {
+		reqData.tlsServerName = r.TLS.ServerName
+	}
+
+	ex := newHTTPExchange(srv.mgr, srv)
+	if !srv.mgr.addExchange(ex) {
+		stdhttp.Error(w, "server closed", stdhttp.StatusServiceUnavailable)
+		return
+	}
+	defer ex.finish()
+
+	if !srv.mgr.pushEvent(srv.owner, &httpEvent{
+		kind:       evServerRequest,
+		serverID:   srv.id,
+		exchangeID: ex.id,
+		val:        reqData,
+	}) {
+		stdhttp.Error(w, "service unavailable", stdhttp.StatusServiceUnavailable)
+		return
+	}
+
+	rc := stdhttp.NewResponseController(w)
+	headersSent := false
+	streaming := false
+	reqEOF := reqBodyReader == nil
+
+	for {
+		cmds := ex.popAll()
+		for i, cmd := range cmds {
+			switch cmd.kind {
+			case cmdResSend:
+				if headersSent {
+					if cmd.opID != 0 {
+						srv.mgr.pushOpResult(srv.owner, cmd.opID, false, nil, "response headers already sent", nil)
+					}
+					continue
+				}
+				status := cmd.status
+				if status < 100 || status > 599 {
+					status = stdhttp.StatusOK
+				}
+				applyHeaders(w.Header(), cmd.headers)
+				w.WriteHeader(status)
+				headersSent = true
+				var werr error
+				if len(cmd.body) > 0 {
+					_, werr = w.Write(cmd.body)
+				}
+				if cmd.opID != 0 {
+					if werr != nil {
+						srv.mgr.pushOpResult(srv.owner, cmd.opID, false, nil, werr.Error(), nil)
+					} else {
+						srv.mgr.pushOpResult(srv.owner, cmd.opID, true, nil, "", nil)
+					}
+				}
+				// Reply error to any trailing commands queued after send.
+				for _, rest := range cmds[i+1:] {
+					if rest.opID != 0 {
+						srv.mgr.pushOpResult(srv.owner, rest.opID, false, nil, "http exchange closed", nil)
+					}
+				}
+				return
+
+			case cmdResStreamStart:
+				if headersSent {
+					if cmd.opID != 0 {
+						srv.mgr.pushOpResult(srv.owner, cmd.opID, false, nil, "response headers already sent", nil)
+					}
+					continue
+				}
+				status := cmd.status
+				if status < 100 || status > 599 {
+					status = stdhttp.StatusOK
+				}
+				applyHeaders(w.Header(), cmd.headers)
+				w.WriteHeader(status)
+				_ = rc.Flush()
+				headersSent = true
+				streaming = true
+				if cmd.opID != 0 {
+					srv.mgr.pushOpResult(srv.owner, cmd.opID, true, nil, "", nil)
+				}
+
+			case cmdResStreamWrite:
+				if !streaming {
+					if cmd.opID != 0 {
+						srv.mgr.pushOpResult(srv.owner, cmd.opID, false, nil, "response stream not started", nil)
+					}
+					continue
+				}
+				var werr error
+				if len(cmd.body) > 0 {
+					_, werr = w.Write(cmd.body)
+				}
+				if werr == nil && cmd.flush {
+					werr = rc.Flush()
+					if errors.Is(werr, stdhttp.ErrNotSupported) {
+						werr = nil
+					}
+				}
+				if werr != nil {
+					if cmd.opID != 0 {
+						srv.mgr.pushOpResult(srv.owner, cmd.opID, false, nil, werr.Error(), nil)
+					}
+					for _, rest := range cmds[i+1:] {
+						if rest.opID != 0 {
+							srv.mgr.pushOpResult(srv.owner, rest.opID, false, nil, "http exchange closed", nil)
+						}
+					}
+					return
+				}
+				if cmd.opID != 0 {
+					srv.mgr.pushOpResult(srv.owner, cmd.opID, true, nil, "", nil)
+				}
+
+			case cmdReqRead:
+				if reqEOF {
+					if cmd.opID != 0 {
+						srv.mgr.pushOpResult(srv.owner, cmd.opID, true, nil, "", nil)
+					}
+					continue
+				}
+				sz := cmd.maxBytes
+				if sz <= 0 {
+					sz = 32 * 1024
+				}
+				buf := make([]byte, sz)
+				n, rerr := reqBodyReader.Read(buf)
+				if n > 0 {
+					if errors.Is(rerr, io.EOF) {
+						reqEOF = true
+					}
+					if cmd.opID != 0 {
+						srv.mgr.pushOpResult(srv.owner, cmd.opID, true, buf[:n], "", nil)
+					}
+				} else if errors.Is(rerr, io.EOF) {
+					reqEOF = true
+					if cmd.opID != 0 {
+						srv.mgr.pushOpResult(srv.owner, cmd.opID, true, nil, "", nil)
+					}
+				} else {
+					reqEOF = true
+					if cmd.opID != 0 {
+						srv.mgr.pushOpResult(srv.owner, cmd.opID, false, nil, rerr.Error(), nil)
+					}
+				}
+
+			case cmdResUpgradeWS:
+				if headersSent {
+					if cmd.opID != 0 {
+						srv.mgr.pushOpResult(srv.owner, cmd.opID, false, nil, "response headers already sent", nil)
+					}
+					continue
+				}
+				headersSent = true
+				wsCfg := cmd.wsOpts
+				if wsCfg == nil {
+					wsCfg = &wsAcceptConfig{}
+				}
+				var wsPtr atomic.Pointer[wsConn]
+				acceptOpts := &websocket.AcceptOptions{
+					Subprotocols:       wsCfg.subprotocols,
+					InsecureSkipVerify: wsCfg.insecureSkipOrigin,
+					OriginPatterns:     wsCfg.originPatterns,
+					CompressionMode:    wsCfg.compression,
+					OnPingReceived: func(context.Context, []byte) bool {
+						if ws := wsPtr.Load(); ws != nil {
+							ws.recordActivity()
+						}
+						return true
+					},
+					OnPongReceived: func(context.Context, []byte) {
+						if ws := wsPtr.Load(); ws != nil {
+							ws.recordActivity()
+						}
+					},
+				}
+				conn, aerr := websocket.Accept(w, r, acceptOpts)
+				if aerr != nil {
+					if cmd.opID != 0 {
+						srv.mgr.pushOpResult(srv.owner, cmd.opID, false, nil, aerr.Error(), nil)
+					}
+					for _, rest := range cmds[i+1:] {
+						if rest.opID != 0 {
+							srv.mgr.pushOpResult(srv.owner, rest.opID, false, nil, "http exchange closed", nil)
+						}
+					}
+					return
+				}
+				ws := srv.mgr.registerWS(conn, srv.owner, srv.id, srv.actorCtx, wsCfg.runtime)
+				if ws == nil {
+					_ = conn.CloseNow()
+					if cmd.opID != 0 {
+						srv.mgr.pushOpResult(srv.owner, cmd.opID, false, nil, "http manager closed", nil)
+					}
+					return
+				}
+				wsPtr.Store(ws)
+				if cmd.opID != 0 {
+					srv.mgr.pushOpResult(srv.owner, cmd.opID, true, &wsOpenInfo{
+						id:          ws.id,
+						subprotocol: ws.subprotocol,
+					}, "", nil)
+				}
+				// Finish exchange immediately so no further HTTP commands target it,
+				// while holding ServeHTTP open until the WebSocket finishes (required for HTTP/2).
+				for _, rest := range cmds[i+1:] {
+					if rest.opID != 0 {
+						srv.mgr.pushOpResult(srv.owner, rest.opID, false, nil, "http exchange upgraded to websocket", nil)
+					}
+				}
+				ex.finish()
+				select {
+				case <-ws.doneCh:
+				case <-srv.actorCtx.Done():
+					ws.closeNow()
+				case <-srv.mgr.closeCh:
+					ws.closeNow()
+				}
+				return
+
+			case cmdResClose:
+				if !headersSent {
+					w.WriteHeader(stdhttp.StatusNoContent)
+					headersSent = true
+				}
+				if cmd.opID != 0 {
+					srv.mgr.pushOpResult(srv.owner, cmd.opID, true, nil, "", nil)
+				}
+				for _, rest := range cmds[i+1:] {
+					if rest.opID != 0 {
+						srv.mgr.pushOpResult(srv.owner, rest.opID, false, nil, "http exchange closed", nil)
+					}
+				}
+				return
+
+			case cmdResAbort:
+				if !headersSent {
+					status := cmd.status
+					if status >= 100 && status <= 599 {
+						stdhttp.Error(w, string(cmd.body), status)
+					}
+					headersSent = true
+				}
+				for _, rest := range cmds[i+1:] {
+					if rest.opID != 0 {
+						srv.mgr.pushOpResult(srv.owner, rest.opID, false, nil, "http exchange aborted", nil)
+					}
+				}
+				return
+			}
+		}
+
+		select {
+		case <-ex.notifyCh:
+		case <-r.Context().Done():
+			srv.mgr.pushEvent(srv.owner, &httpEvent{
+				kind:       evExchangeClosed,
+				exchangeID: ex.id,
+			})
+			return
+		case <-srv.actorCtx.Done():
+			if !headersSent {
+				stdhttp.Error(w, "service unavailable", stdhttp.StatusServiceUnavailable)
+			}
+			return
+		case <-srv.mgr.closeCh:
+			if !headersSent {
+				stdhttp.Error(w, "server closed", stdhttp.StatusServiceUnavailable)
+			}
+			return
+		}
+	}
+}
+
+func (m *httpManager) addServer(srv *httpServer) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return false
+	}
+	m.servers[srv.id] = srv
+	return true
+}
+
+func (m *httpManager) getServer(id uint64) *httpServer {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.servers[id]
+}
+
+func (m *httpManager) removeServer(id uint64) {
+	m.mu.Lock()
+	delete(m.servers, id)
+	m.mu.Unlock()
+}
+
+func (m *httpManager) addExchange(ex *httpExchange) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return false
+	}
+	m.exchanges[ex.id] = ex
+	return true
+}
+
+func (m *httpManager) getExchange(id uint64) *httpExchange {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.exchanges[id]
+}
+
+func (m *httpManager) removeExchange(id uint64) {
+	m.mu.Lock()
+	delete(m.exchanges, id)
+	m.mu.Unlock()
+}
+
+// lListen(addr[, opts]) binds a TCP listener and starts a Go net/http.Server.
+// Returns (server_id, bound_addr) or (nil, err).
+func (m *httpManager) lListen(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+	addr, err := s.CheckString(args, 1)
+	if err != nil {
+		return nil, err
+	}
+	_, actor, err := managerFromState(s)
+	if err != nil {
+		return nil, err
+	}
+	if m.isClosed() {
+		return []moelua.Value{moelua.Nil(), mustString(s, "http manager closed")}, nil
+	}
+
+	maxBody := m.defaultMaxBodyBytes
+	streamReqBody := false
+	readHeaderTimeout := defaultReadHeaderTime
+	idleTimeout := defaultIdleTimeout
+	enableH2C := false
+	var tlsO *tlsOpts
+
+	if len(args) >= 2 && !args[1].IsNil() {
+		if !args[1].IsTable() {
+			return nil, errors.New("listen opts must be a table")
+		}
+		tbl := s.TableOf(args[1])
+		if v, ok, ferr := optInt64Field(tbl, "max_body_bytes", maxBody); ferr != nil {
+			return []moelua.Value{moelua.Nil(), mustString(s, ferr.Error())}, nil
+		} else if ok {
+			maxBody = v
+		}
+		if v, ferr := optBoolField(tbl, "stream_request_body", false); ferr != nil {
+			return []moelua.Value{moelua.Nil(), mustString(s, ferr.Error())}, nil
+		} else {
+			streamReqBody = v
+		}
+		if v, ok, ferr := optInt64Field(tbl, "read_header_timeout_ms", int64(readHeaderTimeout/time.Millisecond)); ferr != nil || (ok && v < 0) {
+			if ferr == nil {
+				ferr = errors.New("read_header_timeout_ms must be >= 0")
+			}
+			return []moelua.Value{moelua.Nil(), mustString(s, ferr.Error())}, nil
+		} else if ok {
+			readHeaderTimeout = time.Duration(v) * time.Millisecond
+		}
+		if v, ok, ferr := optInt64Field(tbl, "idle_timeout_ms", int64(idleTimeout/time.Millisecond)); ferr != nil || (ok && v < 0) {
+			if ferr == nil {
+				ferr = errors.New("idle_timeout_ms must be >= 0")
+			}
+			return []moelua.Value{moelua.Nil(), mustString(s, ferr.Error())}, nil
+		} else if ok {
+			idleTimeout = time.Duration(v) * time.Millisecond
+		}
+		if v, ferr := optBoolField(tbl, "h2c", false); ferr != nil {
+			return []moelua.Value{moelua.Nil(), mustString(s, ferr.Error())}, nil
+		} else {
+			enableH2C = v
+		}
+		var terr error
+		tlsO, terr = parseTLSOpts(s, tbl.GetString("tls"))
+		if terr != nil {
+			return []moelua.Value{moelua.Nil(), mustString(s, terr.Error())}, nil
+		}
+	}
+
+	var tlsCfg *tls.Config
+	if tlsO != nil {
+		tlsCfg, err = buildServerTLSConfig(m.baseTLS, m.node, tlsO)
+		if err != nil {
+			return []moelua.Value{moelua.Nil(), mustString(s, err.Error())}, nil
+		}
+	}
+
+	ln, lerr := net.Listen("tcp", addr)
+	if lerr != nil {
+		return []moelua.Value{moelua.Nil(), mustString(s, lerr.Error())}, nil
+	}
+
+	srv := &httpServer{
+		id:                m.allocID(),
+		mgr:               m,
+		owner:             actor.Handle(),
+		actorCtx:          actor.Context(),
+		ln:                ln,
+		addr:              ln.Addr().String(),
+		tlsCfg:            tlsCfg,
+		maxBodyBytes:      maxBody,
+		streamRequestBody: streamReqBody,
+		closedCh:          make(chan struct{}),
+	}
+	httpSrv := &stdhttp.Server{
+		Handler:           srv,
+		TLSConfig:         tlsCfg,
+		ReadHeaderTimeout: readHeaderTimeout,
+		IdleTimeout:       idleTimeout,
+	}
+	if enableH2C && tlsCfg == nil {
+		var protos stdhttp.Protocols
+		protos.SetHTTP1(true)
+		protos.SetUnencryptedHTTP2(true)
+		httpSrv.Protocols = &protos
+	}
+	srv.httpSrv = httpSrv
+
+	if !m.addServer(srv) {
+		_ = ln.Close()
+		return []moelua.Value{moelua.Nil(), mustString(s, "http manager closed")}, nil
+	}
+
+	go func() {
+		select {
+		case <-srv.actorCtx.Done():
+			srv.closeImmediate()
+		case <-m.closeCh:
+			srv.closeImmediate()
+		case <-srv.closedCh:
+		}
+	}()
+	go srv.serve()
+
+	addrVal, serr := s.NewString(srv.addr)
+	if serr != nil {
+		srv.closeImmediate()
+		return nil, serr
+	}
+	return []moelua.Value{moelua.Int(int64(srv.id)), addrVal}, nil
+}
+
+// lServerClose(server_id, op_id[, timeout_ms]) gracefully shuts down an HTTP server.
+func (m *httpManager) lServerClose(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+	if len(args) < 2 {
+		return nil, errors.New("server_close requires (server_id, op_id[, timeout_ms])")
+	}
+	srvID, err := s.CheckInteger(args, 1)
+	if err != nil {
+		return nil, err
+	}
+	opID, err := s.CheckInteger(args, 2)
+	if err != nil || opID <= 0 {
+		return nil, errors.New("invalid op_id")
+	}
+	timeoutMs := int64(5000)
+	if len(args) >= 3 && !args[2].IsNil() {
+		t, err := s.CheckInteger(args, 3)
+		if err != nil || t < 0 {
+			return nil, errors.New("timeout_ms must be >= 0")
+		}
+		timeoutMs = t
+	}
+	_, actor, err := managerFromState(s)
+	if err != nil {
+		return nil, err
+	}
+	srv := m.getServer(uint64(srvID))
+	if srv == nil {
+		return []moelua.Value{moelua.Bool(true), moelua.Bool(true)}, nil
+	}
+	if srv.owner != actor.Handle() {
+		return []moelua.Value{moelua.Bool(false), mustString(s, "server belongs to another actor")}, nil
+	}
+	owner := actor.Handle()
+	reqOpID := uint64(opID)
+	go func() {
+		err := srv.shutdown(time.Duration(timeoutMs) * time.Millisecond)
+		if err != nil {
+			m.pushOpResult(owner, reqOpID, false, nil, err.Error(), nil)
+		} else {
+			m.pushOpResult(owner, reqOpID, true, nil, "", nil)
+		}
+	}()
+	return []moelua.Value{moelua.Bool(true), moelua.Bool(false)}, nil
+}
+
+// lServerCloseNow(server_id) immediately closes an HTTP server (safe from __gc).
+func (m *httpManager) lServerCloseNow(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+	if len(args) < 1 {
+		return nil, nil
+	}
+	srvID, err := s.CheckInteger(args, 1)
+	if err != nil {
+		return nil, err
+	}
+	_, actor, err := managerFromState(s)
+	if err != nil {
+		return nil, err
+	}
+	if srv := m.getServer(uint64(srvID)); srv != nil && srv.owner == actor.Handle() {
+		srv.closeImmediate()
+	}
+	return nil, nil
+}
+
+func (m *httpManager) checkExchangeOwner(s *moelua.State, exID int64) (*httpExchange, error) {
+	_, actor, err := managerFromState(s)
+	if err != nil {
+		return nil, err
+	}
+	ex := m.getExchange(uint64(exID))
+	if ex == nil {
+		return nil, errors.New("http exchange closed")
+	}
+	if ex.owner != actor.Handle() {
+		return nil, errors.New("http exchange belongs to another actor")
+	}
+	return ex, nil
+}
+
+// lReqRead(exchange_id, op_id[, max_bytes]) reads one chunk from a streamed request body.
+func (m *httpManager) lReqRead(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+	if len(args) < 2 {
+		return nil, errors.New("req_read requires (exchange_id, op_id[, max_bytes])")
+	}
+	exID, err := s.CheckInteger(args, 1)
+	if err != nil {
+		return nil, err
+	}
+	opID, err := s.CheckInteger(args, 2)
+	if err != nil || opID <= 0 {
+		return nil, errors.New("invalid op_id")
+	}
+	maxBytes := 32 * 1024
+	if len(args) >= 3 && !args[2].IsNil() {
+		n, err := s.CheckInteger(args, 3)
+		if err != nil || n <= 0 {
+			return nil, errors.New("max_bytes must be positive")
+		}
+		if n > 4<<20 {
+			n = 4 << 20
+		}
+		maxBytes = int(n)
+	}
+	ex, err := m.checkExchangeOwner(s, exID)
+	if err != nil {
+		return []moelua.Value{moelua.Bool(false), mustString(s, err.Error())}, nil
+	}
+	if !ex.enqueue(exchangeCmd{kind: cmdReqRead, opID: uint64(opID), maxBytes: maxBytes}) {
+		return []moelua.Value{moelua.Bool(false), mustString(s, "http exchange closed")}, nil
+	}
+	return []moelua.Value{moelua.Bool(true)}, nil
+}
+
+// lResSend(exchange_id, op_id, status, body, headers) sends a full HTTP response.
+func (m *httpManager) lResSend(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+	if len(args) < 3 {
+		return nil, errors.New("res_send requires (exchange_id, op_id, status[, body[, headers]])")
+	}
+	exID, err := s.CheckInteger(args, 1)
+	if err != nil {
+		return nil, err
+	}
+	opID, err := s.CheckInteger(args, 2)
+	if err != nil || opID <= 0 {
+		return nil, errors.New("invalid op_id")
+	}
+	status, err := s.CheckInteger(args, 3)
+	if err != nil {
+		return nil, err
+	}
+	var body []byte
+	if len(args) >= 4 && !args[3].IsNil() {
+		if !args[3].IsString() {
+			return []moelua.Value{moelua.Bool(false), mustString(s, "response body must be a string")}, nil
+		}
+		bs, _ := s.ToString(args[3])
+		body = []byte(bs)
+	}
+	var hdrs stdhttp.Header
+	if len(args) >= 5 && !args[4].IsNil() {
+		hdrs, err = parseHeadersTable(s, args[4])
+		if err != nil {
+			return []moelua.Value{moelua.Bool(false), mustString(s, err.Error())}, nil
+		}
+	}
+	ex, err := m.checkExchangeOwner(s, exID)
+	if err != nil {
+		return []moelua.Value{moelua.Bool(false), mustString(s, err.Error())}, nil
+	}
+	if !ex.enqueue(exchangeCmd{
+		kind:    cmdResSend,
+		opID:    uint64(opID),
+		status:  int(status),
+		headers: hdrs,
+		body:    body,
+	}) {
+		return []moelua.Value{moelua.Bool(false), mustString(s, "http exchange closed")}, nil
+	}
+	return []moelua.Value{moelua.Bool(true)}, nil
+}
+
+// lResStreamStart(exchange_id, op_id, status, headers) writes status + headers and flushes immediately.
+func (m *httpManager) lResStreamStart(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+	if len(args) < 3 {
+		return nil, errors.New("res_stream_start requires (exchange_id, op_id, status[, headers])")
+	}
+	exID, err := s.CheckInteger(args, 1)
+	if err != nil {
+		return nil, err
+	}
+	opID, err := s.CheckInteger(args, 2)
+	if err != nil || opID <= 0 {
+		return nil, errors.New("invalid op_id")
+	}
+	status, err := s.CheckInteger(args, 3)
+	if err != nil {
+		return nil, err
+	}
+	var hdrs stdhttp.Header
+	if len(args) >= 4 && !args[3].IsNil() {
+		hdrs, err = parseHeadersTable(s, args[3])
+		if err != nil {
+			return []moelua.Value{moelua.Bool(false), mustString(s, err.Error())}, nil
+		}
+	}
+	ex, err := m.checkExchangeOwner(s, exID)
+	if err != nil {
+		return []moelua.Value{moelua.Bool(false), mustString(s, err.Error())}, nil
+	}
+	if !ex.enqueue(exchangeCmd{
+		kind:    cmdResStreamStart,
+		opID:    uint64(opID),
+		status:  int(status),
+		headers: hdrs,
+	}) {
+		return []moelua.Value{moelua.Bool(false), mustString(s, "http exchange closed")}, nil
+	}
+	return []moelua.Value{moelua.Bool(true)}, nil
+}
+
+// lResStreamWrite(exchange_id, op_id, chunk[, flush]) writes a chunk to a streaming HTTP/SSE response.
+func (m *httpManager) lResStreamWrite(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+	if len(args) < 3 {
+		return nil, errors.New("res_stream_write requires (exchange_id, op_id, chunk[, flush])")
+	}
+	exID, err := s.CheckInteger(args, 1)
+	if err != nil {
+		return nil, err
+	}
+	opID, err := s.CheckInteger(args, 2)
+	if err != nil || opID <= 0 {
+		return nil, errors.New("invalid op_id")
+	}
+	chunk, err := s.CheckString(args, 3)
+	if err != nil {
+		return nil, err
+	}
+	flush := true
+	if len(args) >= 4 && !args[3].IsNil() {
+		flush = args[3].IsTrue()
+	}
+	ex, err := m.checkExchangeOwner(s, exID)
+	if err != nil {
+		return []moelua.Value{moelua.Bool(false), mustString(s, err.Error())}, nil
+	}
+	if !ex.enqueue(exchangeCmd{
+		kind:  cmdResStreamWrite,
+		opID:  uint64(opID),
+		body:  []byte(chunk),
+		flush: flush,
+	}) {
+		return []moelua.Value{moelua.Bool(false), mustString(s, "http exchange closed")}, nil
+	}
+	return []moelua.Value{moelua.Bool(true)}, nil
+}
+
+// lResClose(exchange_id, op_id) finishes a streaming HTTP response cleanly.
+func (m *httpManager) lResClose(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+	if len(args) < 2 {
+		return nil, errors.New("res_close requires (exchange_id, op_id)")
+	}
+	exID, err := s.CheckInteger(args, 1)
+	if err != nil {
+		return nil, err
+	}
+	opID, err := s.CheckInteger(args, 2)
+	if err != nil || opID <= 0 {
+		return nil, errors.New("invalid op_id")
+	}
+	ex, err := m.checkExchangeOwner(s, exID)
+	if err != nil {
+		return []moelua.Value{moelua.Bool(true), moelua.Bool(true)}, nil
+	}
+	if !ex.enqueue(exchangeCmd{kind: cmdResClose, opID: uint64(opID)}) {
+		return []moelua.Value{moelua.Bool(true), moelua.Bool(true)}, nil
+	}
+	return []moelua.Value{moelua.Bool(true), moelua.Bool(false)}, nil
+}
+
+// lResAbort(exchange_id, status, msg) aborts an HTTP exchange without yielding (safe from __gc/error cleanup).
+func (m *httpManager) lResAbort(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+	if len(args) < 1 {
+		return nil, nil
+	}
+	exID, err := s.CheckInteger(args, 1)
+	if err != nil {
+		return nil, err
+	}
+	_, actor, err := managerFromState(s)
+	if err != nil {
+		return nil, err
+	}
+	status := int64(0)
+	if len(args) >= 2 && !args[1].IsNil() {
+		status, _ = s.CheckInteger(args, 2)
+	}
+	msg := ""
+	if len(args) >= 3 && !args[2].IsNil() {
+		msg, _ = s.OptString(args, 3, "")
+	}
+	if ex := m.getExchange(uint64(exID)); ex != nil && ex.owner == actor.Handle() {
+		ex.abort(int(status), msg)
+	}
+	return nil, nil
+}
+
+// lResUpgradeWS(exchange_id, op_id[, opts]) upgrades an HTTP request to a WebSocket on the same port.
+func (m *httpManager) lResUpgradeWS(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+	if len(args) < 2 {
+		return nil, errors.New("res_upgrade_ws requires (exchange_id, op_id[, opts])")
+	}
+	exID, err := s.CheckInteger(args, 1)
+	if err != nil {
+		return nil, err
+	}
+	opID, err := s.CheckInteger(args, 2)
+	if err != nil || opID <= 0 {
+		return nil, errors.New("invalid op_id")
+	}
+	var optsVal moelua.Value = moelua.Nil()
+	if len(args) >= 3 {
+		optsVal = args[2]
+	}
+	wsCfg, err := parseWSAcceptConfig(s, optsVal)
+	if err != nil {
+		return []moelua.Value{moelua.Bool(false), mustString(s, err.Error())}, nil
+	}
+	ex, err := m.checkExchangeOwner(s, exID)
+	if err != nil {
+		return []moelua.Value{moelua.Bool(false), mustString(s, err.Error())}, nil
+	}
+	if !ex.enqueue(exchangeCmd{
+		kind:   cmdResUpgradeWS,
+		opID:   uint64(opID),
+		wsOpts: wsCfg,
+	}) {
+		return []moelua.Value{moelua.Bool(false), mustString(s, "http exchange closed")}, nil
+	}
+	return []moelua.Value{moelua.Bool(true)}, nil
+}

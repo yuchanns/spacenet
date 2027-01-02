@@ -1,12 +1,8 @@
+github.com/coder/websocket v1.8.15 h1:6B2JPeOGlpff2Uz6vOEH1Vzpi0iUz20A+lPVhPHtNUA=
+github.com/coder/websocket v1.8.15/go.mod h1:NX3SzP+inril6yawo5CQXx8+fk145lPDC6pumgx0mVg=
 github.com/yuchanns/moelua v0.2.0-alpha.5 h1:e5LPMMAN3lL7gZlfDjJgVoUdhO9OeA9L5+rw6sLAKME=
 github.com/yuchanns/moelua v0.2.0-alpha.5/go.mod h1:ezhZR6E+sTXsytPbRMafK4S26Hj3vEYmrehPIf8eFmU=
 github.com/yuchanns/spacenet v0.1.0-alpha.3 h1:AZjBmGuBOWfcdPDASu5ohGd5b9KuCat1CSRf10Ao1w8=
 github.com/yuchanns/spacenet v0.1.0-alpha.3/go.mod h1:X6OXlRuFqZqMf8JVvoIQ07Asxg3CMwUyxYnusyG5gXQ=
-github.com/yuchanns/spacenet/contrib/crypt v0.1.0-alpha.3 h1:tg+GsYroA8xQk+FlL1JcGJsqzGBM+1mHi3FfB+amrbw=
-github.com/yuchanns/spacenet/contrib/crypt v0.1.0-alpha.3/go.mod h1:qttC/yaKERRH6EqZFQ4bUa31FP/3yklxhhmbuCFlVDk=
-github.com/yuchanns/spacenet/contrib/socket v0.1.0-alpha.3 h1:ue//zh5HP+hcAdkm6G9F6p7CCseVAFK0oo5tmI7oYsA=
-github.com/yuchanns/spacenet/contrib/socket v0.1.0-alpha.3/go.mod h1:2ZoC4pWZtZBJyspd0r30EiD2k+7BTFGb5/6Qiw5j43o=
-github.com/yuchanns/spacenet/contrib/tls v0.1.0-alpha.3 h1:Hgj2PY47HtkEWOGqJciHH3EjMzwy2uko653PSUf53bU=
-github.com/yuchanns/spacenet/contrib/tls v0.1.0-alpha.3/go.mod h1:1Nnhp5Fvi++NqKFdQmde1C6X237q+FBOwt+vRkBbmu4=
 golang.org/x/sys v0.50.0 h1:dkKZEFTEKaLr1sjhs0WiKqoi8Jj5nHbS3Njmx1UoMJs=
 golang.org/x/sys v0.50.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=

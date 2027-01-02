@@ -10,7 +10,6 @@ require (
 	github.com/yuchanns/spacenet/contrib/share v0.1.0-alpha.3
 	github.com/yuchanns/spacenet/contrib/socket v0.1.0-alpha.3
 	github.com/yuchanns/spacenet/contrib/sproto v0.1.0-alpha.3
-	github.com/yuchanns/spacenet/contrib/tls v0.1.0-alpha.3
 )
 
 require (

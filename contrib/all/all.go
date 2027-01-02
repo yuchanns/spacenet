@@ -10,7 +10,6 @@ import (
 	"github.com/yuchanns/spacenet/contrib/share"
 	"github.com/yuchanns/spacenet/contrib/socket"
 	"github.com/yuchanns/spacenet/contrib/sproto"
-	"github.com/yuchanns/spacenet/contrib/tls"
 )
 
 // Contribs returns all official spacenet contrib modules.
@@ -18,7 +17,6 @@ func Contribs() []*spacenet.Contrib {
 	return []*spacenet.Contrib{
 		socket.New(),
 		crypt.New(),
-		tls.New(),
 		http.New(),
 		cluster.New(),
 		share.New(),
