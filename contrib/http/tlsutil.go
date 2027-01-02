@@ -14,8 +14,9 @@ import (
 )
 
 type tlsOpts struct {
-	insecureSkipVerify bool
-	caFile             string
+	insecureSkipVerify    bool
+	hasInsecureSkipVerify bool
+	caFile                string
 	caPEM              string
 	certFile           string
 	keyFile            string
@@ -46,8 +47,12 @@ func parseTLSOpts(s *moelua.State, val moelua.Value) (*tlsOpts, error) {
 	tbl := s.TableOf(val)
 	o := &tlsOpts{}
 	var err error
-	if o.insecureSkipVerify, err = optBoolField(tbl, "insecure_skip_verify", false); err != nil {
-		return nil, err
+	if v := tbl.GetString("insecure_skip_verify"); !v.IsNil() {
+		if !v.IsBool() {
+			return nil, errors.New(`field "insecure_skip_verify" must be a boolean`)
+		}
+		o.insecureSkipVerify = v.IsTrue()
+		o.hasInsecureSkipVerify = true
 	}
 	if o.caFile, err = optStringField(s, tbl, "ca_file"); err != nil {
 		return nil, err
@@ -157,8 +162,8 @@ func buildClientTLSConfig(base *tls.Config, node *runtime.Node, o *tlsOpts) (*tl
 		}
 		cfg.MinVersion = mv
 	}
-	if o.insecureSkipVerify {
-		cfg.InsecureSkipVerify = true
+	if o.hasInsecureSkipVerify {
+		cfg.InsecureSkipVerify = o.insecureSkipVerify
 	}
 	if o.serverName != "" {
 		cfg.ServerName = o.serverName

@@ -948,7 +948,8 @@ require "spacenet.manager"
 local http = require "spacenet.http"
 
 spacenet.start(function()
-	-- 1. Base TLS requires mTLS, but per-listener client_auth = "none" overrides it.
+	-- 1. Base TLS requires mTLS and skips client cert verify, but per-listener
+	-- client_auth = "none" and per-request insecure_skip_verify = false override both.
 	local tls_srv = assert(http.listen("127.0.0.1:0", function(req, res)
 		return 200, "no-mtls-ok"
 	end, {
@@ -958,8 +959,17 @@ spacenet.start(function()
 			client_auth = "none",
 		},
 	}))
+	-- Inheriting base InsecureSkipVerify = true succeeds without CA
+	local r_inherit = assert(http.get("https://" .. tls_srv:addr() .. "/check"))
+	assert(r_inherit.status == 200 and r_inherit.body == "no-mtls-ok", "base InsecureSkipVerify inheritance failed")
+	-- Explicit insecure_skip_verify = false MUST re-enable verification and reject untrusted CA
+	local r_strict, r_strict_err = http.get("https://" .. tls_srv:addr() .. "/check", {
+		tls = { insecure_skip_verify = false },
+	})
+	assert(r_strict == nil and r_strict_err ~= nil, "explicit insecure_skip_verify=false did not re-enable cert verification")
+	-- Explicit insecure_skip_verify = false + trusted CA succeeds
 	local r_tls = assert(http.get("https://" .. tls_srv:addr() .. "/check", {
-		tls = { ca_file = "certs/ca.pem" },
+		tls = { insecure_skip_verify = false, ca_file = "certs/ca.pem" },
 	}))
 	assert(r_tls.status == 200 and r_tls.body == "no-mtls-ok", "client_auth=none override failed")
 	assert(tls_srv:close())
@@ -1022,9 +1032,10 @@ end)
 		spacenet.WithThreads(4),
 		spacenet.WithLogOutput(logs),
 		spacenet.WithContrib(sphttp.New(sphttp.WithBaseTLSConfig(&tls.Config{
-			MinVersion: tls.VersionTLS12,
-			ClientCAs:  pki.caPool,
-			ClientAuth: tls.RequireAndVerifyClientCert,
+			MinVersion:         tls.VersionTLS12,
+			InsecureSkipVerify: true,
+			ClientCAs:          pki.caPool,
+			ClientAuth:         tls.RequireAndVerifyClientCert,
 		}))),
 		spacenet.WithFS(customFS),
 		spacenet.WithStart("main"),
