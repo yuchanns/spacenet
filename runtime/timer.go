@@ -288,6 +288,14 @@ func (tm *TimerManager) detachSessionLocked(n *timerNode) {
 	}
 }
 
+func (tm *TimerManager) putPooledNode(n *timerNode) {
+	n.handle = 0
+	n.session = 0
+	n.fn = nil
+	n.pooled = false
+	tm.nodePool.Put(n)
+}
+
 func (tm *TimerManager) dispatchList(cur *timerNode) {
 	for cur != nil {
 		next := cur.next
@@ -295,13 +303,8 @@ func (tm *TimerManager) dispatchList(cur *timerNode) {
 		fn := cur.fn
 		handle := cur.handle
 		session := cur.session
-		pooled := cur.pooled
-		if pooled {
-			cur.fn = nil
-			cur.handle = 0
-			cur.session = 0
-			cur.pooled = false
-			tm.nodePool.Put(cur)
+		if cur.pooled {
+			tm.putPooledNode(cur)
 		} else {
 			cur.fn = nil
 		}
@@ -391,10 +394,7 @@ func (tm *TimerManager) Timeout(handle uint32, session int32, ti int) {
 	tm.mu.Lock()
 	if tm.closed {
 		tm.mu.Unlock()
-		node.handle = 0
-		node.session = 0
-		node.pooled = false
-		tm.nodePool.Put(node)
+		tm.putPooledNode(node)
 		return
 	}
 	tm.catchUpIdleLocked()
@@ -421,11 +421,7 @@ func (tm *TimerManager) Timeout(handle uint32, session int32, ti int) {
 	tm.mu.Unlock()
 
 	if replaced != nil {
-		replaced.handle = 0
-		replaced.session = 0
-		replaced.fn = nil
-		replaced.pooled = false
-		tm.nodePool.Put(replaced)
+		tm.putPooledNode(replaced)
 	}
 	if needWake {
 		tm.signalWake()
@@ -462,11 +458,7 @@ func (tm *TimerManager) CancelTimeout(handle uint32, session int32) bool {
 	pooled := n.pooled
 	tm.mu.Unlock()
 	if pooled {
-		n.handle = 0
-		n.session = 0
-		n.fn = nil
-		n.pooled = false
-		tm.nodePool.Put(n)
+		tm.putPooledNode(n)
 	}
 	return true
 }
@@ -493,11 +485,7 @@ func (tm *TimerManager) CancelActor(handle uint32) int {
 	tm.mu.Unlock()
 	for _, n := range canceled {
 		if n.pooled {
-			n.handle = 0
-			n.session = 0
-			n.fn = nil
-			n.pooled = false
-			tm.nodePool.Put(n)
+			tm.putPooledNode(n)
 		}
 	}
 	return len(canceled)
@@ -535,9 +523,6 @@ func (tm *TimerManager) AfterTicks(ticks uint32, fn func()) (*TimerHandle, error
 // wheel tick guarantees duration-based timers never fire early when scheduled
 // partway through a 10ms tick.
 func (tm *TimerManager) afterDeadline(deadline time.Time, fn func()) (*TimerHandle, error) {
-	if fn == nil {
-		return nil, errors.New("timer: nil callback")
-	}
 	node := &timerNode{fn: fn}
 	tm.mu.Lock()
 	if tm.closed {
@@ -790,12 +775,7 @@ func (tm *TimerManager) Close() {
 func (tm *TimerManager) loop() {
 	defer close(tm.done)
 	timer := time.NewTimer(time.Hour)
-	if !timer.Stop() {
-		select {
-		case <-timer.C:
-		default:
-		}
-	}
+	timer.Stop()
 	defer timer.Stop()
 
 	for {
@@ -818,12 +798,6 @@ func (tm *TimerManager) loop() {
 		waitDur := time.Until(tm.monoEpoch.Add(time.Duration(nextCP) * tickDuration))
 		if waitDur <= 0 {
 			continue
-		}
-		if !timer.Stop() {
-			select {
-			case <-timer.C:
-			default:
-			}
 		}
 		timer.Reset(waitDur)
 

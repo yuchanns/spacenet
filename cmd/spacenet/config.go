@@ -19,9 +19,6 @@ func loadConfigFile(filename string) ([]spacenet.Option, error) {
 		return nil, err
 	}
 	opts := []spacenet.Option{spacenet.WithEnvMap(env)}
-	if b, ok := env["bootstrap"]; ok && b != "" {
-		opts = append(opts, spacenet.WithBootstrap(b))
-	}
 	if lf, ok := env["logger"]; ok && lf != "" {
 		opts = append(opts, spacenet.WithLoggerFile(lf))
 	}
@@ -78,11 +75,7 @@ include(filename)
 setmetatable(result, nil)
 return result
 `
-	ch, err := s.Compile("=load_config", loadConfigLua)
-	if err != nil {
-		return nil, err
-	}
-	fn, err := s.Load(ch)
+	fn, err := s.LoadString("=load_config", loadConfigLua)
 	if err != nil {
 		return nil, err
 	}
@@ -106,7 +99,7 @@ return result
 	if err != nil {
 		return nil, fmt.Errorf("spacenet: eval config %q: %w", filename, err)
 	}
-	if len(res) == 0 || !res[0].IsTable() {
+	if len(res) == 0 {
 		return nil, fmt.Errorf("spacenet: config %q did not return a table", filename)
 	}
 	tbl := s.TableOf(res[0])

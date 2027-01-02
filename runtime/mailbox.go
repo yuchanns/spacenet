@@ -88,15 +88,11 @@ func (m *Mailbox) expandLocked() {
 	m.queue = newQ
 }
 
-// PopWithStats pops one message while also returning the remaining queue length
-// and any newly triggered overload watermark in a single lock acquisition.
-func (m *Mailbox) PopWithStats() (msg Message, remLen int, overload int, ok bool) {
-	m.mu.Lock()
+func (m *Mailbox) popLocked() (msg Message, remLen int, ok bool) {
 	if m.head == m.tail {
 		m.overloadThreshold = mqOverloadBase
 		m.inGlobal = false
-		m.mu.Unlock()
-		return Message{}, 0, 0, false
+		return Message{}, 0, false
 	}
 
 	msg = m.queue[m.head]
@@ -114,40 +110,29 @@ func (m *Mailbox) PopWithStats() (msg Message, remLen int, overload int, ok bool
 		m.overload = remLen
 		m.overloadThreshold *= 2
 	}
-	overload = m.overload
-	if overload > 0 {
-		m.overload = 0
+	return msg, remLen, true
+}
+
+// PopWithStats pops one message while also returning the remaining queue length
+// and any newly triggered overload watermark in a single lock acquisition.
+func (m *Mailbox) PopWithStats() (msg Message, remLen int, overload int, ok bool) {
+	m.mu.Lock()
+	msg, remLen, ok = m.popLocked()
+	if ok {
+		overload = m.overload
+		if overload > 0 {
+			m.overload = 0
+		}
 	}
 	m.mu.Unlock()
-	return msg, remLen, overload, true
+	return msg, remLen, overload, ok
 }
 
 func (m *Mailbox) Pop() (Message, bool) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if m.head == m.tail {
-		m.overloadThreshold = mqOverloadBase
-		m.inGlobal = false
-		return Message{}, false
-	}
-
-	msg := m.queue[m.head]
-	m.queue[m.head] = Message{} // clear references for GC
-	m.head++
-	if m.head >= len(m.queue) {
-		m.head = 0
-	}
-
-	length := m.tail - m.head
-	if length < 0 {
-		length += len(m.queue)
-	}
-	for length > m.overloadThreshold {
-		m.overload = length
-		m.overloadThreshold *= 2
-	}
-	return msg, true
+	msg, _, ok := m.popLocked()
+	m.mu.Unlock()
+	return msg, ok
 }
 
 func (m *Mailbox) MarkRelease(gq *GlobalQueue) {

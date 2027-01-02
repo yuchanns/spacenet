@@ -30,17 +30,8 @@ func (b *syncBuf) String() string {
 	return b.buf.String()
 }
 
-func TestRunVersionAndHelp(t *testing.T) {
+func TestRunHelp(t *testing.T) {
 	var stdout, stderr bytes.Buffer
-	if code := run(context.Background(), []string{"-version"}, &stdout, &stderr); code != 0 {
-		t.Fatalf("-version exit code = %d, stderr = %q", code, stderr.String())
-	}
-	if !strings.HasPrefix(stdout.String(), "spacenet ") {
-		t.Fatalf("unexpected -version output: %q", stdout.String())
-	}
-
-	stdout.Reset()
-	stderr.Reset()
 	if code := run(context.Background(), []string{"-h"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("-h exit code = %d, stderr = %q", code, stderr.String())
 	}
@@ -210,11 +201,17 @@ func TestCLISpacenetBuildsAndRunsVersion(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, bin, "-version").CombinedOutput()
-	if err != nil {
-		t.Fatalf("spacenet -version failed: %v\n%s", err, out)
+	var stdout, stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx, bin, "-version")
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("spacenet -version failed: %v\nstdout=%q\nstderr=%q", err, stdout.String(), stderr.String())
 	}
-	if !strings.Contains(string(out), "spacenet") {
-		t.Fatalf("unexpected -version output: %q", string(out))
+	if !strings.HasPrefix(stdout.String(), "spacenet ") {
+		t.Fatalf("unexpected -version stdout: %q (stderr=%q)", stdout.String(), stderr.String())
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("expected empty stderr for -version, got %q", stderr.String())
 	}
 }

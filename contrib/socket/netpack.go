@@ -20,7 +20,6 @@ type netpackItem struct {
 }
 
 type netpackUncomplete struct {
-	fd     int
 	header byte
 	read   int // -1 means only 1 header byte read so far
 	buf    []byte
@@ -94,7 +93,6 @@ func (q *netpackQueue) pushMore(fd int, buf []byte) {
 	for len(buf) > 0 {
 		if len(buf) == 1 {
 			q.uncomplete[fd] = &netpackUncomplete{
-				fd:     fd,
 				read:   -1,
 				header: buf[0],
 			}
@@ -104,7 +102,6 @@ func (q *netpackQueue) pushMore(fd int, buf []byte) {
 		buf = buf[2:]
 		if len(buf) < packSize {
 			uc := &netpackUncomplete{
-				fd:   fd,
 				read: len(buf),
 				buf:  make([]byte, packSize),
 			}
@@ -217,42 +214,38 @@ func preloadNetpack(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 					return nil, st.ArgError(1, "null lightuserdata buffer with non-zero size")
 				}
 			} else {
+				var b []byte
 				kind, _, _ := runtime.SplitToken(tok)
 				switch kind {
 				case runtime.KindMsgBuf:
-					b, ok := node.Msgs().Borrow(tok)
+					var ok bool
+					b, ok = node.Msgs().Borrow(tok)
 					if !ok {
 						return nil, st.ArgError(1, "invalid or freed message buffer")
 					}
-					if sz > len(b) {
-						return nil, st.ArgError(2, "size exceeds buffer length")
-					}
-					data = b[:sz]
 				case runtime.KindDispatchSlot:
 					a, aerr := runtime.ActorFromState(st)
 					if aerr != nil {
 						return nil, aerr
 					}
-					b, _, ok := a.Borrow().Read(tok)
+					var ok bool
+					b, _, ok = a.Borrow().Read(tok)
 					if !ok {
 						return nil, st.ArgError(1, "invalid or expired dispatch buffer")
 					}
-					if sz > len(b) {
-						return nil, st.ArgError(2, "size exceeds buffer length")
-					}
-					data = b[:sz]
 				case runtime.KindMulticastBuf:
-					b, ok := node.Objs().BorrowReadOnly(tok)
+					var ok bool
+					b, ok = node.Objs().BorrowReadOnly(tok)
 					if !ok {
 						return nil, st.ArgError(1, "invalid or freed multicast buffer")
 					}
-					if sz > len(b) {
-						return nil, st.ArgError(2, "size exceeds buffer length")
-					}
-					data = b[:sz]
 				default:
 					return nil, st.ArgError(1, "invalid lightuserdata token")
 				}
+				if sz > len(b) {
+					return nil, st.ArgError(2, "size exceeds buffer length")
+				}
+				data = b[:sz]
 			}
 		} else {
 			str, err := st.CheckString(args, 1)
@@ -287,34 +280,26 @@ func preloadNetpack(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 			return nil, st.ArgError(2, "non-negative integer expected")
 		}
 		sz := int(szVal)
-		if len(args) == 0 || args[0].IsNil() {
+		var tok uint64
+		if args[0].IsNil() {
 			if sz > 0 {
 				return nil, st.ArgError(1, "null lightuserdata buffer with non-zero size")
 			}
-			sv, serr := st.NewString("")
-			if serr != nil {
-				return nil, serr
-			}
-			return []moelua.Value{sv}, nil
-		}
-		if !args[0].IsLightUD() {
+		} else if !args[0].IsLightUD() {
 			if sz > 0 {
 				return nil, st.ArgError(1, "lightuserdata expected")
 			}
-			sv, serr := st.NewString("")
-			if serr != nil {
-				return nil, serr
+		} else {
+			var ok bool
+			tok, ok = runtime.ExtractToken(args[0])
+			if !ok {
+				return nil, st.ArgError(1, "invalid lightuserdata token")
 			}
-			return []moelua.Value{sv}, nil
-		}
-		tok, ok := runtime.ExtractToken(args[0])
-		if !ok {
-			return nil, st.ArgError(1, "invalid lightuserdata token")
-		}
-		if tok == 0 {
-			if sz > 0 {
+			if tok == 0 && sz > 0 {
 				return nil, st.ArgError(1, "null lightuserdata buffer with non-zero size")
 			}
+		}
+		if tok == 0 {
 			sv, serr := st.NewString("")
 			if serr != nil {
 				return nil, serr
@@ -490,7 +475,6 @@ func preloadNetpack(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 					return nil, qerr
 				}
 				nq.uncomplete[fd] = &netpackUncomplete{
-					fd:     fd,
 					read:   -1,
 					header: buf[0],
 				}
@@ -504,7 +488,6 @@ func preloadNetpack(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 					return nil, qerr
 				}
 				uc := &netpackUncomplete{
-					fd:   fd,
 					read: len(buf),
 					buf:  make([]byte, packSize),
 				}

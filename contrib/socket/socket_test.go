@@ -51,13 +51,17 @@ func (f onlyDirsFS) Open(name string) (fs.File, error) {
 	return nil, fs.ErrNotExist
 }
 
-func jitSupported() bool {
+func requireJIT(t *testing.T) {
+	t.Helper()
 	s, err := moelua.New(moelua.WithJIT())
 	if err != nil {
-		return false
+		t.Fatalf("moelua.New(WithJIT): %v", err)
 	}
-	defer s.Close()
-	return s.JITEnabled()
+	ok := s.JITEnabled()
+	s.Close()
+	if !ok {
+		t.Skip("JIT disabled or unsupported in this build")
+	}
 }
 
 type syncBuf struct {
@@ -70,15 +74,16 @@ func (b *syncBuf) Write(p []byte) (int, error) {
 	defer b.mu.Unlock()
 	return b.buf.Write(p)
 }
+
 func (b *syncBuf) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf.String()
 }
 
-func waitLog(t *testing.T, buf *syncBuf, substr string) {
+func waitLogTimeout(t *testing.T, buf *syncBuf, substr string, timeout time.Duration) {
 	t.Helper()
-	deadline := time.Now().Add(8 * time.Second)
+	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		if strings.Contains(buf.String(), substr) {
 			return
@@ -86,6 +91,71 @@ func waitLog(t *testing.T, buf *syncBuf, substr string) {
 		time.Sleep(15 * time.Millisecond)
 	}
 	t.Fatalf("timeout waiting for %q\nlogs:\n%s", substr, buf.String())
+}
+
+func waitLog(t *testing.T, buf *syncBuf, substr string) {
+	t.Helper()
+	waitLogTimeout(t, buf, substr, 8*time.Second)
+}
+
+func startSocketNodeWithContrib(t *testing.T, startSvc string, fsys fs.FS, sockContrib spacenet.Option, extra ...spacenet.Option) (*spacenet.Node, *syncBuf) {
+	t.Helper()
+	logs := &syncBuf{}
+	opts := []spacenet.Option{
+		spacenet.WithThreads(2),
+		spacenet.WithLogOutput(logs),
+		sockContrib,
+		spacenet.WithFS(fsys),
+		spacenet.WithStart(startSvc),
+	}
+	opts = append(opts, extra...)
+	node, err := spacenet.New(opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = node.Close() })
+	if err := node.Start(); err != nil {
+		t.Fatal(err)
+	}
+	return node, logs
+}
+
+func startSocketNode(t *testing.T, startSvc string, fsys fs.FS, extra ...spacenet.Option) (*spacenet.Node, *syncBuf) {
+	t.Helper()
+	return startSocketNodeWithContrib(t, startSvc, fsys, spacenet.WithContrib(socket.New()), extra...)
+}
+
+func startUpstreamSocketNode(t *testing.T, startSvc string, threads int, jit bool) (*spacenet.Node, *syncBuf, *syncBuf) {
+	t.Helper()
+	stdout := &syncBuf{}
+	extra := []spacenet.Option{
+		spacenet.WithThreads(threads),
+		spacenet.WithOutput(stdout),
+		spacenet.WithFS(onlyDirsFS{base: os.DirFS("../../third_party/skynet"), dirs: []string{"test"}}),
+		spacenet.WithEnv("preload", "./skynet_alias.lua"),
+	}
+	if jit {
+		extra = append(extra, spacenet.WithJIT())
+	}
+	node, logs := startSocketNode(t, startSvc,
+		fstest.MapFS{"skynet_alias.lua": &fstest.MapFile{Data: []byte(skynetAliasPreload)}},
+		extra...,
+	)
+	return node, logs, stdout
+}
+
+// withTempStdin swaps os.Stdin for f and registers cleanup BEFORE any node
+// started afterwards so node.Close() always runs before os.Stdin is restored.
+func withTempStdin(t *testing.T, f *os.File, closers ...io.Closer) {
+	t.Helper()
+	origStdin := os.Stdin
+	os.Stdin = f
+	t.Cleanup(func() {
+		os.Stdin = origStdin
+		for _, c := range closers {
+			_ = c.Close()
+		}
+	})
 }
 
 func TestTCPEchoTransferPauseAndUDP(t *testing.T) {
@@ -173,21 +243,7 @@ end
 `)},
 	}
 
-	logs := &syncBuf{}
-	node, err := spacenet.New(
-		spacenet.WithThreads(4),
-		spacenet.WithLogOutput(logs),
-		spacenet.WithContrib(socket.New()),
-		spacenet.WithFS(customFS),
-		spacenet.WithStart("sock_suite"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer node.Close()
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
+	_, logs := startSocketNode(t, "sock_suite", customFS, spacenet.WithThreads(4))
 	waitLog(t, logs, "SOCKET_SUITE_OK")
 }
 
@@ -210,7 +266,6 @@ func TestDNSResolverWithMockUDPServer(t *testing.T) {
 			if n < 12 {
 				continue
 			}
-			// Build minimal valid DNS response copying question section.
 			resp := make([]byte, 0, n+16)
 			resp = append(resp, buf[0], buf[1])            // TID
 			resp = append(resp, 0x81, 0x80)                // QR=1, RD=1, RA=1
@@ -245,75 +300,14 @@ end)
 `)},
 	}
 
-	logs := &syncBuf{}
-	node, err := spacenet.New(
-		spacenet.WithThreads(2),
-		spacenet.WithLogOutput(logs),
-		spacenet.WithContrib(socket.New()),
-		spacenet.WithFS(customFS),
-		spacenet.WithEnv("mock_dns_port", strconv.Itoa(dnsPort)),
-		spacenet.WithStart("dns_test"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer node.Close()
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
+	_, logs := startSocketNode(t, "dns_test", customFS, spacenet.WithEnv("mock_dns_port", strconv.Itoa(dnsPort)))
 	waitLog(t, logs, "DNS_OK")
 }
 
-func TestNetpackAndGateServer(t *testing.T) {
-	customFS := fstest.MapFS{
-		"service/gate_test.lua": &fstest.MapFile{Data: []byte(`
-local spacenet = require "spacenet"
-local socket = require "spacenet.socket"
-local netpack = require "spacenet.netpack"
-
-spacenet.start(function()
-	local msg, sz = netpack.pack("hello-frame")
-	local raw = netpack.tostring(msg, sz)
-	assert(#raw == 2 + #"hello-frame")
-	assert(raw:sub(3) == "hello-frame")
-
-	-- Launch embedded gate service on port 18888 via gateserver.lua
-	local gate = spacenet.newservice("gate")
-	spacenet.call(gate, "lua", "open", {
-		address = "127.0.0.1",
-		port = 18888,
-		maxclient = 64,
-		nodelay = true,
-	})
-	spacenet.error("GATE_OPEN_OK")
-	spacenet.exit()
-end)
-`)},
-	}
-
-	logs := &syncBuf{}
-	node, err := spacenet.New(
-		spacenet.WithThreads(4),
-		spacenet.WithLogOutput(logs),
-		spacenet.WithContrib(socket.New()),
-		spacenet.WithFS(customFS),
-		spacenet.WithStart("gate_test"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer node.Close()
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
-	waitLog(t, logs, "GATE_OPEN_OK")
-}
-
-// TestGateClientResetReclaimsSlots verifies that TCP reset errors preserve the
-// socket entry long enough for gateserver's ERROR -> socketdriver.shutdown(fd)
-// to emit CLOSE and decrement client_number.
+// TestGateClientResetReclaimsSlots opens the embedded gate service (gateserver.lua)
+// and verifies that TCP reset errors preserve the socket entry long enough for
+// gateserver's ERROR -> socketdriver.shutdown(fd) to emit CLOSE and decrement client_number.
 func TestGateClientResetReclaimsSlots(t *testing.T) {
-	// Pick an ephemeral free port, then release it for gate to bind.
 	probe, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -322,35 +316,25 @@ func TestGateClientResetReclaimsSlots(t *testing.T) {
 	_ = probe.Close()
 
 	customFS := fstest.MapFS{
-		"service/reset_gate.lua": &fstest.MapFile{Data: []byte(`
-local spacenet = require "spacenet"
-local gateserver = require "snax.gateserver"
-
-local handler = {}
-local opens, closes = 0, 0
-function handler.connect(fd, addr)
-	opens = opens + 1
-	gateserver.openclient(fd)
-	spacenet.error("GATE_CONN_" .. opens)
-end
-function handler.disconnect(fd)
-	closes = closes + 1
-	spacenet.error("GATE_DISC_" .. closes)
-end
-function handler.message(fd, msg, sz)
-	local netpack = require "spacenet.netpack"
-	netpack.tostring(msg, sz)
-end
-function handler.error(fd, msg)
-	spacenet.error("GATE_ERR:" .. tostring(msg))
-end
-
-gateserver.start(handler)
-`)},
 		"service/reset_main.lua": &fstest.MapFile{Data: []byte(`
 local spacenet = require "spacenet"
 spacenet.start(function()
-	local gate = spacenet.newservice("reset_gate")
+	local gate = spacenet.newservice("gate")
+	local opens, closes = 0, 0
+	spacenet.dispatch("lua", function(_, _, cmd, subcmd, fd)
+		if cmd == "socket" then
+			if subcmd == "open" then
+				opens = opens + 1
+				spacenet.call(gate, "lua", "accept", fd)
+				spacenet.error("GATE_CONN_" .. opens)
+			elseif subcmd == "close" then
+				closes = closes + 1
+				spacenet.error("GATE_DISC_" .. closes)
+			elseif subcmd == "error" then
+				spacenet.error("GATE_ERR:" .. tostring(fd))
+			end
+		end
+	end)
 	spacenet.call(gate, "lua", "open", {
 		address = "127.0.0.1",
 		port = tonumber(spacenet.getenv("gate_port")),
@@ -362,22 +346,10 @@ end)
 `)},
 	}
 
-	logs := &syncBuf{}
-	node, err := spacenet.New(
+	_, logs := startSocketNode(t, "reset_main", customFS,
 		spacenet.WithThreads(4),
-		spacenet.WithLogOutput(logs),
-		spacenet.WithContrib(socket.New()),
-		spacenet.WithFS(customFS),
 		spacenet.WithEnv("gate_port", strconv.Itoa(gatePort)),
-		spacenet.WithStart("reset_main"),
 	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer node.Close()
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
 	waitLog(t, logs, "RESET_GATE_READY")
 
 	// Trigger 4 sequential TCP resets against a gate with maxclient=2.
@@ -467,32 +439,15 @@ end)
 `)},
 	}
 
-	logs := &syncBuf{}
-	node, err := spacenet.New(
-		spacenet.WithThreads(2),
-		spacenet.WithLogOutput(logs),
-		spacenet.WithContrib(socket.New()),
-		spacenet.WithFS(customFS),
-		spacenet.WithEnv("warn_port", strconv.Itoa(port)),
-		spacenet.WithStart("warn_test"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer node.Close()
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
+	_, logs := startSocketNode(t, "warn_test", customFS, spacenet.WithEnv("warn_port", strconv.Itoa(port)))
 	waitLog(t, logs, "WARN_ENQUEUED")
 	close(holdRead)
 	waitLog(t, logs, "WARN_RECOVERY_OK")
 }
 
-// TestBindNonZeroFDRejectedAndOrphanListenerRetired verifies both:
-//  1. socketdriver.bind(nonzero) fails explicitly rather than returning a broken ID.
-//  2. When a listener's owning actor exits, a subsequent accept closes the child
-//     and retires the orphaned listener.
-func TestBindNonZeroFDRejectedAndOrphanListenerRetired(t *testing.T) {
+// TestOrphanListenerRetired verifies that when a listener's owning actor exits,
+// a subsequent accept closes the child and retires the orphaned listener.
+func TestOrphanListenerRetired(t *testing.T) {
 	probe, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -504,13 +459,8 @@ func TestBindNonZeroFDRejectedAndOrphanListenerRetired(t *testing.T) {
 		"service/orphan_owner.lua": &fstest.MapFile{Data: []byte(`
 local spacenet = require "spacenet"
 local socket = require "spacenet.socket"
-local driver = require "spacenet.socketdriver"
 
 spacenet.start(function()
-	local ok, err = pcall(driver.bind, 99)
-	assert(not ok, "expected bind(99) to fail")
-	spacenet.error("BIND_NONZERO_ERR_OK")
-
 	local port = tonumber(spacenet.getenv("orphan_port"))
 	local lid = socket.listen("127.0.0.1", port)
 	socket.start(lid, function() end)
@@ -527,23 +477,7 @@ end)
 `)},
 	}
 
-	logs := &syncBuf{}
-	node, err := spacenet.New(
-		spacenet.WithThreads(2),
-		spacenet.WithLogOutput(logs),
-		spacenet.WithContrib(socket.New()),
-		spacenet.WithFS(customFS),
-		spacenet.WithEnv("orphan_port", strconv.Itoa(port)),
-		spacenet.WithStart("orphan_main"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer node.Close()
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
-	waitLog(t, logs, "BIND_NONZERO_ERR_OK")
+	_, logs := startSocketNode(t, "orphan_main", customFS, spacenet.WithEnv("orphan_port", strconv.Itoa(port)))
 	waitLog(t, logs, "ORPHAN_LISTENING")
 	// Wait briefly for orphan_owner to finish exiting.
 	time.Sleep(150 * time.Millisecond)
@@ -632,23 +566,10 @@ end)
 `)},
 	}
 
-	logs := &syncBuf{}
-	node, err := spacenet.New(
-		spacenet.WithThreads(2),
-		spacenet.WithLogOutput(logs),
-		spacenet.WithContrib(socket.New()),
-		spacenet.WithFS(customFS),
+	_, logs := startSocketNode(t, "udp_cap", customFS,
 		spacenet.WithEnv("udp_port_a", strconv.Itoa(portA)),
 		spacenet.WithEnv("udp_port_b", strconv.Itoa(portB)),
-		spacenet.WithStart("udp_cap"),
 	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer node.Close()
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
 	waitLog(t, logs, "UDP_CAP_DONE")
 
 	drain := func(ch chan string, wantPrefix string, wantCount int) {
@@ -684,12 +605,7 @@ func TestBindStdinRegularFile(t *testing.T) {
 		_ = tmp.Close()
 		t.Fatal(err)
 	}
-	origStdin := os.Stdin
-	os.Stdin = tmp
-	t.Cleanup(func() {
-		os.Stdin = origStdin
-		_ = tmp.Close()
-	})
+	withTempStdin(t, tmp, tmp)
 
 	customFS := fstest.MapFS{
 		"service/stdin_file.lua": &fstest.MapFile{Data: []byte(`
@@ -710,21 +626,7 @@ end)
 `)},
 	}
 
-	logs := &syncBuf{}
-	node, err := spacenet.New(
-		spacenet.WithThreads(2),
-		spacenet.WithLogOutput(logs),
-		spacenet.WithContrib(socket.New()),
-		spacenet.WithFS(customFS),
-		spacenet.WithStart("stdin_file"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer node.Close()
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
+	_, logs := startSocketNode(t, "stdin_file", customFS)
 	waitLog(t, logs, "STDIN_FILE_OK")
 }
 
@@ -763,22 +665,7 @@ end)
 `)},
 	}
 
-	logs := &syncBuf{}
-	node, err := spacenet.New(
-		spacenet.WithThreads(2),
-		spacenet.WithLogOutput(logs),
-		spacenet.WithContrib(socket.New()),
-		spacenet.WithFS(customFS),
-		spacenet.WithEnv("hc_port", strconv.Itoa(port)),
-		spacenet.WithStart("halfclose_srv"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer node.Close()
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
+	_, logs := startSocketNode(t, "halfclose_srv", customFS, spacenet.WithEnv("hc_port", strconv.Itoa(port)))
 	waitLog(t, logs, "HALFCLOSE_READY")
 
 	conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), 2*time.Second)
@@ -860,22 +747,7 @@ end
 `)},
 	}
 
-	logs := &syncBuf{}
-	node, err := spacenet.New(
-		spacenet.WithThreads(2),
-		spacenet.WithLogOutput(logs),
-		spacenet.WithContrib(socket.New()),
-		spacenet.WithFS(customFS),
-		spacenet.WithEnv("udp_echo_port", strconv.Itoa(echoPort)),
-		spacenet.WithStart("udp_handoff"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer node.Close()
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
+	_, logs := startSocketNode(t, "udp_handoff", customFS, spacenet.WithEnv("udp_echo_port", strconv.Itoa(echoPort)))
 	waitLog(t, logs, "UDP_HANDOFF_OK")
 }
 
@@ -886,13 +758,7 @@ func TestBindStdinCloseReopenPipe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	origStdin := os.Stdin
-	os.Stdin = pr
-	t.Cleanup(func() {
-		os.Stdin = origStdin
-		_ = pw.Close()
-		_ = pr.Close()
-	})
+	withTempStdin(t, pr, pw, pr)
 
 	customFS := fstest.MapFS{
 		"service/stdin_reopen.lua": &fstest.MapFile{Data: []byte(`
@@ -913,21 +779,7 @@ end)
 `)},
 	}
 
-	logs := &syncBuf{}
-	node, err := spacenet.New(
-		spacenet.WithThreads(2),
-		spacenet.WithLogOutput(logs),
-		spacenet.WithContrib(socket.New()),
-		spacenet.WithFS(customFS),
-		spacenet.WithStart("stdin_reopen"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer node.Close()
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
+	_, logs := startSocketNode(t, "stdin_reopen", customFS)
 	waitLog(t, logs, "STDIN_REOPEN_READY")
 	if _, err := pw.WriteString("for-second-stdin\n"); err != nil {
 		t.Fatal(err)
@@ -935,16 +787,10 @@ end)
 	waitLog(t, logs, "STDIN_REOPEN_OK")
 }
 
-// TestSocketParityHardening verifies Skynet socket_server.c/lua-socket.c edge cases:
-// - start(invalid_id) emits SOCKET_ERR instead of hanging
-// - write on listen socket returns false without breaking listener
-// - close() with pending writes emits SOCKET_CLOSE immediately while draining writes
-// - negative size checks on socketdriver.push/pop and netpack.pack/tostring
-// - netstat LISTEN sock includes :port
-// - udp_address rejects invalid protocol byte
-// - numeric write payload coerced to string
-func TestSocketParityHardening(t *testing.T) {
-	// Slow TCP receiver for graceful-close drain verification.
+// TestSocketListenerBoundsUDPAndGracefulDrain verifies socket_server.c / lua-socket.c
+// validation and lifecycle behavior across listeners, UDP arguments, bind(nonzero),
+// numeric write coercion, and non-blocking graceful close write drain.
+func TestSocketListenerBoundsUDPAndGracefulDrain(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -967,18 +813,18 @@ func TestSocketParityHardening(t *testing.T) {
 	}()
 
 	customFS := fstest.MapFS{
-		"service/sock_parity.lua": &fstest.MapFile{Data: []byte(`
+		"service/sock_bounds.lua": &fstest.MapFile{Data: []byte(`
 local spacenet = require "spacenet"
 local socket = require "spacenet.socket"
 local driver = require "spacenet.socketdriver"
-local netpack = require "spacenet.netpack"
 
 spacenet.start(function()
-	-- 1. start(invalid_id) must fail with SOCKET_ERR, not hang forever
+	-- 1. bind(nonzero) and start(invalid_id) fail cleanly without hanging.
+	assert(not pcall(driver.bind, 99), "expected bind(99) to fail")
 	local okStart, errStart = socket.start(999999)
 	assert(okStart == nil and errStart == "invalid socket", "unexpected start(invalid): " .. tostring(okStart) .. "," .. tostring(errStart))
 
-	-- 2. LISTEN netstat sock includes :port, and write on listener returns false cleanly
+	-- 2. LISTEN netstat sock includes :port, write on listener returns false, numeric write coerces to Lua 5.5 string.
 	local lid, ip, port = socket.listen("127.0.0.1", 0)
 	local foundSock
 	for _, item in ipairs(socket.netstat()) do
@@ -998,7 +844,6 @@ spacenet.start(function()
 		socket.close(cfd)
 		spacenet.wakeup(acceptDone)
 	end)
-	-- Numeric payload coercion via socket.write (Lua 5.5 integer & float formatting)
 	local c1 = assert(socket.open("127.0.0.1", port))
 	assert(socket.write(c1, {12345, ":", 1.0, "\n"}))
 	spacenet.wait(acceptDone)
@@ -1006,25 +851,8 @@ spacenet.start(function()
 	socket.close(c1)
 	socket.close(lid)
 
-	-- 3. Negative size validation on buffer and netpack (no panic)
-	local sb = driver.buffer()
-	local pool = {}
-	local p, sz = driver.str2p("abcd")
-	local okNegPush = pcall(driver.push, sb, pool, p, -1)
-	assert(not okNegPush, "push with negative size must fail")
-	driver.drop(p, sz)
-	local okNegPop = pcall(driver.pop, sb, pool, -5)
-	assert(not okNegPop, "pop with negative size must fail")
-	local p2, sz2 = driver.str2p("abcd")
-	local okNegPack = pcall(netpack.pack, p2, -1)
-	assert(not okNegPack, "netpack.pack with negative size must fail")
-	local okNegToStr = pcall(netpack.tostring, p2, -1)
-	assert(not okNegToStr, "netpack.tostring with negative size must fail")
-	driver.drop(p2, sz2)
-
-	-- 4. udp_address rejects invalid protocol tag; listen backlog, udp_listen(0), udp_send invalid addr
-	local okBadUDP = pcall(driver.udp_address, "\x99\x00\x50\x7f\x00\x00\x01")
-	assert(not okBadUDP, "udp_address must reject unknown protocol byte")
+	-- 3. UDP argument validation and listen backlog checks.
+	assert(not pcall(driver.udp_address, "\x99\x00\x50\x7f\x00\x00\x01"), "udp_address must reject unknown protocol byte")
 	for _, badBacklog in ipairs({ "x", false, 2.5 }) do
 		assert(not pcall(driver.listen, "127.0.0.1", 0, badBacklog), "listen must reject backlog " .. tostring(badBacklog))
 	end
@@ -1040,7 +868,7 @@ spacenet.start(function()
 	assert(not pcall(driver.drop, up, usz), "udp_send invalid addr must release MsgBuf")
 	driver.close(ufd)
 
-	-- 5. close() with large pending write returns SOCKET_CLOSE immediately while draining
+	-- 4. close() with large pending write returns SOCKET_CLOSE immediately while draining.
 	local slowPort = tonumber(spacenet.getenv("slow_port"))
 	local sc = assert(socket.open("127.0.0.1", slowPort))
 	local big = string.rep("Z", 512 * 1024)
@@ -1054,22 +882,10 @@ end)
 `)},
 	}
 
-	logs := &syncBuf{}
-	node, err := spacenet.New(
+	_, logs := startSocketNode(t, "sock_bounds", customFS,
 		spacenet.WithThreads(4),
-		spacenet.WithLogOutput(logs),
-		spacenet.WithContrib(socket.New()),
-		spacenet.WithFS(customFS),
 		spacenet.WithEnv("slow_port", strconv.Itoa(slowPort)),
-		spacenet.WithStart("sock_parity"),
 	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer node.Close()
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
 	// socket.close(sc) MUST return BEFORE we release allowDrain!
 	waitLog(t, logs, "CLOSE_RETURNED_IMMEDIATELY")
 	close(allowDrain)
@@ -1092,45 +908,13 @@ func TestUpstreamTestSocket(t *testing.T) {
 		{name: "interp", jit: false},
 		{name: "jit", jit: true},
 	} {
-		mode := mode
 		t.Run(mode.name, func(t *testing.T) {
-			if mode.jit && !jitSupported() {
-				t.Skip("JIT disabled or unsupported in this build")
-			}
-			logs := &syncBuf{}
-			stdout := &syncBuf{}
-			opts := []spacenet.Option{
-				spacenet.WithThreads(4),
-				spacenet.WithLogOutput(logs),
-				spacenet.WithOutput(stdout),
-				spacenet.WithContrib(socket.New()),
-				spacenet.WithFS(fstest.MapFS{"skynet_alias.lua": &fstest.MapFile{Data: []byte(skynetAliasPreload)}}),
-				spacenet.WithFS(onlyDirsFS{base: os.DirFS("../../third_party/skynet"), dirs: []string{"test"}}),
-				spacenet.WithEnv("preload", "./skynet_alias.lua"),
-				spacenet.WithStart("testsocket"),
-			}
 			if mode.jit {
-				opts = append(opts, spacenet.WithJIT())
+				requireJIT(t)
 			}
-			node, err := spacenet.New(opts...)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer node.Close()
-			if err := node.Start(); err != nil {
-				t.Fatal(err)
-			}
+			_, logs, stdout := startUpstreamSocketNode(t, "testsocket", 4, mode.jit)
 
-			deadline := time.Now().Add(8 * time.Second)
-			for time.Now().Before(deadline) {
-				if strings.Contains(stdout.String(), "Listen socket :\t127.0.0.1\t8001") {
-					break
-				}
-				time.Sleep(15 * time.Millisecond)
-			}
-			if !strings.Contains(stdout.String(), "Listen socket :\t127.0.0.1\t8001") {
-				t.Fatalf("testsocket did not listen on 127.0.0.1:8001\nstdout:\n%s\nlogs:\n%s", stdout.String(), logs.String())
-			}
+			waitLog(t, stdout, "Listen socket :\t127.0.0.1\t8001")
 
 			conn, err := net.DialTimeout("tcp", "127.0.0.1:8001", 3*time.Second)
 			if err != nil {
@@ -1154,19 +938,38 @@ func TestUpstreamTestSocket(t *testing.T) {
 			}
 			_ = conn.Close()
 
-			// Wait for the spawned agent to close and exit cleanly.
-			agentDeadline := time.Now().Add(5 * time.Second)
-			for time.Now().Before(agentDeadline) {
-				if strings.Contains(logs.String(), "KILL self") && strings.Contains(stdout.String(), "connect from ") {
-					break
+			// Wait for the spawned testsocket agent instance to log both the connection and its own exit.
+			agentDone := func() bool {
+				out := logs.String()
+				var agentHandle string
+				for _, line := range strings.Split(out, "\n") {
+					line = strings.TrimSuffix(line, "\r")
+					if h, _, ok := strings.Cut(line, " LAUNCH snlua testsocket agent "); ok && h != "" {
+						agentHandle = h
+						break
+					}
 				}
+				if agentHandle == "" || !strings.Contains(stdout.String(), "connect from ") {
+					return false
+				}
+				wantKill := agentHandle + " KILL self"
+				for _, line := range strings.Split(out, "\n") {
+					if strings.TrimSuffix(line, "\r") == wantKill {
+						return true
+					}
+				}
+				return false
+			}
+			agentDeadline := time.Now().Add(5 * time.Second)
+			for !agentDone() && time.Now().Before(agentDeadline) {
 				time.Sleep(15 * time.Millisecond)
+			}
+			if !agentDone() {
+				t.Fatalf("testsocket agent did not connect and exit cleanly:\nstdout:\n%s\nlogs:\n%s", stdout.String(), logs.String())
 			}
 			if strings.Contains(logs.String(), "lua call [") || strings.Contains(logs.String(), "launch error") {
 				t.Fatalf("testsocket errored:\n%s", logs.String())
 			}
-			// Explicitly close before next subtest rebinds 127.0.0.1:8001.
-			_ = node.Close()
 		})
 	}
 }
@@ -1186,60 +989,37 @@ func TestUpstreamTestUDP(t *testing.T) {
 		{name: "interp", jit: false},
 		{name: "jit", jit: true},
 	} {
-		mode := mode
 		t.Run(mode.name, func(t *testing.T) {
-			if mode.jit && !jitSupported() {
-				t.Skip("JIT disabled or unsupported in this build")
-			}
-			logs := &syncBuf{}
-			stdout := &syncBuf{}
-			opts := []spacenet.Option{
-				spacenet.WithThreads(4),
-				spacenet.WithLogOutput(logs),
-				spacenet.WithOutput(stdout),
-				spacenet.WithContrib(socket.New()),
-				spacenet.WithFS(fstest.MapFS{"skynet_alias.lua": &fstest.MapFile{Data: []byte(skynetAliasPreload)}}),
-				spacenet.WithFS(onlyDirsFS{base: os.DirFS("../../third_party/skynet"), dirs: []string{"test"}}),
-				spacenet.WithEnv("preload", "./skynet_alias.lua"),
-				spacenet.WithStart("testudp"),
-			}
 			if mode.jit {
-				opts = append(opts, spacenet.WithJIT())
+				requireJIT(t)
 			}
-			node, err := spacenet.New(opts...)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer node.Close()
-			if err := node.Start(); err != nil {
-				t.Fatal(err)
-			}
+			_, logs, stdout := startUpstreamSocketNode(t, "testudp", 4, mode.jit)
 
+			udpComplete := func(out string) bool {
+				v4OK := strings.Contains(out, "server v4 recv\thello 1\t") && strings.Contains(out, "client v4 recv\tOK hello 20\t")
+				v6OK := !hasIPv6 || (strings.Contains(out, "server_v6 recv str:hello 1 from:") && strings.Contains(out, "client recv v6 response str:OK hello 20 from:"))
+				return v4OK && v6OK
+			}
 			deadline := time.Now().Add(8 * time.Second)
-			for time.Now().Before(deadline) {
-				out := stdout.String()
-				v4OK := strings.Contains(out, "client v4 recv\tOK hello 20")
-				v6OK := !hasIPv6 || strings.Contains(out, "client recv v6 response str:OK hello 20")
-				if v4OK && v6OK {
-					break
-				}
+			for !udpComplete(stdout.String()) && time.Now().Before(deadline) {
 				time.Sleep(15 * time.Millisecond)
 			}
 			out := stdout.String()
-			if !strings.Contains(out, "server v4 recv\thello 1") || !strings.Contains(out, "client v4 recv\tOK hello 20") {
-				t.Fatalf("missing IPv4 UDP traffic in testudp:\nstdout:\n%s\nlogs:\n%s", out, logs.String())
+			if !udpComplete(out) {
+				t.Fatalf("incomplete UDP traffic in testudp (hasIPv6=%v):\nstdout:\n%s\nlogs:\n%s", hasIPv6, out, logs.String())
 			}
-			if hasIPv6 {
-				if !strings.Contains(out, "server_v6 recv str:hello 1") || !strings.Contains(out, "client recv v6 response str:OK hello 20") {
-					t.Fatalf("missing IPv6 UDP traffic in testudp:\nstdout:\n%s\nlogs:\n%s", out, logs.String())
-				}
-				if strings.Contains(logs.String(), "lua call [") || strings.Contains(logs.String(), "launch error") {
-					t.Fatalf("testudp errored:\n%s", logs.String())
-				}
+			if strings.Contains(logs.String(), "lua call [") || strings.Contains(logs.String(), "launch error") {
+				t.Fatalf("testudp errored:\n%s", logs.String())
 			}
-			// Explicitly close before next subtest rebinds 8765/8766.
-			_ = node.Close()
 		})
+	}
+}
+
+func TestUpstreamTestSocketClose(t *testing.T) {
+	_, logs, stdout := startUpstreamSocketNode(t, "testsocketclose", 2, false)
+	waitLogTimeout(t, stdout, "PASS: close a socket from two coroutines", 15*time.Second)
+	if strings.Contains(logs.String(), "lua call [") || strings.Contains(logs.String(), "launch error") {
+		t.Fatalf("testsocketclose errored:\n%s", logs.String())
 	}
 }
 
@@ -1250,25 +1030,7 @@ func TestUpstreamTestDNSOnline(t *testing.T) {
 	if os.Getenv("SPACENET_ONLINE_TESTS") == "" {
 		t.Skip("set SPACENET_ONLINE_TESTS=1 to run upstream testdns.lua against external internet DNS")
 	}
-	logs := &syncBuf{}
-	stdout := &syncBuf{}
-	node, err := spacenet.New(
-		spacenet.WithThreads(2),
-		spacenet.WithLogOutput(logs),
-		spacenet.WithOutput(stdout),
-		spacenet.WithContrib(socket.New()),
-		spacenet.WithFS(fstest.MapFS{"skynet_alias.lua": &fstest.MapFile{Data: []byte(skynetAliasPreload)}}),
-		spacenet.WithFS(onlyDirsFS{base: os.DirFS("../../third_party/skynet"), dirs: []string{"test"}}),
-		spacenet.WithEnv("preload", "./skynet_alias.lua"),
-		spacenet.WithStart("testdns"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer node.Close()
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
+	_, logs, stdout := startUpstreamSocketNode(t, "testdns", 2, false)
 	deadline := time.Now().Add(25 * time.Second)
 	for time.Now().Before(deadline) {
 		out := stdout.String()
@@ -1280,33 +1042,60 @@ func TestUpstreamTestDNSOnline(t *testing.T) {
 	t.Fatalf("timeout waiting for testdns.lua\nstdout:\n%s\nlogs:\n%s", stdout.String(), logs.String())
 }
 
-// TestNetpackToStringTokenGuards verifies netpack.tostring rejects debug.upvalueid,
-// already-freed buffers, and oversized lengths, while accepting nil/valid buffers
-// and freeing valid message tokens on success.
-func TestNetpackToStringTokenGuards(t *testing.T) {
+// TestNetpackAndSocketDriverTokenGuards verifies netpack and socketdriver token
+// ownership, negative/oversized bounds, null/nil guards, and two-pass send table
+// traversal (including real TCP payload delivery for metamethod tables).
+func TestNetpackAndSocketDriverTokenGuards(t *testing.T) {
+	// Real loopback TCP receiver to verify exact bytes sent from a two-pass __index table.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	recvCh := make(chan string, 1)
+	go func() {
+		conn, aerr := ln.Accept()
+		if aerr != nil {
+			recvCh <- ""
+			return
+		}
+		defer conn.Close()
+		data, _ := io.ReadAll(conn)
+		recvCh <- string(data)
+	}()
+	recvPort := ln.Addr().(*net.TCPAddr).Port
+
 	customFS := fstest.MapFS{
-		"service/np_guard.lua": &fstest.MapFile{Data: []byte(`
+		"service/token_guard.lua": &fstest.MapFile{Data: []byte(`
 local spacenet = require "spacenet"
+local socket = require "spacenet.socket"
 local np = require "spacenet.netpack"
 local sd = require "spacenet.socketdriver"
 
 spacenet.start(function()
 	local v = 1
 	local uv = debug.upvalueid(function() return v end, 1)
-	assert(not pcall(np.tostring, uv, 1), "netpack.tostring must reject debug.upvalueid")
 
+	-- 1. netpack framing content/length + bad lengths (negative, oversized), stale, nil/null, upvalueid.
+	local frameMsg, frameSz = np.pack("hello-frame")
+	local rawFrame = np.tostring(frameMsg, frameSz)
+	assert(#rawFrame == 2 + #"hello-frame" and rawFrame:sub(3) == "hello-frame", "netpack framing mismatch")
+
+	assert(not pcall(np.tostring, uv, 1), "netpack.tostring must reject debug.upvalueid")
 	assert(np.tostring(nil, 0) == "", "netpack.tostring(nil, 0) should return empty string")
+	assert(not pcall(np.tostring, nil, 1), "netpack.tostring(nil, 1) must fail")
 
 	local tok, sz = sd.str2p("hello")
-	assert(not pcall(np.tostring, tok, sz + 10), "netpack.tostring must reject oversized sz")
-	-- Oversized rejection must not have freed tok.
-	assert(np.tostring(tok, sz) == "hello", "valid netpack.tostring failed")
-	-- Consumed token must now be rejected.
+	for _, badSz in ipairs({ -1, sz + 10 }) do
+		assert(not pcall(np.tostring, tok, badSz), "netpack.tostring must reject bad sz " .. tostring(badSz))
+	end
+	assert(np.tostring(tok, sz) == "hello", "valid netpack.tostring failed after rejected bad sizes")
 	assert(not pcall(np.tostring, tok, sz), "netpack.tostring must reject freed token")
 
-	-- netpack.pack must reject oversized, stale, and debug.upvalueid tokens (no silent empty 2B pack).
 	local pt, psz = sd.str2p("abc")
-	assert(not pcall(np.pack, pt, psz + 1), "netpack.pack must reject oversized sz")
+	for _, badSz in ipairs({ -1, psz + 1 }) do
+		assert(not pcall(np.pack, pt, badSz), "netpack.pack must reject bad sz " .. tostring(badSz))
+	end
 	local pk, pksz = np.pack(pt, psz)
 	assert(np.tostring(pk, pksz):sub(3) == "abc")
 	assert(not pcall(sd.drop, pt, psz + 1), "sd.drop must reject oversized sz without freeing")
@@ -1315,20 +1104,27 @@ spacenet.start(function()
 	assert(not pcall(np.pack, pt, psz), "netpack.pack must reject stale token")
 	assert(not pcall(np.pack, uv, 1), "netpack.pack must reject debug.upvalueid")
 
-	-- Null lightuserdata (and nil) with non-zero length rejected by netpack.tostring & sd.send.
+	-- 2. socketdriver buffer negative size checks + null lightuserdata guards.
 	local sb, spool = sd.buffer(), {}
+	local bp, bsz = sd.str2p("abcd")
+	assert(not pcall(sd.push, sb, spool, bp, -1), "push with negative size must fail")
+	sd.drop(bp, bsz)
+	assert(not pcall(sd.pop, sb, spool, -5), "pop with negative size must fail")
+
 	for _ = 1, 16 do sd.push(sb, spool, sd.str2p("k")) end
 	local zeroPtr = spool[1]
 	assert(sd.readall(sb, spool) == string.rep("k", 16))
 	assert(np.tostring(zeroPtr, 0) == "", "netpack.tostring(null, 0) should return empty string")
 	assert(not pcall(np.tostring, zeroPtr, 1), "netpack.tostring(null, 1) must fail")
-	assert(not pcall(np.tostring, nil, 1), "netpack.tostring(nil, 1) must fail")
 	assert(not pcall(sd.send, -1, zeroPtr, 1), "socketdriver.send(-1, null, 1) must fail")
 	local okZ0, retZ0 = pcall(sd.send, -1, zeroPtr, 0)
 	assert(okZ0 and retZ0 == false, "socketdriver.send(-1, null, 0) should report closed fd false")
 
-	-- Two-pass socketdriver.send table traversal on closed fd (-1).
-	local function sendProbe(changed)
+	-- 3. Two-pass socketdriver.send table traversal:
+	--    (a) real TCP socket delivers exact "xy" payload from __index metamethod
+	--    (b) closed fd (-1) still runs two-pass extraction before returning false
+	--    (c) mutated table between passes errors with "Invalid strings table"
+	local function makeSendTable(changed)
 		local seen = {}
 		local tbl = setmetatable({}, {
 			__index = function(_, i)
@@ -1338,37 +1134,44 @@ spacenet.start(function()
 				end
 			end,
 		})
-		local ok, ret = pcall(sd.send, -1, tbl)
-		return ok, ret, table.concat(seen, ",")
+		return tbl, seen
 	end
-	local ok1, ret1, s1 = sendProbe(false)
-	assert(ok1 and ret1 == false and s1 == "1,2,1,2", "stable send mismatch: " .. tostring(ok1) .. "," .. tostring(ret1) .. "," .. s1)
-	local ok2, ret2, s2 = sendProbe(true)
-	assert(not ok2 and ret2 == "Invalid strings table" and s2 == "1,2,1", "mutated send mismatch: " .. tostring(ok2) .. "," .. tostring(ret2) .. "," .. s2)
 
-	spacenet.error("NP_GUARD_OK")
+	local recvPort = tonumber(spacenet.getenv("recv_port"))
+	local liveFd = assert(socket.open("127.0.0.1", recvPort))
+	assert(sd.send(liveFd, zeroPtr, 0) == true, "live null zero-size send failed")
+	local liveTbl, liveSeen = makeSendTable(false)
+	assert(sd.send(liveFd, liveTbl) == true, "live two-pass send failed")
+	assert(table.concat(liveSeen, ",") == "1,2,1,2", "live two-pass order mismatch: " .. table.concat(liveSeen, ","))
+	socket.close(liveFd)
+
+	local closedTbl, closedSeen = makeSendTable(false)
+	local ok1, ret1 = pcall(sd.send, -1, closedTbl)
+	assert(ok1 and ret1 == false and table.concat(closedSeen, ",") == "1,2,1,2",
+		"stable closed send mismatch: " .. tostring(ok1) .. "," .. tostring(ret1) .. "," .. table.concat(closedSeen, ","))
+
+	local mutTbl, mutSeen = makeSendTable(true)
+	local ok2, ret2 = pcall(sd.send, -1, mutTbl)
+	assert(not ok2 and ret2 == "Invalid strings table" and table.concat(mutSeen, ",") == "1,2,1",
+		"mutated send mismatch: " .. tostring(ok2) .. "," .. tostring(ret2) .. "," .. table.concat(mutSeen, ","))
+
+	spacenet.error("TOKEN_GUARD_OK")
 	spacenet.exit()
 end)
 `)},
 	}
 
-	logs := &syncBuf{}
-	node, err := spacenet.New(
-		spacenet.WithThreads(2),
-		spacenet.WithLogOutput(logs),
-		spacenet.WithContrib(socket.New()),
-		spacenet.WithFS(customFS),
-		spacenet.WithStart("np_guard"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer node.Close()
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
-	waitLog(t, logs, "NP_GUARD_OK")
+	_, logs := startSocketNode(t, "token_guard", customFS, spacenet.WithEnv("recv_port", strconv.Itoa(recvPort)))
+	waitLog(t, logs, "TOKEN_GUARD_OK")
 	if strings.Contains(logs.String(), "lua call [") {
-		t.Fatalf("np_guard errored:\n%s", logs.String())
+		t.Fatalf("token_guard errored:\n%s", logs.String())
+	}
+	select {
+	case got := <-recvCh:
+		if got != "xy" {
+			t.Fatalf("real receiver got %q from two-pass __index send table, want \"xy\"", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timeout waiting for real receiver payload from two-pass __index send table")
 	}
 }

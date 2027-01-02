@@ -507,7 +507,7 @@ func (m *manager) lDrop(s *moelua.State, args []moelua.Value) ([]moelua.Value, e
 	if szVal < 0 {
 		return nil, s.ArgError(2, "non-negative integer expected")
 	}
-	if len(args) == 0 || args[0].IsNil() {
+	if args[0].IsNil() {
 		if szVal > 0 {
 			return nil, s.ArgError(1, "null message buffer with non-zero size")
 		}

@@ -171,25 +171,24 @@ func preloadSprotoCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error
 				}
 				return nil, nil
 			}
-			if b, ok := node.Msgs().Borrow(tok); ok {
-				if sz > len(b) {
-					return nil, fmt.Errorf("buffer size %d exceeds length %d", sz, len(b))
-				}
-				return b[:sz], nil
+			var b []byte
+			var found bool
+			kind, _, _ := runtime.SplitToken(tok)
+			switch kind {
+			case runtime.KindMsgBuf:
+				b, found = node.Msgs().Borrow(tok)
+			case runtime.KindDispatchSlot:
+				b, _, found = actor.Borrow().Read(tok)
+			case runtime.KindMulticastBuf:
+				b, found = node.Objs().BorrowReadOnly(tok)
 			}
-			if b, _, ok := actor.Borrow().Read(tok); ok {
-				if sz > len(b) {
-					return nil, fmt.Errorf("buffer size %d exceeds length %d", sz, len(b))
-				}
-				return b[:sz], nil
+			if !found {
+				return nil, errors.New("invalid lightuserdata buffer")
 			}
-			if b, ok := node.Objs().BorrowReadOnly(tok); ok {
-				if sz > len(b) {
-					return nil, fmt.Errorf("buffer size %d exceeds length %d", sz, len(b))
-				}
-				return b[:sz], nil
+			if sz > len(b) {
+				return nil, fmt.Errorf("buffer size %d exceeds length %d", sz, len(b))
 			}
-			return nil, errors.New("invalid lightuserdata buffer")
+			return b[:sz], nil
 		}
 		return nil, errors.New("Need a string or userdata")
 	}

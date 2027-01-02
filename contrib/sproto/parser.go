@@ -504,11 +504,6 @@ func packRef(dst []byte) []byte {
 	return append(dst, 0, 0)
 }
 
-func packBinBytes(dst, data []byte) []byte {
-	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(data)))
-	return append(dst, data...)
-}
-
 type indexedType struct {
 	id     int
 	fields map[string]struct {
@@ -572,13 +567,13 @@ func (s *astSchema) encodeBinary() ([]byte, error) {
 	if len(s.protocols) == 0 {
 		out = append(out, 1, 0)
 		out = packRef(out)
-		out = packBinBytes(out, ttBuf)
+		out = appendLenBytes(out, ttBuf)
 	} else {
 		out = append(out, 2, 0)
 		out = packRef(out)
 		out = packRef(out)
-		out = packBinBytes(out, ttBuf)
-		out = packBinBytes(out, tpBuf)
+		out = appendLenBytes(out, ttBuf)
+		out = appendLenBytes(out, tpBuf)
 	}
 	return out, nil
 }
@@ -663,23 +658,23 @@ func encodeTypeDef(name string, fields []astField, allTypes map[string]indexedTy
 				}
 			}
 		}
-		fb = packBinBytes(fb, []byte(f.name))
-		fieldsBuf = packBinBytes(fieldsBuf, fb)
+		fb = appendLenStr(fb, f.name)
+		fieldsBuf = appendLenBytes(fieldsBuf, fb)
 	}
 
 	var tb []byte
 	if len(fields) == 0 {
 		tb = append(tb, 1, 0)
 		tb = packRef(tb)
-		tb = packBinBytes(tb, []byte(name))
+		tb = appendLenStr(tb, name)
 	} else {
 		tb = append(tb, 2, 0)
 		tb = packRef(tb)
 		tb = packRef(tb)
-		tb = packBinBytes(tb, []byte(name))
-		tb = packBinBytes(tb, fieldsBuf)
+		tb = appendLenStr(tb, name)
+		tb = appendLenBytes(tb, fieldsBuf)
 	}
-	return packBinBytes(nil, tb), nil
+	return appendLenBytes(nil, tb), nil
 }
 
 func encodeProtoDef(pr *astProto, allTypes map[string]indexedType) ([]byte, error) {
@@ -732,8 +727,8 @@ func encodeProtoDef(pr *astProto, allTypes map[string]indexedType) ([]byte, erro
 		}
 		pb = packU16Val(pb, rt.id)
 	}
-	pb = packBinBytes(pb, []byte(pr.name))
-	return packBinBytes(nil, pb), nil
+	pb = appendLenStr(pb, pr.name)
+	return appendLenBytes(nil, pb), nil
 }
 
 func preloadSprotoParser(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {

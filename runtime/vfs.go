@@ -286,13 +286,25 @@ func (c *CodeCache) loadIntoState(s *moelua.State, filename, mode string, hasMod
 		return c.vfs.loadBytesIntoState(s, filename, mode, hasMode, envVal, hasEnv)
 	}
 
-	data, resolvedName, err := c.vfs.ReadFile(filename)
+	ch, err := c.compileAndCache(filename, mode, hasMode)
 	if err != nil {
 		return moelua.Nil(), err
 	}
-	ch, err = compileChunkBytes("@"+resolvedName, data, mode, hasMode)
+
+	if hasEnv {
+		return s.Load(ch, moelua.WithLoadEnv(envVal))
+	}
+	return s.Load(ch)
+}
+
+func (c *CodeCache) compileAndCache(filename, mode string, hasMode bool) (*moelua.Chunk, error) {
+	data, resolvedName, err := c.vfs.ReadFile(filename)
 	if err != nil {
-		return moelua.Nil(), err
+		return nil, err
+	}
+	ch, err := compileChunkBytes("@"+resolvedName, data, mode, hasMode)
+	if err != nil {
+		return nil, err
 	}
 
 	c.mu.Lock()
@@ -302,11 +314,7 @@ func (c *CodeCache) loadIntoState(s *moelua.State, filename, mode string, hasMod
 		c.chunks[filename] = ch
 	}
 	c.mu.Unlock()
-
-	if hasEnv {
-		return s.Load(ch, moelua.WithLoadEnv(envVal))
-	}
-	return s.Load(ch)
+	return ch, nil
 }
 
 // LoadChunk returns a compiled immutable *moelua.Chunk for filename according to
@@ -332,23 +340,7 @@ func (c *CodeCache) LoadChunk(filename, loadMode string, cacheMode CodeCacheMode
 		return c.vfs.loadChunkUncachedMode(filename, loadMode, hasMode)
 	}
 
-	data, resolvedName, err := c.vfs.ReadFile(filename)
-	if err != nil {
-		return nil, err
-	}
-	ch, err = compileChunkBytes("@"+resolvedName, data, loadMode, hasMode)
-	if err != nil {
-		return nil, err
-	}
-
-	c.mu.Lock()
-	if existing, exists := c.chunks[filename]; exists {
-		ch = existing
-	} else {
-		c.chunks[filename] = ch
-	}
-	c.mu.Unlock()
-	return ch, nil
+	return c.compileAndCache(filename, loadMode, hasMode)
 }
 
 // stripChunkHeader strips an optional UTF-8 BOM and an optional leading '#'
@@ -398,12 +390,5 @@ func compileChunkBytes(chunkName string, data []byte, mode string, hasMode bool)
 	if !strings.ContainsRune(mode, 't') {
 		return nil, fmt.Errorf("attempt to load a text chunk (mode is '%s')", mode)
 	}
-	ch, err := moelua.Compile(chunkName, string(body))
-	if err != nil {
-		return nil, err
-	}
-	if ch == nil {
-		return nil, errors.New("empty chunk")
-	}
-	return ch, nil
+	return moelua.Compile(chunkName, string(body))
 }

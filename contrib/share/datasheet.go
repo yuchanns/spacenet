@@ -166,43 +166,12 @@ func preloadDatasheetCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, er
 	initMark := s.PinTempMark()
 	defer s.UnpinTemp(initMark)
 
-	newWeak := func(st *moelua.State, mode string) (*moelua.Table, error) {
-		mark := st.PinTempMark()
-		defer st.UnpinTemp(mark)
-
-		t, err := st.NewTable(0, 8)
-		if err != nil {
-			return nil, err
-		}
-		if err := st.PinTemp(t.Value()); err != nil {
-			return nil, err
-		}
-		mt, err := st.NewTable(0, 1)
-		if err != nil {
-			return nil, err
-		}
-		if err := st.PinTemp(mt.Value()); err != nil {
-			return nil, err
-		}
-		modeVal, err := st.NewString(mode)
-		if err != nil {
-			return nil, err
-		}
-		if err := mt.SetString("__mode", modeVal); err != nil {
-			return nil, err
-		}
-		if err := t.SetMetatable(mt); err != nil {
-			return nil, err
-		}
-		return t, nil
-	}
-
 	reg := s.Registry()
 	if reg == nil {
 		return nil, moelua.ErrStateClosed
 	}
 	if !reg.GetString(dsNodeCache).IsTable() {
-		wt, err := newWeak(s, "kv")
+		wt, err := newWeakTable(s, 8, "kv")
 		if err != nil {
 			return nil, err
 		}
@@ -211,7 +180,7 @@ func preloadDatasheetCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, er
 		}
 	}
 	if !reg.GetString(dsProxyCache).IsTable() {
-		wt, err := newWeak(s, "k")
+		wt, err := newWeakTable(s, 8, "k")
 		if err != nil {
 			return nil, err
 		}

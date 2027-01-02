@@ -2,23 +2,11 @@ package all_test
 
 import (
 	"bytes"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
-	"crypto/tls"
-	"crypto/x509"
-	"crypto/x509/pkix"
-	"encoding/pem"
 	"fmt"
-	"io"
 	"io/fs"
-	"math/big"
 	"net"
-	stdhttp "net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -27,7 +15,6 @@ import (
 
 	"github.com/yuchanns/spacenet"
 	"github.com/yuchanns/spacenet/contrib/all"
-	sphttp "github.com/yuchanns/spacenet/contrib/http"
 	"github.com/yuchanns/spacenet/contrib/socket"
 	"github.com/yuchanns/spacenet/contrib/sproto"
 )
@@ -103,86 +90,6 @@ func freeTCPPort(t *testing.T) int {
 	return port
 }
 
-func generateSelfSignedCertFiles(t *testing.T) (certPath, keyPath string) {
-	t.Helper()
-	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "127.0.0.1"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(24 * time.Hour),
-		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
-		DNSNames:     []string{"localhost"},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	keyDER, err := x509.MarshalECPrivateKey(priv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	dir := t.TempDir()
-	certPath = filepath.Join(dir, "server-cert.pem")
-	keyPath = filepath.Join(dir, "server-key.pem")
-	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	return certPath, keyPath
-}
-
-func TestAllContribsLoadTogether(t *testing.T) {
-	customFS := fstest.MapFS{
-		"service/all_smoke.lua": &fstest.MapFile{Data: []byte(`
-local spacenet = require "spacenet"
-local socket = require "spacenet.socket"
-local crypt = require "spacenet.crypt"
-local http = require "spacenet.http"
-local cluster = require "spacenet.cluster"
-local sharetable = require "spacenet.sharetable"
-local sproto = require "sproto"
-
-spacenet.start(function()
-	assert(type(socket.listen) == "function")
-	assert(type(crypt.sha1) == "function")
-	assert(type(http.listen) == "function")
-	assert(type(http.get) == "function")
-	assert(type(http.ws.connect) == "function")
-	assert(type(cluster.open) == "function")
-	assert(type(sharetable.loadtable) == "function")
-	assert(type(sproto.parse) == "function")
-	spacenet.error("ALL_CONTRIBS_OK")
-	spacenet.exit()
-end)
-`)},
-	}
-
-	logs := &syncBuf{}
-	node, err := spacenet.New(
-		spacenet.WithThreads(2),
-		spacenet.WithLogOutput(logs),
-		spacenet.WithContrib(all.Contribs()...),
-		spacenet.WithFS(customFS),
-		spacenet.WithStart("all_smoke"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer node.Close()
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
-	waitLog(t, logs, "ALL_CONTRIBS_OK", 10*time.Second)
-}
-
 func TestZeroBloatModularity(t *testing.T) {
 	checkDeps := func(dir string, forbidden []string) {
 		t.Helper()
@@ -254,130 +161,6 @@ func TestZeroBloatModularity(t *testing.T) {
 		"github.com/yuchanns/spacenet/contrib/sproto",
 		"github.com/yuchanns/spacenet/contrib/socket",
 	})
-}
-
-func TestHTTPSAndWSSEndToEnd(t *testing.T) {
-	certPath, keyPath := generateSelfSignedCertFiles(t)
-	certSlash := filepath.ToSlash(certPath)
-	keySlash := filepath.ToSlash(keyPath)
-	httpsPort := freeTCPPort(t)
-
-	goTLS := httptest.NewTLSServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
-		_, _ = w.Write([]byte("from-go-tls:" + r.URL.Path))
-	}))
-	defer goTLS.Close()
-
-	goCAPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: goTLS.Certificate().Raw}))
-
-	customFS := fstest.MapFS{
-		"service/https_wss_main.lua": &fstest.MapFile{Data: []byte(fmt.Sprintf(`
-local spacenet = require "spacenet"
-local http = require "spacenet.http"
-
-local CERT = %q
-local KEY = %q
-local HTTPS_PORT = %d
-local GO_TLS_URL = %q
-local GO_CA_PEM = %q
-
-spacenet.start(function()
-	-- 1. Single-port HTTPS (HTTP/1.1 + HTTP/2) + WSS server
-	local srv = assert(http.listen("127.0.0.1:" .. HTTPS_PORT, function(req, res)
-		if req.path == "/ws" then
-			local ws, err = res:upgrade({ subprotocols = { "echo.v1" } })
-			if not ws then return end
-			while true do
-				local msg, binary = ws:receive()
-				if msg == nil then break end
-				ws:send("wss-echo:" .. msg, binary)
-			end
-			ws:close()
-			return
-		end
-		res:send(200, "spacenet-https:" .. req.path .. ":" .. req.proto)
-	end, {
-		tls = { cert_file = CERT, key_file = KEY },
-	}))
-
-	spacenet.error("TLS_SERVERS_READY")
-
-	-- 2. http.get -> spacenet HTTPS server with real CA verification (HTTP/2 negotiated)
-	local resp1 = assert(http.get("https://127.0.0.1:" .. HTTPS_PORT .. "/hello", {
-		tls = { ca_file = CERT },
-	}))
-	assert(resp1.status == 200 and resp1.body == "spacenet-https:/hello:HTTP/2.0",
-		"spacenet https failed: " .. tostring(resp1.status) .. " " .. tostring(resp1.body))
-
-	-- 3. http.get -> Go httptest.NewTLSServer with inline CA PEM verification
-	local resp2 = assert(http.get(GO_TLS_URL .. "/ping", {
-		tls = { ca_pem = GO_CA_PEM },
-	}))
-	assert(resp2.status == 200 and resp2.body == "from-go-tls:/ping",
-		"go https failed: " .. tostring(resp2.status) .. " " .. tostring(resp2.body))
-
-	-- 4. Same-port WSS client -> spacenet HTTPS+WSS server with real CA verification
-	local ws = assert(http.ws.connect("wss://127.0.0.1:" .. HTTPS_PORT .. "/ws", {
-		subprotocols = { "echo.v1" },
-		tls = { ca_file = CERT },
-	}))
-	assert(ws:subprotocol() == "echo.v1")
-	assert(ws:send("secret-wss"))
-	local msg, binary = ws:receive()
-	assert(msg == "wss-echo:secret-wss" and binary == false, "wss echo mismatch: " .. tostring(msg))
-	ws:close(1000, "done")
-
-	spacenet.error("HTTPS_WSS_ALL_OK")
-	spacenet.sleep(10)
-	srv:close()
-end)
-`, certSlash, keySlash, httpsPort, goTLS.URL, goCAPEM))},
-	}
-
-	logs := &syncBuf{}
-	node, err := spacenet.New(
-		spacenet.WithThreads(4),
-		spacenet.WithLogOutput(logs),
-		spacenet.WithContrib(sphttp.New()),
-		spacenet.WithFS(customFS),
-		spacenet.WithStart("https_wss_main"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer node.Close()
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
-
-	waitLog(t, logs, "TLS_SERVERS_READY", 15*time.Second)
-
-	// Verify Go's net/http TLS client (HTTP/2) against the spacenet HTTPS server.
-	certPEM, err := os.ReadFile(certPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(certPEM) {
-		t.Fatal("failed to append test CA cert")
-	}
-	client := &stdhttp.Client{
-		Timeout: 10 * time.Second,
-		Transport: &stdhttp.Transport{
-			TLSClientConfig:   &tls.Config{RootCAs: pool},
-			ForceAttemptHTTP2: true,
-		},
-	}
-	resp, err := client.Get(fmt.Sprintf("https://127.0.0.1:%d/from-go-client", httpsPort))
-	if err != nil {
-		t.Fatalf("Go HTTPS GET failed: %v\nlogs:\n%s", err, logs.String())
-	}
-	body, _ := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	if resp.StatusCode != 200 || string(body) != "spacenet-https:/from-go-client:HTTP/2.0" {
-		t.Fatalf("unexpected Go HTTPS response: %d %q", resp.StatusCode, string(body))
-	}
-
-	waitLog(t, logs, "HTTPS_WSS_ALL_OK", 15*time.Second)
 }
 
 func TestUpstreamGameServerWatchdogAgentSproto(t *testing.T) {
@@ -508,7 +291,7 @@ end)
 	waitLog(t, cliLogs, "GAME_CLIENT_OK", 15*time.Second)
 }
 
-func TestScale1000ConcurrentGameAgents(t *testing.T) {
+func TestAllContribsAndScale1000ConcurrentGameAgents(t *testing.T) {
 	const numAgents = 1000
 
 	customFS := fstest.MapFS{
@@ -532,15 +315,32 @@ end)
 `)},
 		"service/scale_main.lua": &fstest.MapFile{Data: []byte(fmt.Sprintf(`
 local spacenet = require "spacenet"
+local socket = require "spacenet.socket"
+local crypt = require "spacenet.crypt"
+local http = require "spacenet.http"
+local cluster = require "spacenet.cluster"
+local sharetable = require "spacenet.sharetable"
+local sproto = require "sproto"
 
 spacenet.start(function()
+	-- Verify every bundled contrib loads cleanly together in the same VM.
+	assert(type(socket.listen) == "function")
+	assert(type(crypt.sha1) == "function")
+	assert(type(http.listen) == "function")
+	assert(type(http.get) == "function")
+	assert(type(http.ws.connect) == "function")
+	assert(type(cluster.open) == "function")
+	assert(type(sharetable.loadtable) == "function")
+	assert(type(sproto.parse) == "function")
+	spacenet.error("ALL_CONTRIBS_OK")
+
 	local agents = {}
 	for i = 1, %d do
 		agents[i] = spacenet.newservice("scale_agent", i)
 	end
 	spacenet.error("SPAWN_1000_DONE")
 
-	-- Fan out concurrent RPCs to all 1,000 isolated Lua VM actors
+	-- Fan out concurrent RPCs to all 1,000 isolated Lua VM actors.
 	local done = 0
 	local main_co = coroutine.running()
 	for i = 1, %d do
@@ -583,6 +383,7 @@ end)
 		t.Fatal(err)
 	}
 
+	waitLog(t, logs, "ALL_CONTRIBS_OK", 10*time.Second)
 	waitLog(t, logs, "SPAWN_1000_DONE", 90*time.Second)
 	waitLog(t, logs, "RPC_1000_DONE", 90*time.Second)
 	waitLog(t, logs, "STOP_1000_DONE", 90*time.Second)

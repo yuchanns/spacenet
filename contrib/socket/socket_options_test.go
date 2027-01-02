@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"os"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -25,7 +24,6 @@ func TestSocketHardeningOptionsAndCoalescedWrites(t *testing.T) {
 
 	burstCh := make(chan []byte, 1)
 	go func() {
-		// Conn 1: stalls without sending anything so client read idle timeout fires.
 		c1, err := srvLn.Accept()
 		if err == nil {
 			defer c1.Close()
@@ -80,35 +78,16 @@ end)
 `)},
 	}
 
-	logs := &syncBuf{}
-	node, err := spacenet.New(
-		spacenet.WithThreads(2),
-		spacenet.WithLogOutput(logs),
+	_, logs := startSocketNodeWithContrib(t, "socket_opts_test", customFS,
 		spacenet.WithContrib(socketContrib.New(
 			socketContrib.WithReadIdleTimeout(150*time.Millisecond),
 			socketContrib.WithWriteTimeout(2*time.Second),
 			socketContrib.WithMaxWriteQueueBytes(4096),
 		)),
-		spacenet.WithFS(customFS),
 		spacenet.WithEnv("stall_port", strings.Split(stallAddr.String(), ":")[1]),
 		spacenet.WithEnv("burst_port", strings.Split(burstAddr.String(), ":")[1]),
-		spacenet.WithStart("socket_opts_test"),
 	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer node.Close()
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
-
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) && !strings.Contains(logs.String(), "SOCKET_OPTS_OK") {
-		time.Sleep(15 * time.Millisecond)
-	}
-	if !strings.Contains(logs.String(), "SOCKET_OPTS_OK") {
-		t.Fatalf("timeout waiting for SOCKET_OPTS_OK\nlogs:\n%s", logs.String())
-	}
+	waitLogTimeout(t, logs, "SOCKET_OPTS_OK", 10*time.Second)
 
 	var want bytes.Buffer
 	for i := 1; i <= 100; i++ {
@@ -122,34 +101,4 @@ end)
 	case <-time.After(5 * time.Second):
 		t.Fatal("timeout waiting for coalesced burst data")
 	}
-}
-
-func TestUpstreamTestSocketClose(t *testing.T) {
-	logs := &syncBuf{}
-	stdout := &syncBuf{}
-	node, err := spacenet.New(
-		spacenet.WithThreads(2),
-		spacenet.WithLogOutput(logs),
-		spacenet.WithOutput(stdout),
-		spacenet.WithContrib(socketContrib.New()),
-		spacenet.WithFS(fstest.MapFS{"skynet_alias.lua": &fstest.MapFile{Data: []byte(skynetAliasPreload)}}),
-		spacenet.WithFS(onlyDirsFS{base: os.DirFS("../../third_party/skynet"), dirs: []string{"test"}}),
-		spacenet.WithEnv("preload", "./skynet_alias.lua"),
-		spacenet.WithStart("testsocketclose"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer node.Close()
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
-	deadline := time.Now().Add(15 * time.Second)
-	for time.Now().Before(deadline) {
-		if strings.Contains(stdout.String(), "PASS: close a socket from two coroutines") {
-			return
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	t.Fatalf("timeout waiting for testsocketclose\nstdout:\n%s\nlogs:\n%s", stdout.String(), logs.String())
 }

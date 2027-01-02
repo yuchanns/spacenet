@@ -15,6 +15,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/yuchanns/moelua"
+	"github.com/yuchanns/spacenet/runtime"
 )
 
 type wsRuntimeConfig struct {
@@ -53,12 +54,11 @@ type wsRecvResult struct {
 
 type wsConn struct {
 	id          uint64
-	mgr         *httpManager
 	owner       uint32
 	serverID    uint64
 	conn        *websocket.Conn
 	subprotocol string
-	onClose     func()
+	stopClose   func() bool
 	stopActor   func() bool
 
 	lifeCtx    context.Context
@@ -99,11 +99,11 @@ func (m *httpManager) registerWS(conn *websocket.Conn, owner uint32, srv *httpSe
 
 	ws := &wsConn{
 		id:          m.allocID(),
-		mgr:         m,
 		owner:       owner,
 		serverID:    serverID,
 		conn:        conn,
 		subprotocol: conn.Subprotocol(),
+		stopClose:   stopClose,
 		lifeCtx:     lifeCtx,
 		lifeCancel:  lifeCancel,
 		doneCh:      make(chan struct{}),
@@ -114,9 +114,6 @@ func (m *httpManager) registerWS(conn *websocket.Conn, owner uint32, srv *httpSe
 		ws.closeNow()
 		m.removeWS(ws.id)
 	})
-	ws.onClose = func() {
-		stopClose()
-	}
 	ws.recordActivity()
 
 	m.mu.Lock()
@@ -146,8 +143,8 @@ func (ws *wsConn) readLoop() {
 		ws.closeNow()
 		close(ws.recvCh)
 		close(ws.doneCh)
-		if ws.onClose != nil {
-			ws.onClose()
+		if ws.stopClose != nil {
+			ws.stopClose()
 		}
 	}()
 	for {
@@ -291,13 +288,7 @@ func (m *httpManager) takeWS(id uint64) *wsConn {
 }
 
 func (m *httpManager) removeWS(id uint64) {
-	m.mu.Lock()
-	ws := m.wsConns[id]
-	delete(m.wsConns, id)
-	m.mu.Unlock()
-	if ws != nil && ws.stopActor != nil {
-		ws.stopActor()
-	}
+	_ = m.takeWS(id)
 }
 
 func parseCompressionMode(s *moelua.State, tbl *moelua.Table) (websocket.CompressionMode, error) {
@@ -484,7 +475,7 @@ func (m *httpManager) lWSConnect(s *moelua.State, args []moelua.Value) ([]moelua
 		}
 		return []moelua.Value{moelua.Bool(false), mustString(s, msg)}, nil
 	}
-	_, actor, err := managerFromState(s)
+	actor, err := runtime.ActorFromState(s)
 	if err != nil {
 		return nil, err
 	}
@@ -529,21 +520,17 @@ func (m *httpManager) lWSConnect(s *moelua.State, args []moelua.Value) ([]moelua
 		}
 	}
 
-	var customClient *tlsConfigWrapper
+	var tlsCfg *tls.Config
 	if tlsO != nil {
-		tlsCfg, terr := buildClientTLSConfig(m.baseTLS, m.node, tlsO)
+		var terr error
+		tlsCfg, terr = buildClientTLSConfig(m.baseTLS, m.node, tlsO)
 		if terr != nil {
 			return []moelua.Value{moelua.Bool(false), mustString(s, terr.Error())}, nil
 		}
-		tr := stdhttp.DefaultTransport.(*stdhttp.Transport).Clone()
-		tr.TLSClientConfig = tlsCfg
-		// WebSocket upgrade over HTTP/1.1 avoids h2 extended CONNECT incompatibilities.
-		tr.ForceAttemptHTTP2 = false
-		tr.TLSNextProto = make(map[string]func(string, *tls.Conn) stdhttp.RoundTripper)
-		customClient = &tlsConfigWrapper{
-			client: &stdhttp.Client{Transport: tr},
-			tr:     tr,
-		}
+	} else if m.baseTLS != nil {
+		tlsCfg = m.baseTLS.Clone()
+	} else {
+		tlsCfg = &tls.Config{MinVersion: tls.VersionTLS12}
 	}
 
 	owner := actor.Handle()
@@ -561,30 +548,14 @@ func (m *httpManager) lWSConnect(s *moelua.State, args []moelua.Value) ([]moelua
 			defer tCancel()
 		}
 
-		// Use an HTTP/1.1 transport derived from baseTLS when no custom TLS override was given,
-		// so WebSocket Dial works cleanly with HTTPS servers advertising HTTP/2 ALPN.
-		var httpClient *stdhttp.Client
-		var closeTransport func()
-		if customClient != nil {
-			httpClient = customClient.client
-			closeTransport = customClient.tr.CloseIdleConnections
-		} else {
-			tr := stdhttp.DefaultTransport.(*stdhttp.Transport).Clone()
-			if m.baseTLS != nil {
-				tr.TLSClientConfig = m.baseTLS.Clone()
-			} else {
-				tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
-			}
-			tr.ForceAttemptHTTP2 = false
-			tr.TLSNextProto = make(map[string]func(string, *tls.Conn) stdhttp.RoundTripper)
-			httpClient = &stdhttp.Client{Transport: tr}
-			closeTransport = tr.CloseIdleConnections
-		}
-		defer func() {
-			if closeTransport != nil {
-				closeTransport()
-			}
-		}()
+		// Use an HTTP/1.1 transport so WebSocket Dial works cleanly with HTTPS
+		// servers advertising HTTP/2 ALPN without h2 extended CONNECT incompatibilities.
+		tr := stdhttp.DefaultTransport.(*stdhttp.Transport).Clone()
+		tr.TLSClientConfig = tlsCfg
+		tr.ForceAttemptHTTP2 = false
+		tr.TLSNextProto = make(map[string]func(string, *tls.Conn) stdhttp.RoundTripper)
+		defer tr.CloseIdleConnections()
+		httpClient := &stdhttp.Client{Transport: tr}
 
 		dialOpts := &websocket.DialOptions{
 			HTTPClient:      httpClient,
@@ -643,7 +614,7 @@ func (m *httpManager) lWSConnect(s *moelua.State, args []moelua.Value) ([]moelua
 }
 
 func (m *httpManager) checkWSOwner(s *moelua.State, wsID int64) (*wsConn, error) {
-	_, actor, err := managerFromState(s)
+	actor, err := runtime.ActorFromState(s)
 	if err != nil {
 		return nil, err
 	}
@@ -682,7 +653,7 @@ func (m *httpManager) lWSRecv(s *moelua.State, args []moelua.Value) ([]moelua.Va
 		}
 		timeoutMs = t
 	}
-	_, actor, err := managerFromState(s)
+	actor, err := runtime.ActorFromState(s)
 	if err != nil {
 		return nil, err
 	}
@@ -933,7 +904,7 @@ func (m *httpManager) lWSCloseNow(s *moelua.State, args []moelua.Value) ([]moelu
 	if err != nil {
 		return nil, err
 	}
-	_, actor, err := managerFromState(s)
+	actor, err := runtime.ActorFromState(s)
 	if err != nil {
 		return nil, err
 	}

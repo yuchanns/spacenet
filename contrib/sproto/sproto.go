@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"math"
 	"strings"
 )
 
@@ -127,17 +126,23 @@ func readLenString(stream []byte) (string, int, error) {
 	return string(stream[4 : 4+int(sz)]), 4 + int(sz), nil
 }
 
-func importField(s *Schema, stream []byte) (Field, []byte, error) {
-	f := Field{Tag: -1, Type: -1, Key: -1}
+func readLenChunk(stream []byte, kind string) (body, rest []byte, err error) {
 	if len(stream) < 4 {
-		return f, nil, errors.New("sproto: truncated field")
+		return nil, nil, errors.New("sproto: truncated " + kind)
 	}
 	sz := uint64(binary.LittleEndian.Uint32(stream[0:4]))
 	if sz > uint64(len(stream)-4) {
-		return f, nil, errors.New("sproto: field overflow")
+		return nil, nil, errors.New("sproto: " + kind + " overflow")
 	}
-	body := stream[4 : 4+int(sz)]
-	rest := stream[4+int(sz):]
+	return stream[4 : 4+int(sz)], stream[4+int(sz):], nil
+}
+
+func importField(s *Schema, stream []byte) (Field, []byte, error) {
+	f := Field{Tag: -1, Type: -1, Key: -1}
+	body, rest, err := readLenChunk(stream, "field")
+	if err != nil {
+		return f, nil, err
+	}
 
 	fn, err := structFieldCount(body)
 	if err != nil {
@@ -211,15 +216,10 @@ func importField(s *Schema, stream []byte) (Field, []byte, error) {
 }
 
 func importType(s *Schema, t *Type, stream []byte) ([]byte, error) {
-	if len(stream) < 4 {
-		return nil, errors.New("sproto: truncated type")
+	body, rest, err := readLenChunk(stream, "type")
+	if err != nil {
+		return nil, err
 	}
-	sz := uint64(binary.LittleEndian.Uint32(stream[0:4]))
-	if sz > uint64(len(stream)-4) {
-		return nil, errors.New("sproto: type overflow")
-	}
-	body := stream[4 : 4+int(sz)]
-	rest := stream[4+int(sz):]
 
 	fn, err := structFieldCount(body)
 	if err != nil || fn <= 0 || fn > 2 {
@@ -277,15 +277,10 @@ func importType(s *Schema, t *Type, stream []byte) ([]byte, error) {
 }
 
 func importProtocol(s *Schema, p *Protocol, stream []byte) ([]byte, error) {
-	if len(stream) < 4 {
-		return nil, errors.New("sproto: truncated protocol")
+	body, rest, err := readLenChunk(stream, "protocol")
+	if err != nil {
+		return nil, err
 	}
-	sz := int(binary.LittleEndian.Uint32(stream[0:4]))
-	if 4+sz > len(stream) {
-		return nil, errors.New("sproto: protocol overflow")
-	}
-	body := stream[4 : 4+sz]
-	rest := stream[4+sz:]
 
 	fn, err := structFieldCount(body)
 	if err != nil {
@@ -634,9 +629,3 @@ func appendLenBytes(dst, payload []byte) []byte {
 func expandSign64(v uint32) int64 {
 	return int64(int32(v))
 }
-
-// unused import guards
-var (
-	_ = fmt.Sprintf
-	_ = math.Float64bits
-)

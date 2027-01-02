@@ -2,6 +2,7 @@ package sproto_test
 
 import (
 	"bytes"
+	"io/fs"
 	"strings"
 	"sync"
 	"testing"
@@ -22,6 +23,7 @@ func (b *syncBuf) Write(p []byte) (int, error) {
 	defer b.mu.Unlock()
 	return b.buf.Write(p)
 }
+
 func (b *syncBuf) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -38,6 +40,28 @@ func waitLog(t *testing.T, buf *syncBuf, substr string) {
 		time.Sleep(15 * time.Millisecond)
 	}
 	t.Fatalf("timeout waiting for %q\nlogs:\n%s", substr, buf.String())
+}
+
+func startSprotoNode(t *testing.T, startSvc string, fsys fs.FS, extra ...spacenet.Option) (*spacenet.Node, *syncBuf) {
+	t.Helper()
+	logs := &syncBuf{}
+	opts := []spacenet.Option{
+		spacenet.WithThreads(2),
+		spacenet.WithLogOutput(logs),
+		spacenet.WithContrib(sproto.New()),
+		spacenet.WithFS(fsys),
+		spacenet.WithStart(startSvc),
+	}
+	opts = append(opts, extra...)
+	node, err := spacenet.New(opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = node.Close() })
+	if err := node.Start(); err != nil {
+		t.Fatal(err)
+	}
+	return node, logs
 }
 
 func TestSprotoEncodeDecodeRPCAndEmptyResponse(t *testing.T) {
@@ -132,7 +156,7 @@ ping 2 {
 	assert(decoded.tags[2] == "mage")
 	assert(decoded.by_id[1].number == "111" and decoded.by_id[2].number == "222")
 
-	-- RPC host + attach (including empty response sentinel LightUDToken(0)!)
+	-- RPC host + attach (including empty response sentinel LightUDToken(0))
 	local host = sp:host("package")
 	local reqFn = host:attach(sp)
 
@@ -155,13 +179,6 @@ ping 2 {
 	local def = sp:default("Person")
 	assert(def.name == "" and def.id == 0 and def.active == false)
 
-	-- Chained __index lookup (object -> class -> base)
-	local base = { number = "999-000", type = 7 }
-	local cls = setmetatable({}, { __index = base })
-	local obj = setmetatable({}, { __index = cls })
-	local chainedDec = sp:decode("Phone", sp:encode("Phone", obj))
-	assert(chainedDec.number == "999-000" and chainedDec.type == 7, "chained __index failed")
-
 	-- Non-table nested struct and struct-array element must error, not silently omit
 	local okNested = pcall(function() sp:encode("Person", { name = "bad", phone = { 17 } }) end)
 	assert(not okNested, "expected error for scalar struct array element")
@@ -174,10 +191,8 @@ ping 2 {
 	assert(not okScalarStruct, "expected error for scalar nested struct")
 
 	-- Schema inline uint16 tag overflow must be rejected
-	local okTagOverflow = pcall(sprotoparser.parse, ".Bad { x 32768 : integer }")
-	assert(not okTagOverflow, "expected error for overflowing field tag 32768")
-	local okProtoOverflow = pcall(sprotoparser.parse, "badproto 32768 { response nil }")
-	assert(not okProtoOverflow, "expected error for overflowing protocol tag 32768")
+	assert(not pcall(sprotoparser.parse, ".Bad { x 32768 : integer }"), "expected error for overflowing field tag 32768")
+	assert(not pcall(sprotoparser.parse, "badproto 32768 { response nil }"), "expected error for overflowing protocol tag 32768")
 
 	spacenet.error("SPROTO_ALL_OK")
 	spacenet.exit()
@@ -185,21 +200,7 @@ end)
 `)},
 	}
 
-	logs := &syncBuf{}
-	node, err := spacenet.New(
-		spacenet.WithThreads(2),
-		spacenet.WithLogOutput(logs),
-		spacenet.WithContrib(sproto.New()),
-		spacenet.WithFS(customFS),
-		spacenet.WithStart("sp_test"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer node.Close()
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
+	_, logs := startSprotoNode(t, "sp_test", customFS)
 	waitLog(t, logs, "SPROTO_ALL_OK")
 }
 
@@ -284,29 +285,20 @@ echo 1 {
 	assert(recorded.big == 42 and recorded.strs[2] == "beta" and recorded.items[1].name == "sword", "__newindex did not intercept decode")
 
 	-- 4. Float-to-int64 overflow must error cleanly (both plain and decimal)
-	local okHuge = pcall(function() sp:encode("Payload", { big = 1e20 }) end)
-	assert(not okHuge, "1e20 must fail integer encode")
-	local okNegHuge = pcall(function() sp:encode("Payload", { big = -1e20 }) end)
-	assert(not okNegHuge, "-1e20 must fail integer encode")
-	local okDecOverflow = pcall(function() sp:encode("Payload", { dec = 1e20 }) end)
-	assert(not okDecOverflow, "1e20 must fail decimal encode")
+	assert(not pcall(function() sp:encode("Payload", { big = 1e20 }) end), "1e20 must fail integer encode")
+	assert(not pcall(function() sp:encode("Payload", { big = -1e20 }) end), "-1e20 must fail integer encode")
+	assert(not pcall(function() sp:encode("Payload", { dec = 1e20 }) end), "1e20 must fail decimal encode")
 
 	-- 5. ENCODE_MAXSIZE (16 MiB) enforced on encode, pack, and unpack
 	local huge = string.rep("A", 16 * 1024 * 1024 + 64)
-	local okHugeEnc = pcall(function() sp:encode("Payload", { blob = huge }) end)
-	assert(not okHugeEnc, "encode > 16 MiB must fail")
-	local okHugePack = pcall(sproto.pack, huge)
-	assert(not okHugePack, "pack > 16 MiB must fail")
-	-- 2 MiB + 16 zero bytes unpacks to > 16 MiB
+	assert(not pcall(function() sp:encode("Payload", { blob = huge }) end), "encode > 16 MiB must fail")
+	assert(not pcall(sproto.pack, huge), "pack > 16 MiB must fail")
 	local zeroBomb = string.rep("\0", 2 * 1024 * 1024 + 16)
-	local okHugeUnpack = pcall(sproto.unpack, zeroBomb)
-	assert(not okHugeUnpack, "unpack > 16 MiB must fail")
+	assert(not pcall(sproto.unpack, zeroBomb), "unpack > 16 MiB must fail")
 
 	-- 6. saveproto / loadproto reject non-integer slot indices
-	local okBadSave = pcall(core.saveproto, sp.__cobj, "notanint")
-	assert(not okBadSave, "saveproto non-int slot must fail")
-	local okBadLoad = pcall(core.loadproto, 1.5)
-	assert(not okBadLoad, "loadproto non-int slot must fail")
+	assert(not pcall(core.saveproto, sp.__cobj, "notanint"), "saveproto non-int slot must fail")
+	assert(not pcall(core.loadproto, 1.5), "loadproto non-int slot must fail")
 
 	spacenet.error("SPROTO_PARITY_OK")
 	spacenet.exit()
@@ -314,23 +306,8 @@ end)
 `)},
 	}
 
-	logs := &syncBuf{}
 	out := &syncBuf{}
-	node, err := spacenet.New(
-		spacenet.WithThreads(2),
-		spacenet.WithLogOutput(logs),
-		spacenet.WithOutput(out),
-		spacenet.WithContrib(sproto.New()),
-		spacenet.WithFS(customFS),
-		spacenet.WithStart("sp_parity"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer node.Close()
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
+	_, logs := startSprotoNode(t, "sp_parity", customFS, spacenet.WithOutput(out))
 	waitLog(t, logs, "SPROTO_PARITY_OK")
 	dumpOut := out.String()
 	for _, want := range []string{"=== 2 types ===", "Payload", "\tints (0) *integer", "=== 1 protocol ===", "echo (1) request:Payload response nil"} {
@@ -340,15 +317,9 @@ end)
 	}
 }
 
-// TestSprotoV02UpgradeParity verifies Section 3 & 4 requirements on MoeLua v0.2.0-alpha.3:
-// - 130-hop __index and __newindex proxy chains (exceeding removed 100-hop hand-written loop)
-// - __index / __newindex cycle detection and metamethod error propagation
-// - map encoding (vName before kName on reused map_entry) & missing key/value decode errors
-// - non-map *Struct(mainindex) missing main index decode error
-// - embedded NUL bytes and debug.upvalueid rejection
-func TestSprotoV02UpgradeParity(t *testing.T) {
+func TestSprotoProxyChainsErrorsAndCoercion(t *testing.T) {
 	customFS := fstest.MapFS{
-		"service/sp_v02.lua": &fstest.MapFile{Data: []byte(`
+		"service/sp_proxy_err.lua": &fstest.MapFile{Data: []byte(`
 local spacenet = require "spacenet"
 local sproto = require "sproto"
 local core = require "sproto.core"
@@ -356,126 +327,44 @@ local sprotoparser = require "sprotoparser"
 
 spacenet.start(function()
 	local binSchema = sprotoparser.parse [[
-.KV {
-	key 0 : string
-	value 1 : string
-}
-.Item {
-	id 0 : integer
-	name 1 : string
-}
 .Msg {
 	text 0 : string
-	kv 1 : *KV()
-	by_id 2 : *Item(id)
+	num 1 : integer
 }
 ]]
 	local sp = sproto.new(binSchema)
 	local tp = core.querytype(sp.__cobj, "Msg")
 
-	-- 1. 130-hop __index proxy chain (previously failed at hand-written 100-hop cap)
-	local leaf = { text = "deep\0nul\0payload" }
+	-- 1. 130-hop __index proxy chain (both embedded-NUL string and inherited integer field).
+	local leaf = { text = "deep\0nul\0payload", num = 7 }
 	local cur = leaf
 	for _ = 1, 130 do
 		cur = setmetatable({}, { __index = cur })
 	end
 	local encDeep = sp:encode("Msg", cur)
 	local decDeep = sp:decode("Msg", encDeep)
-	assert(decDeep.text == "deep\0nul\0payload", "130-hop __index or embedded NUL mismatch")
+	assert(decDeep.text == "deep\0nul\0payload" and decDeep.num == 7, "130-hop __index mismatch")
 
-	-- 2. 130-hop __newindex proxy chain on decode target
+	-- 2. 130-hop __newindex proxy chain on decode target.
 	local sinkLeaf = {}
 	local sinkCur = sinkLeaf
 	for _ = 1, 130 do
 		sinkCur = setmetatable({}, { __newindex = sinkCur })
 	end
 	local outTbl = core.decode(tp, encDeep, sinkCur)
-	assert(outTbl == sinkCur and sinkLeaf.text == "deep\0nul\0payload", "130-hop __newindex failed")
+	assert(outTbl == sinkCur and sinkLeaf.text == "deep\0nul\0payload" and sinkLeaf.num == 7, "130-hop __newindex failed")
 
-	-- 3. __index and __newindex cycles error cleanly
+	-- 3. __index and __newindex cycles error cleanly.
 	local idxLoop = {}
 	setmetatable(idxLoop, { __index = idxLoop })
-	local okIdxLoop = pcall(function() sp:encode("Msg", idxLoop) end)
-	assert(not okIdxLoop, "__index cycle must error")
+	assert(not pcall(function() sp:encode("Msg", idxLoop) end), "__index cycle must error")
 
 	local niLoop = {}
 	setmetatable(niLoop, { __newindex = niLoop })
-	local okNiLoop = pcall(function() core.decode(tp, encDeep, niLoop) end)
-	assert(not okNiLoop, "__newindex cycle must error")
+	assert(not pcall(function() core.decode(tp, encDeep, niLoop) end), "__newindex cycle must error")
 
-	-- 4. Metamethod error propagation during encode & decode
-	local errIdx = setmetatable({}, { __index = function() error("BOOM_INDEX") end })
-	local okErrIdx, msgErrIdx = pcall(function() sp:encode("Msg", errIdx) end)
-	assert(not okErrIdx and tostring(msgErrIdx):find("BOOM_INDEX", 1, true), "encode __index error not propagated")
-
-	local errNi = setmetatable({}, { __newindex = function() error("BOOM_NEWINDEX") end })
-	local okErrNi, msgErrNi = pcall(function() core.decode(tp, encDeep, errNi) end)
-	assert(not okErrNi and tostring(msgErrNi):find("BOOM_NEWINDEX", 1, true), "decode __newindex error not propagated")
-
-	-- 5. Map encode & decode round-trip + embedded NUL + missing key/value detection
-	local mapEnc = sp:encode("Msg", {
-		kv = { ["k\0a"] = "v\01", ["k\0b"] = "v\02" },
-		by_id = { [10] = { id = 10, name = "ten" }, [20] = { id = 20, name = "twenty" } },
-	})
-	local mapDec = sp:decode("Msg", mapEnc)
-	assert(mapDec.kv["k\0a"] == "v\01" and mapDec.kv["k\0b"] == "v\02", "map NUL round-trip failed")
-	assert(mapDec.by_id[10].name == "ten" and mapDec.by_id[20].name == "twenty", "mainindex round-trip failed")
-
-	-- Encode raw struct with missing key or value in map array, then decode as map -> must error
-	local rawSchema = sprotoparser.parse [[
-.KV {
-	key 0 : string
-	value 1 : string
-}
-.Item {
-	id 0 : integer
-	name 1 : string
-}
-.MsgRaw {
-	text 0 : string
-	kv 1 : *KV
-	by_id 2 : *Item
-}
-]]
-	local spRaw = sproto.new(rawSchema)
-	local badMapMissingKey = spRaw:encode("MsgRaw", { kv = { { key = "ok", value = "v1" }, { value = "orphan" } } })
-	local okMissingKey, errMissingKey = pcall(function() sp:decode("Msg", badMapMissingKey) end)
-	assert(not okMissingKey and tostring(errMissingKey):find("key field", 1, true), "missing map key must fail: " .. tostring(errMissingKey))
-
-	local badMapMissingVal = spRaw:encode("MsgRaw", { kv = { { key = "ok", value = "v1" }, { key = "orphan" } } })
-	local okMissingVal, errMissingVal = pcall(function() sp:decode("Msg", badMapMissingVal) end)
-	assert(not okMissingVal and tostring(errMissingVal):find("value field", 1, true), "missing map value must fail: " .. tostring(errMissingVal))
-
-	local badMainIdx = spRaw:encode("MsgRaw", { by_id = { { name = "no_id" } } })
-	local okMissingMain, errMissingMain = pcall(function() sp:decode("Msg", badMainIdx) end)
-	assert(not okMissingMain and tostring(errMissingMain):find("main index", 1, true), "missing mainindex must fail: " .. tostring(errMissingMain))
-
-	-- 6. debug.upvalueid must be rejected as sproto_type (not treated as LightUDToken(0))
-	local up = 1
-	local function f() return up end
-	local uvID = debug.upvalueid(f, 1)
-	local okUvEnc = pcall(core.encode, uvID, nil)
-	assert(not okUvEnc, "sproto.encode must reject debug.upvalueid")
-	local okUvDec = pcall(core.decode, uvID, "")
-	assert(not okUvDec, "sproto.decode must reject debug.upvalueid")
-
-	-- 7. Batch __pairs iteration under GC pressure (constant temp roots, no leaks)
-	local batch = setmetatable({}, {
-		__pairs = function()
-			local i = 0
-			return function()
-				i = i + 1
-				if i > 200 then return nil end
-				if i % 50 == 0 then collectgarbage("step", 1) end
-				return "key_" .. i, "val_" .. i
-			end
-		end,
-	})
-	local batchDec = sp:decode("Msg", sp:encode("Msg", { kv = batch }))
-	assert(batchDec.kv["key_1"] == "val_1" and batchDec.kv["key_200"] == "val_200")
-
-	-- 8. Decode error passthrough (preserve thrown table identity and raw string without
-	--    "decode error: " prefix, while keeping binary wire format errors prefixed).
+	-- 4. Metamethod error propagation preserves raw strings and thrown table identity,
+	--    while binary wire format errors remain prefixed with "decode error:".
 	local sp2 = sproto.parse [[
 		.T {
 			a 0 : *integer
@@ -486,25 +375,31 @@ spacenet.start(function()
 	]]
 	local marker = {}
 	local wire = sp2:encode("T", { a = { 7 } })
-	local okTblDec, whyTblDec = pcall(sp2.decode, sp2, "T", wire, setmetatable({}, {
-		__newindex = function() error(marker, 0) end,
-	}))
-	assert(not okTblDec and rawequal(whyTblDec, marker), "decode must preserve thrown table identity")
 
-	local okStrDec, whyStrDec = pcall(sp2.decode, sp2, "T", wire, setmetatable({}, {
-		__newindex = function() error("WRITE", 0) end,
+	local okStrEnc, whyStrEnc = pcall(sp2.encode, sp2, "T", setmetatable({}, {
+		__index = function() error("READ_ERR", 0) end,
 	}))
-	assert(not okStrDec and whyStrDec == "WRITE", "decode must not prefix Lua string error, got: " .. tostring(whyStrDec))
+	assert(not okStrEnc and whyStrEnc == "READ_ERR", "encode must preserve Lua string error, got: " .. tostring(whyStrEnc))
 
 	local okTblEnc, whyTblEnc = pcall(sp2.encode, sp2, "T", setmetatable({}, {
 		__index = function() error(marker, 0) end,
 	}))
 	assert(not okTblEnc and rawequal(whyTblEnc, marker), "encode must preserve thrown table identity")
 
+	local okStrDec, whyStrDec = pcall(sp2.decode, sp2, "T", wire, setmetatable({}, {
+		__newindex = function() error("WRITE_ERR", 0) end,
+	}))
+	assert(not okStrDec and whyStrDec == "WRITE_ERR", "decode must not prefix Lua string error, got: " .. tostring(whyStrDec))
+
+	local okTblDec, whyTblDec = pcall(sp2.decode, sp2, "T", wire, setmetatable({}, {
+		__newindex = function() error(marker, 0) end,
+	}))
+	assert(not okTblDec and rawequal(whyTblDec, marker), "decode must preserve thrown table identity")
+
 	local okTrunc, whyTrunc = pcall(sp2.decode, sp2, "T", "\x01")
 	assert(not okTrunc and tostring(whyTrunc):find("decode error:", 1, true), "truncated wire should still report decode error: " .. tostring(whyTrunc))
 
-	-- 9. Normal array __pairs invocation + lua_tonumber semantics for double / integer(n).
+	-- 5. Normal array __pairs invocation + lua_tonumber semantics for double / integer(n).
 	local okPairsErr, whyPairsErr = pcall(sp2.encode, sp2, "T", {
 		a = setmetatable({ 5 }, { __pairs = function() error("PAIRS-CALLED", 0) end }),
 	})
@@ -524,13 +419,182 @@ spacenet.start(function()
 	assert(bBad.b[1] == 0.0, "non-number *double element should default to 0.0")
 	local coerced = sp2:decode("T", sp2:encode("T", { a = { "010" }, d = "0.5", c = "3.125", b = { "1.125" } }))
 	assert(coerced.a[1] == 10 and coerced.d == 0.5 and coerced.c == 3.13 and coerced.b[1] == 1.125)
-	-- Plain integer remains strict and decimal overflow still errors.
-	assert(not pcall(sp2.encode, sp2, "T", { a = { "bad" } }), "plain integer must still reject non-integer")
-	assert(not pcall(sp2.encode, sp2, "T", { c = 1e20 }), "decimal overflow must still error")
+	assert(not pcall(sp2.encode, sp2, "T", { a = { "bad" } }), "plain integer must reject non-integer")
 
-	-- 10. Normal array __pairs retains first 3 return values (dropping 4th) until
-	--     next array or end of enclosing struct encoding, then releases for GC;
-	--     non-table without __pairs is rejected; readBuf rejects oversized lengths.
+	spacenet.error("SPROTO_PROXY_ERR_OK")
+	spacenet.exit()
+end)
+`)},
+	}
+
+	_, logs := startSprotoNode(t, "sp_proxy_err", customFS)
+	waitLog(t, logs, "SPROTO_PROXY_ERR_OK")
+}
+
+func TestSprotoMapsKeyedArraysAndLookupValidation(t *testing.T) {
+	customFS := fstest.MapFS{
+		"service/sp_maps_lookup.lua": &fstest.MapFile{Data: []byte(`
+local spacenet = require "spacenet"
+local sproto = require "sproto"
+local core = require "sproto.core"
+local sprotoparser = require "sprotoparser"
+
+spacenet.start(function()
+	local sp = sproto.new(sprotoparser.parse [[
+.KV {
+	key 0 : string
+	value 1 : string
+}
+.Item {
+	id 0 : integer
+	name 1 : string
+}
+.Msg {
+	text 0 : string
+	kv 1 : *KV()
+	by_id 2 : *Item(id)
+}
+]])
+
+	-- 1. Map and mainindex round-trip with embedded NUL bytes + missing key/value/mainindex decode errors.
+	local mapEnc = sp:encode("Msg", {
+		kv = { ["k\0a"] = "v\01", ["k\0b"] = "v\02" },
+		by_id = { [10] = { id = 10, name = "ten" }, [20] = { id = 20, name = "twenty" } },
+	})
+	local mapDec = sp:decode("Msg", mapEnc)
+	assert(mapDec.kv["k\0a"] == "v\01" and mapDec.kv["k\0b"] == "v\02", "map NUL round-trip failed")
+	assert(mapDec.by_id[10].name == "ten" and mapDec.by_id[20].name == "twenty", "mainindex round-trip failed")
+
+	local spRaw = sproto.new(sprotoparser.parse [[
+.KV {
+	key 0 : string
+	value 1 : string
+}
+.Item {
+	id 0 : integer
+	name 1 : string
+}
+.MsgRaw {
+	text 0 : string
+	kv 1 : *KV
+	by_id 2 : *Item
+}
+]])
+	local badMapMissingKey = spRaw:encode("MsgRaw", { kv = { { key = "ok", value = "v1" }, { value = "orphan" } } })
+	local okMissingKey, errMissingKey = pcall(function() sp:decode("Msg", badMapMissingKey) end)
+	assert(not okMissingKey and tostring(errMissingKey):find("key field", 1, true), "missing map key must fail: " .. tostring(errMissingKey))
+
+	local badMapMissingVal = spRaw:encode("MsgRaw", { kv = { { key = "ok", value = "v1" }, { key = "orphan" } } })
+	local okMissingVal, errMissingVal = pcall(function() sp:decode("Msg", badMapMissingVal) end)
+	assert(not okMissingVal and tostring(errMissingVal):find("value field", 1, true), "missing map value must fail: " .. tostring(errMissingVal))
+
+	local badMainIdx = spRaw:encode("MsgRaw", { by_id = { { name = "no_id" } } })
+	local okMissingMain, errMissingMain = pcall(function() sp:decode("Msg", badMainIdx) end)
+	assert(not okMissingMain and tostring(errMissingMain):find("main index", 1, true), "missing mainindex must fail: " .. tostring(errMissingMain))
+
+	-- 2. debug.upvalueid rejected as sproto_type.
+	local up = 1
+	local uvID = debug.upvalueid(function() return up end, 1)
+	assert(not pcall(core.encode, uvID, nil), "sproto.encode must reject debug.upvalueid")
+	assert(not pcall(core.decode, uvID, ""), "sproto.decode must reject debug.upvalueid")
+
+	-- 3. Batch __pairs iteration under GC pressure.
+	local batch = setmetatable({}, {
+		__pairs = function()
+			local i = 0
+			return function()
+				i = i + 1
+				if i > 200 then return nil end
+				if i % 50 == 0 then collectgarbage("step", 1) end
+				return "key_" .. i, "val_" .. i
+			end
+		end,
+	})
+	local batchDec = sp:decode("Msg", sp:encode("Msg", { kv = batch }))
+	assert(batchDec.kv["key_1"] == "val_1" and batchDec.kv["key_200"] == "val_200")
+
+	-- 4. C-string NUL truncation in querytype/protocol and non-table __index struct proxies.
+	local spSchema = sproto.parse [[
+		.Record { data 0 : string }
+		.Bag { a 0 : Record b 1 : *Record }
+		.Item { k 0 : integer v 1 : integer }
+		.K { a 0 : *Item(k) }
+		notify 17 { request Record }
+	]]
+	for _, tc in ipairs { { "", true }, { "\0tail", true }, { "tail", false } } do
+		local rec = "Record" .. tc[1]
+		local op = "notify" .. tc[1]
+		assert(spSchema:exist_type(rec) == tc[2], "exist_type failed for " .. rec)
+		assert(spSchema:exist_proto(op) == tc[2], "exist_proto failed for " .. op)
+		local ok, w = pcall(spSchema.encode, spSchema, rec, { data = "a\0b" })
+		assert(ok == tc[2], "encode schema suffix failed for " .. rec)
+		if ok then
+			assert(spSchema:decode("Record", w).data == "a\0b", "binary string payload corrupted")
+		end
+	end
+
+	for _, value in ipairs { "hi", function() end, 123 } do
+		local saved = debug.getmetatable(value)
+		debug.setmetatable(value, { __index = { data = "hello", k = 1, v = 35 } })
+		local ok1, a = pcall(spSchema.encode, spSchema, "Record", value)
+		local ok2, b = pcall(spSchema.encode, spSchema, "Bag", { a = value, b = { value } })
+		local ok3, c = pcall(spSchema.encode, spSchema, "K", { a = { value } })
+		debug.setmetatable(value, saved)
+		assert(ok1 and spSchema:decode("Record", a).data == "hello", "top-level proxy encode failed")
+		assert(ok2 and spSchema:decode("Bag", b).a.data == "hello", "nested struct proxy encode failed")
+		assert(ok3 and spSchema:decode("K", c).a[1].v == 35, "keyed array proxy encode failed")
+	end
+
+	local rawtype = core.querytype(spSchema.__cobj, "Record")
+	local marker = {}
+	local function throwMarker() error(marker, 0) end
+	local function trial(label, value, withIndex)
+		local saved = debug.getmetatable(value)
+		if withIndex then
+			debug.setmetatable(value, { __index = throwMarker })
+		end
+		local ok1, err1 = pcall(core.encode, rawtype, value)
+		local ok2, err2 = pcall(spSchema.encode, spSchema, "Bag", { a = value })
+		local ok3, err3 = pcall(spSchema.encode, spSchema, "K", { a = { value } })
+		if withIndex then
+			debug.setmetatable(value, saved)
+		end
+		assert(not ok1 and not ok2 and not ok3, label .. " expected all 3 encodes to error")
+		if withIndex then
+			assert(rawequal(marker, err1) and rawequal(marker, err2) and rawequal(marker, err3),
+				label .. " must propagate original __index error object")
+		else
+			assert(not rawequal(marker, err1) and not rawequal(marker, err2) and not rawequal(marker, err3),
+				label .. " without metatable must raise standard index error")
+		end
+	end
+	trial("table", {}, true)
+	trial("func", function() end, true)
+	trial("thread", coroutine.create(function() end), true)
+	trial("int", 17, true)
+	trial("bare", 17, false)
+
+	spacenet.error("SPROTO_MAPS_LOOKUP_OK")
+	spacenet.exit()
+end)
+`)},
+	}
+
+	_, logs := startSprotoNode(t, "sp_maps_lookup", customFS)
+	waitLog(t, logs, "SPROTO_MAPS_LOOKUP_OK")
+}
+
+func TestSprotoGCRetentionAndBufferGrowth(t *testing.T) {
+	customFS := fstest.MapFS{
+		"service/sp_gc_growth.lua": &fstest.MapFile{Data: []byte(`
+local spacenet = require "spacenet"
+local sproto = require "sproto"
+local core = require "sproto.core"
+
+spacenet.start(function()
+	-- 1. Normal array __pairs retains first 3 return values (dropping 4th) until
+	--    next array or end of enclosing struct encoding; non-table without __pairs
+	--    is rejected; pack/decode reject oversized lightuserdata lengths.
 	local sp3 = sproto.parse [[
 		.S {
 			a 0 : *integer
@@ -584,10 +648,8 @@ spacenet.start(function()
 		collectgarbage("collect")
 		assert(weak[1] == nil, "__pairs state leaked after encode")
 	end
-	-- Normal array without __pairs rejects non-table values (matching lsproto.c:244).
 	assert(not pcall(sp3.encode, sp3, "S", { a = 123 }), "normal array must reject non-table")
 
-	-- sproto.pack/unpack/decode reject oversized declared lightuserdata lengths.
 	local snCore = require "spacenet.core"
 	local pWire = sp3:encode("S", { k = 17 })
 	local tok, tokLen = snCore.pack(pWire)
@@ -595,8 +657,7 @@ spacenet.start(function()
 	assert(not pcall(sp3.decode, sp3, "S", tok, tokLen + 1), "sproto.decode must reject oversized length")
 	snCore.trash(tok, tokLen)
 
-	-- 11. Multi-array, nil-array, raise, map, keyed-array, and nested struct GC slot lifetimes
-	--     matching lsproto.c:213-275.
+	-- 2. Multi-array, nil-array, raise, map (M), keyed-array (I), and nested struct (O) GC slot lifetimes.
 	local spMulti = sproto.parse [[
 		.KV { k 0 : integer v 1 : integer }
 		.A { a 0 : *integer b 1 : *integer k 2 : integer }
@@ -680,7 +741,7 @@ spacenet.start(function()
 		assert(ok and timed == 23 and mid == 7 and k == 7 and after == 0 and m == 0)
 	end
 
-	-- 12. decode array slot retention (lsproto.c:483-499) and encode 2050-byte 1.5x growth/retry.
+	-- 3. Decode array slot retention and encode 2050-byte 1.5x buffer growth/retry.
 	local spCodec = sproto.parse [[
 		.A { a 0 : *integer k 1 : integer b 2 : *integer z 3 : integer }
 		.S { x 0 : string pass 1 : integer }
@@ -705,7 +766,6 @@ spacenet.start(function()
 			"unexpected decode array retention: " .. table.concat(log, ",") .. " mask=" .. tostring(mask()))
 	end
 	do
-		-- Use a fresh sproto.core instance via package.preload so buffer capacity starts at 2050.
 		local freshCore = package.preload["sproto.core"]()
 		local spFresh = sproto.parse [[ .S { x 0 : string pass 1 : integer } ]]
 		local tp = freshCore.querytype(spFresh.__cobj, "S")
@@ -730,8 +790,7 @@ spacenet.start(function()
 		checkGrowth(8192, 1, 8202)
 	end
 
-	-- 13. Short-return __pairs (1, 2, or 3 returns) pad omitted state/ctrl with nil
-	--     for both *KV() maps and *KV(k) keyed struct arrays.
+	-- 4. Short-return __pairs (1, 2, or 3 returns) pad omitted state/ctrl with nil for *KV() and *KV(k).
 	do
 		local spFew = sproto.parse [[
 			.KV { k 0 : integer v 1 : integer }
@@ -762,13 +821,12 @@ spacenet.start(function()
 				local dec = spFew:decode(typ, raw)
 				local got = typ == "M" and dec.a[1] or (dec.a[1] and dec.a[1].v)
 				assert(a == "nil=nil" and b == "nil=nil" and #raw == 18 and got == 73,
-					string.format("few %s/%d: got (%s,%s,#=%d,v=%s)", typ, count, tostring(a), tostring(b), #raw, tostring(got)))
+					string.format("short-pairs %s/%d: got (%s,%s,#=%d,v=%s)", typ, count, tostring(a), tostring(b), #raw, tostring(got)))
 			end
 		end
 	end
 
-	-- 14. Struct-scoped map_entry GC retention on encode (*KV() vs *KV(k), absent/empty/nested)
-	--     and decode (weak-value target arrays across present/empty/none/strong).
+	-- 5. Struct-scoped map_entry GC retention on encode (*KV() vs *KV(k)) and decode.
 	do
 		local spEntry = sproto.parse [[
 			.V { x 0 : integer }
@@ -868,7 +926,7 @@ spacenet.start(function()
 		checkDecodeEntry("I", "strong",  "a:0,p:1,b:1,q:3", 3)
 	end
 
-	-- 15. sproto map/keyed encode 0-3 byte remaining retry boundary (sproto.c:862).
+	-- 6. Map/keyed/array encode 0-3 byte remaining buffer retry boundary.
 	do
 		local spEdge = sproto.parse [[
 			.KV { k 0 : integer v 1 : string }
@@ -905,7 +963,6 @@ spacenet.start(function()
 					string.format("edge %s/%d/%s: got look=%d step=%d pass=%d len=%d", name, n, how, look, step, dec.pass, #wire))
 			end
 			runOnce(wantLook, wantStep)
-			-- Second encode on same expanded closure fits in 1 pass.
 			runOnce(1, how == "iterator" and 2 or 0)
 		end
 		checkEdge("M", 2022, "plain",    1, 0, 2046)
@@ -918,8 +975,8 @@ spacenet.start(function()
 		checkEdge("M", 2027, "plain",    2, 0, 2051)
 	end
 
-	-- 16. Keyed struct arrays (*KV(k)) stop immediately on key-only or (key, nil)
-	--     iterator returns and retain that last key until the enclosing struct finishes.
+	-- 7. Keyed struct arrays (*KV(k)) stop on key-only or (key, nil) iterator returns
+	--    and retain that last key until the enclosing struct finishes.
 	do
 		local spKeyStop = sproto.parse [[
 			.KV { k 0 : integer v 1 : integer }
@@ -944,7 +1001,7 @@ spacenet.start(function()
 			local r = spKeyStop:decode("I", w)
 			if how == "one" or how == "nil" then
 				assert(n == 2 and r.pass == 2 and r.a[1].v == 22 and r.a[2] == nil and #w == 20,
-					string.format("short5 %s: n=%d pass=%s #=%d", how, n, tostring(r.pass), #w))
+					string.format("keystop %s: n=%d pass=%s #=%d", how, n, tostring(r.pass), #w))
 			elseif how == "full" then
 				assert(n == 3 and r.pass == 3 and r.a[1].v == 22 and r.a[2].v == 23 and #w == 30)
 			else
@@ -981,93 +1038,16 @@ spacenet.start(function()
 			local wantPass = (how == "onlykey" or how == "nilvalue") and 1 or 0
 			local wantN = how == "full" and 3 or 2
 			assert(n == wantN and r.pass == wantPass and watch() == 0,
-				string.format("key5 %s: n=%d pass=%s end=%d", how, n, tostring(r.pass), watch()))
+				string.format("keyret %s: n=%d pass=%s end=%d", how, n, tostring(r.pass), watch()))
 		end
 	end
 
-	-- 17. R7: C-string NUL truncation in querytype/protocol and non-table __index struct proxies (schema6)
-	do
-		local spSchema = sproto.parse [[
-			.Record { data 0 : string }
-			.Bag { a 0 : Record b 1 : *Record }
-			.Item { k 0 : integer v 1 : integer }
-			.K { a 0 : *Item(k) }
-			notify 17 { request Record }
-		]]
-		for _, tc in ipairs { { "", true }, { "\0tail", true }, { "tail", false } } do
-			local rec = "Record" .. tc[1]
-			local op = "notify" .. tc[1]
-			assert(spSchema:exist_type(rec) == tc[2], "exist_type failed for " .. rec)
-			assert(spSchema:exist_proto(op) == tc[2], "exist_proto failed for " .. op)
-			local ok, w = pcall(spSchema.encode, spSchema, rec, { data = "a\0b" })
-			assert(ok == tc[2], "encode schema suffix failed for " .. rec)
-			if ok then
-				assert(spSchema:decode("Record", w).data == "a\0b", "binary string payload corrupted")
-			end
-		end
-
-		for _, value in ipairs { "hi", function() end, 123 } do
-			local saved = debug.getmetatable(value)
-			debug.setmetatable(value, { __index = { data = "hello", k = 1, v = 35 } })
-			local ok1, a = pcall(spSchema.encode, spSchema, "Record", value)
-			local ok2, b = pcall(spSchema.encode, spSchema, "Bag", { a = value, b = { value } })
-			local ok3, c = pcall(spSchema.encode, spSchema, "K", { a = { value } })
-			debug.setmetatable(value, saved)
-			assert(ok1 and spSchema:decode("Record", a).data == "hello", "top-level proxy encode failed")
-			assert(ok2 and spSchema:decode("Bag", b).a.data == "hello", "nested struct proxy encode failed")
-			assert(ok3 and spSchema:decode("K", c).a[1].v == 35, "keyed array proxy encode failed")
-		end
-
-		local rawtype = core.querytype(spSchema.__cobj, "Record")
-		local marker = {}
-		local function throwMarker() error(marker, 0) end
-		local function trial(label, value, withIndex)
-			local saved = debug.getmetatable(value)
-			if withIndex then
-				debug.setmetatable(value, { __index = throwMarker })
-			end
-			local ok1, err1 = pcall(core.encode, rawtype, value)
-			local ok2, err2 = pcall(spSchema.encode, spSchema, "Bag", { a = value })
-			local ok3, err3 = pcall(spSchema.encode, spSchema, "K", { a = { value } })
-			if withIndex then
-				debug.setmetatable(value, saved)
-			end
-			assert(not ok1 and not ok2 and not ok3, label .. " expected all 3 encodes to error")
-			if withIndex then
-				assert(rawequal(marker, err1) and rawequal(marker, err2) and rawequal(marker, err3),
-					label .. " must propagate original __index error object")
-			else
-				assert(not rawequal(marker, err1) and not rawequal(marker, err2) and not rawequal(marker, err3),
-					label .. " without metatable must raise standard index error")
-			end
-		end
-		trial("table", {}, true)
-		trial("func", function() end, true)
-		trial("thread", coroutine.create(function() end), true)
-		trial("int", 17, true)
-		trial("bare", 17, false)
-	end
-
-	spacenet.error("SPROTO_V02_OK")
+	spacenet.error("SPROTO_GC_GROWTH_OK")
 	spacenet.exit()
 end)
 `)},
 	}
 
-	logs := &syncBuf{}
-	node, err := spacenet.New(
-		spacenet.WithThreads(2),
-		spacenet.WithLogOutput(logs),
-		spacenet.WithContrib(sproto.New()),
-		spacenet.WithFS(customFS),
-		spacenet.WithStart("sp_v02"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer node.Close()
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
-	waitLog(t, logs, "SPROTO_V02_OK")
+	_, logs := startSprotoNode(t, "sp_gc_growth", customFS)
+	waitLog(t, logs, "SPROTO_GC_GROWTH_OK")
 }

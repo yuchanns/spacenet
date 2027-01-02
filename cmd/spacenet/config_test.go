@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -15,6 +16,48 @@ import (
 
 	"github.com/yuchanns/spacenet"
 )
+
+func runLoadedConfigNode(t *testing.T, label string, cfgText string, fsys fs.FS, inspect func(*spacenet.Node), extra ...spacenet.Option) string {
+	t.Helper()
+	cfgPath := filepath.Join(t.TempDir(), label+".conf")
+	if err := os.WriteFile(cfgPath, []byte(cfgText), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	opts, err := loadConfigFile(cfgPath)
+	if err != nil {
+		t.Fatalf("%s loadConfigFile: %v", label, err)
+	}
+	logs := &syncBuf{}
+	opts = append(opts,
+		spacenet.WithDisableOSFS(),
+		spacenet.WithOutput(logs),
+		spacenet.WithLogOutput(logs),
+		spacenet.WithFS(fsys),
+	)
+	opts = append(opts, extra...)
+	node, err := spacenet.New(opts...)
+	if err != nil {
+		t.Fatalf("%s New: %v", label, err)
+	}
+	if inspect != nil {
+		inspect(node)
+	}
+	if err := node.Start(); err != nil {
+		_ = node.Close()
+		t.Fatalf("%s Start: %v", label, err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	err = node.Wait(ctx)
+	cancel()
+	if err != nil {
+		_ = node.Close()
+		t.Fatalf("%s Wait: %v\nlogs:\n%s", label, err, logs.String())
+	}
+	if err := node.Close(); err != nil {
+		t.Fatalf("%s Close: %v", label, err)
+	}
+	return logs.String()
+}
 
 func TestParseConfigFileIncludeAndEnv(t *testing.T) {
 	t.Setenv("SPACENET_TEST_HOST", "127.0.0.1")
@@ -94,24 +137,13 @@ custom_key = "custom_val"
 }
 
 func TestLoadConfigFileNULTruncatedLuaLoaderBootsService(t *testing.T) {
-	dir := t.TempDir()
-	cfgPath := filepath.Join(dir, "launch_nul.conf")
 	cfg := `
 thread = 2
 harbor = 0
 bootstrap = "snlua boot_nul"
 lualoader = "./lualib/loader.lua\0suffix"
 `
-	if err := os.WriteFile(cfgPath, []byte(cfg), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	opts, err := loadConfigFile(cfgPath)
-	if err != nil {
-		t.Fatalf("loadConfigFile failed: %v", err)
-	}
-	logs := &syncBuf{}
-	fs := fstest.MapFS{
+	fsys := fstest.MapFS{
 		"service/boot_nul.lua": {Data: []byte(`
 local core = require "spacenet.core"
 assert(core.command("GETENV", "lualoader") == "./lualib/loader.lua")
@@ -119,42 +151,14 @@ core.error("CLI_LOADER_NUL_OK")
 core.command("ABORT")
 `)},
 	}
-	opts = append(opts,
-		spacenet.WithDisableOSFS(),
-		spacenet.WithOutput(logs),
-		spacenet.WithLogOutput(logs),
-		spacenet.WithFS(fs),
-	)
-	node, err := spacenet.New(opts...)
-	if err != nil {
-		t.Fatalf("New failed: %v", err)
-	}
-	if err := node.Start(); err != nil {
-		node.Close()
-		t.Fatalf("Start failed: %v", err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := node.Wait(ctx); err != nil {
-		node.Close()
-		t.Fatalf("Wait failed: %v\nlogs:\n%s", err, logs.String())
-	}
-	if err := node.Close(); err != nil {
-		t.Fatalf("Close failed: %v", err)
-	}
-	out := logs.String()
+	out := runLoadedConfigNode(t, "launch_nul", cfg, fsys, nil)
 	if !strings.Contains(out, "CLI_LOADER_NUL_OK") || strings.Contains(out, "Can't load") {
 		t.Fatalf("unexpected CLI boot output:\n%s", out)
 	}
 }
 
-func TestLoadConfigFileNumberFormatAndPreloadSemantics(t *testing.T) {
-	dir := t.TempDir()
-
-	// 1. Numeric config values preserve Lua lua_tostring formatting via State.FormatValue
-	//    so GETENV + intcommand retain float type, exponent, and negative zero sign.
-	numCfgPath := filepath.Join(dir, "num.conf")
-	numCfg := `
+func TestLoadConfigFileNumberFormat(t *testing.T) {
+	cfg := `
 thread = 2
 harbor = 0
 bootstrap = "snlua check_num"
@@ -166,15 +170,7 @@ exact = 1.2345678901234567
 ratio = 1.5
 count = 42
 `
-	if err := os.WriteFile(numCfgPath, []byte(numCfg), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	opts, err := loadConfigFile(numCfgPath)
-	if err != nil {
-		t.Fatalf("loadConfigFile(num.conf): %v", err)
-	}
-	logs := &syncBuf{}
-	fs := fstest.MapFS{
+	fsys := fstest.MapFS{
 		"service/check_num.lua": {Data: []byte(`
 local core = require "spacenet.core"
 local cases = {
@@ -198,86 +194,49 @@ core.error("CLI_NUM_OK")
 core.command("ABORT")
 `)},
 	}
-	opts = append(opts, spacenet.WithDisableOSFS(), spacenet.WithOutput(logs), spacenet.WithLogOutput(logs), spacenet.WithFS(fs))
-	node, err := spacenet.New(opts...)
-	if err != nil {
-		t.Fatal(err)
+	out := runLoadedConfigNode(t, "num", cfg, fsys, nil)
+	if !strings.Contains(out, "CLI_NUM_OK") {
+		t.Fatalf("missing CLI_NUM_OK:\n%s", out)
 	}
-	if err := node.Start(); err != nil {
-		node.Close()
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	if err := node.Wait(ctx); err != nil {
-		cancel()
-		node.Close()
-		t.Fatalf("Wait(num.conf): %v\n%s", err, logs.String())
-	}
-	cancel()
-	if err := node.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(logs.String(), "CLI_NUM_OK") {
-		t.Fatalf("missing CLI_NUM_OK:\n%s", logs.String())
-	}
+}
 
-	// 2. Explicit empty / NUL-prefixed preload sets LUA_PRELOAD = "" (standard loader fails
-	//    on empty path instead of silently skipping preload); valid preload with NUL suffix runs.
+func TestLoadConfigFilePreloadSemantics(t *testing.T) {
 	preloadCases := []struct {
-		name      string
-		line      string
-		wantOK    bool
-		wantPre   bool
-		wantError string
+		name    string
+		line    string
+		wantOK  bool
+		wantPre bool
 	}{
-		{name: "empty", line: `preload = ""`, wantOK: false, wantError: "loader.lua:43: cannot open :"},
-		{name: "nul", line: `preload = "\0suffix"`, wantOK: false, wantError: "loader.lua:43: cannot open :"},
-		{name: "tail", line: `preload = "pre8.lua\0suffix"`, wantOK: true, wantPre: true},
+		{name: "unset", line: "", wantOK: true, wantPre: false},
+		{name: "empty", line: `preload = ""`, wantOK: false},
+		{name: "nul_prefix", line: `preload = "\0suffix"`, wantOK: false},
+		{name: "nul_tail", line: `preload = "preload_mod.lua\0suffix"`, wantOK: true, wantPre: true},
 	}
 	for _, tc := range preloadCases {
-		pPath := filepath.Join(dir, "pre_"+tc.name+".conf")
-		pCfg := "thread = 2\nharbor = 0\nbootstrap = \"snlua svc_pre\"\n" + tc.line + "\n"
-		if err := os.WriteFile(pPath, []byte(pCfg), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		popts, err := loadConfigFile(pPath)
-		if err != nil {
-			t.Fatalf("%s loadConfigFile: %v", tc.name, err)
-		}
-		plogs := &syncBuf{}
-		pfs := fstest.MapFS{
-			"pre8.lua": {Data: []byte(`local core = require "spacenet.core"; core.error("PRE8_LOADED")`)},
-			"service/svc_pre.lua": {Data: []byte(`
+		t.Run(tc.name, func(t *testing.T) {
+			pCfg := "thread = 2\nharbor = 0\nbootstrap = \"snlua svc_pre\"\n" + tc.line + "\n"
+			pfs := fstest.MapFS{
+				"preload_mod.lua": {Data: []byte(`local core = require "spacenet.core"; core.error("PRELOAD_MOD_LOADED")`)},
+				"service/svc_pre.lua": {Data: []byte(`
 local core = require "spacenet.core"
 core.error("SVC_PRE_RAN")
 core.command("ABORT")
 `)},
-		}
-		popts = append(popts, spacenet.WithDisableOSFS(), spacenet.WithOutput(plogs), spacenet.WithLogOutput(plogs), spacenet.WithFS(pfs))
-		pn, err := spacenet.New(popts...)
-		if err != nil {
-			t.Fatalf("%s New: %v", tc.name, err)
-		}
-		if err := pn.Start(); err != nil {
-			pn.Close()
-			t.Fatalf("%s Start: %v", tc.name, err)
-		}
-		pctx, pcancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = pn.Wait(pctx)
-		pcancel()
-		if err := pn.Close(); err != nil {
-			t.Fatalf("%s Close: %v", tc.name, err)
-		}
-		out := plogs.String()
-		if tc.wantOK {
-			if !strings.Contains(out, "SVC_PRE_RAN") || (tc.wantPre && !strings.Contains(out, "PRE8_LOADED")) {
-				t.Fatalf("%s expected preload+service to run:\n%s", tc.name, out)
 			}
-		} else {
-			if strings.Contains(out, "SVC_PRE_RAN") || !strings.Contains(out, tc.wantError) {
-				t.Fatalf("%s expected loader failure %q without running service:\n%s", tc.name, tc.wantError, out)
+			out := runLoadedConfigNode(t, "pre_"+tc.name, pCfg, pfs, nil)
+			if tc.wantOK {
+				if !strings.Contains(out, "SVC_PRE_RAN") {
+					t.Fatalf("expected service to run:\n%s", out)
+				}
+				if gotPre := strings.Contains(out, "PRELOAD_MOD_LOADED"); gotPre != tc.wantPre {
+					t.Fatalf("preload loaded = %v, want %v:\n%s", gotPre, tc.wantPre, out)
+				}
+			} else {
+				if strings.Contains(out, "SVC_PRE_RAN") || !strings.Contains(out, "loader.lua:") || !strings.Contains(out, "cannot open :") {
+					t.Fatalf("expected loader.lua empty-preload open failure without running service:\n%s", out)
+				}
 			}
-		}
+		})
 	}
 }
 
@@ -285,7 +244,6 @@ func TestLoadConfigFileThreadAndHarborOptIntAndCLIOverride(t *testing.T) {
 	prevProcs := stdruntime.GOMAXPROCS(6)
 	defer stdruntime.GOMAXPROCS(prevProcs)
 
-	dir := t.TempDir()
 	cases := []struct {
 		name           string
 		threadExpr     string
@@ -312,21 +270,10 @@ func TestLoadConfigFileThreadAndHarborOptIntAndCLIOverride(t *testing.T) {
 	}
 
 	for _, tc := range cases {
-		cfgPath := filepath.Join(dir, "cfg_"+tc.name+".conf")
-		cfgText := fmt.Sprintf("thread = %s\nharbor = %s\nbootstrap = \"snlua svc_cfg\"\n", tc.threadExpr, tc.harborExpr)
-		if err := os.WriteFile(cfgPath, []byte(cfgText), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		opts, err := loadConfigFile(cfgPath)
-		if err != nil {
-			t.Fatalf("%s loadConfigFile: %v", tc.name, err)
-		}
-		if tc.overrideThread > 0 {
-			opts = append(opts, spacenet.WithThreads(tc.overrideThread))
-		}
-		logs := &syncBuf{}
-		fs := fstest.MapFS{
-			"service/svc_cfg.lua": {Data: []byte(fmt.Sprintf(`
+		t.Run(tc.name, func(t *testing.T) {
+			cfgText := fmt.Sprintf("thread = %s\nharbor = %s\nbootstrap = \"snlua svc_cfg\"\n", tc.threadExpr, tc.harborExpr)
+			fsys := fstest.MapFS{
+				"service/svc_cfg.lua": {Data: []byte(fmt.Sprintf(`
 local core = require "spacenet.core"
 local self = core.addresscommand("REG")
 local hb, selfRemote = core.harbor(self)
@@ -336,45 +283,34 @@ assert(core.command("GETENV", "harbor") == %q, "GETENV harbor=" .. tostring(core
 assert(string.format("%%08x", self) == %q, "self=" .. string.format("%%08x", self))
 assert(hb == %d and not selfRemote, "hb=" .. tostring(hb))
 assert(probeRemote == %v, "probeRemote=" .. tostring(probeRemote))
-core.error("CFG8_OK")
+core.error("THREAD_HARBOR_OK")
 core.command("ABORT")
 `, tc.wantEnvThread, tc.wantEnvHarbor, tc.wantAddrHex, tc.wantHarbor, tc.wantProbeRem))},
-		}
-		opts = append(opts, spacenet.WithDisableOSFS(), spacenet.WithOutput(logs), spacenet.WithLogOutput(logs), spacenet.WithFS(fs))
-		node, err := spacenet.New(opts...)
-		if err != nil {
-			t.Fatalf("%s New: %v", tc.name, err)
-		}
-		workers := reflect.ValueOf(node.Runtime()).Elem().FieldByName("monitors").Len()
-		if workers != tc.wantWorkers {
-			node.Close()
-			t.Fatalf("%s workers = %d, want %d", tc.name, workers, tc.wantWorkers)
-		}
-		if gotHarbor := node.Runtime().Handles().Harbor(); gotHarbor != tc.wantHarbor {
-			node.Close()
-			t.Fatalf("%s harbor = %d, want %d", tc.name, gotHarbor, tc.wantHarbor)
-		}
-		if err := node.Start(); err != nil {
-			node.Close()
-			t.Fatalf("%s Start: %v", tc.name, err)
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		if err := node.Wait(ctx); err != nil {
-			cancel()
-			node.Close()
-			t.Fatalf("%s Wait: %v\n%s", tc.name, err, logs.String())
-		}
-		cancel()
-		if err := node.Close(); err != nil {
-			t.Fatalf("%s Close: %v", tc.name, err)
-		}
-		if !strings.Contains(logs.String(), "CFG8_OK") {
-			t.Fatalf("%s missing CFG8_OK:\n%s", tc.name, logs.String())
-		}
+			}
+			var extra []spacenet.Option
+			if tc.overrideThread > 0 {
+				extra = append(extra, spacenet.WithThreads(tc.overrideThread))
+			}
+			inspect := func(node *spacenet.Node) {
+				workers := reflect.ValueOf(node.Runtime()).Elem().FieldByName("monitors").Len()
+				if workers != tc.wantWorkers {
+					_ = node.Close()
+					t.Fatalf("workers = %d, want %d", workers, tc.wantWorkers)
+				}
+				if gotHarbor := node.Runtime().Handles().Harbor(); gotHarbor != tc.wantHarbor {
+					_ = node.Close()
+					t.Fatalf("harbor = %d, want %d", gotHarbor, tc.wantHarbor)
+				}
+			}
+			out := runLoadedConfigNode(t, "cfg_"+tc.name, cfgText, fsys, inspect, extra...)
+			if !strings.Contains(out, "THREAD_HARBOR_OK") {
+				t.Fatalf("missing THREAD_HARBOR_OK:\n%s", out)
+			}
+		})
 	}
 
 	// thread = 0.25 parses decimal prefix 0 and must be rejected (matching skynet_main.c:160-164).
-	tinyPath := filepath.Join(dir, "cfg_tiny.conf")
+	tinyPath := filepath.Join(t.TempDir(), "cfg_tiny.conf")
 	if err := os.WriteFile(tinyPath, []byte("thread = 0.25\nharbor = 7\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -383,7 +319,7 @@ core.command("ABORT")
 		t.Fatalf("tiny loadConfigFile: %v", err)
 	}
 	if node, err := spacenet.New(tinyOpts...); err == nil {
-		node.Close()
+		_ = node.Close()
 		t.Fatal("expected thread = 0.25 to fail initialization")
 	}
 
@@ -418,7 +354,6 @@ core.command("ABORT")
 }
 
 func TestLoadConfigFileTimeoutDecimalPrefixAndProfileOptBoolean(t *testing.T) {
-	dir := t.TempDir()
 	cases := []struct {
 		name           string
 		profileLine    string
@@ -433,7 +368,7 @@ func TestLoadConfigFileTimeoutDecimalPrefixAndProfileOptBoolean(t *testing.T) {
 		{"delay_expr", "profile = false", "6/3", "false", "2.0", true, false},
 		{"ratio", "profile = false", "2.75", "false", "2.75", false, false},
 		{"profile_float", "profile = 0.0", "2", "0.0", "2", true, false},
-		{"both", "profile = 0/2", "4/2", "0.0", "2.0", true, false},
+		{"both_expr", "profile = 0/2", "4/2", "0.0", "2.0", true, false},
 		{"integer_zero", "profile = 0", "2", "0", "2", true, false},
 		{"on", "profile = true", "2", "true", "2", true, true},
 		{"default", "", "2", "true", "2", true, true},
@@ -441,26 +376,18 @@ func TestLoadConfigFileTimeoutDecimalPrefixAndProfileOptBoolean(t *testing.T) {
 		{"one", "profile = 1", "2", "1", "2", true, false},
 		{"empty", `profile = ""`, "2", "", "2", true, false},
 		{"nul", `profile = "true\0tail"`, `"2\0ends"`, "true", "2", true, true},
-		// R11: TIMEOUT narrows decimal prefix to signed int32 matching cmd_timeout (skynet_server.c:396),
-		// so 2147483648 / 2147483648.0 / 4294967295.0 become negative and deliver immediately.
+		// TIMEOUT narrows decimal prefix to signed int32 matching cmd_timeout (skynet_server.c:396),
+		// so 2147483648 / 2147483648.0 / 4294967295.0 wrap negative and deliver immediately.
 		{"large_int", "profile = true", `"2147483648"`, "true", "2147483648", true, true},
 		{"large_float", "profile = true", `"2147483648.0"`, "true", "2147483648.0", true, true},
 		{"large_u32", "profile = false", `"4294967295.0"`, "false", "4294967295.0", true, false},
 	}
 
 	for _, tc := range cases {
-		cfgPath := filepath.Join(dir, "cmd9_"+tc.name+".conf")
-		cfgText := fmt.Sprintf("thread = 2\nharbor = 0\ndelay = %s\n%s\nbootstrap = \"snlua svc_cmd9\"\n", tc.delayExpr, tc.profileLine)
-		if err := os.WriteFile(cfgPath, []byte(cfgText), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		opts, err := loadConfigFile(cfgPath)
-		if err != nil {
-			t.Fatalf("%s loadConfigFile: %v", tc.name, err)
-		}
-		logs := &syncBuf{}
-		fs := fstest.MapFS{
-			"service/svc_cmd9.lua": {Data: []byte(fmt.Sprintf(`
+		t.Run(tc.name, func(t *testing.T) {
+			cfgText := fmt.Sprintf("thread = 2\nharbor = 0\ndelay = %s\n%s\nbootstrap = \"snlua svc_timeout_prof\"\n", tc.delayExpr, tc.profileLine)
+			fsys := fstest.MapFS{
+				"service/svc_timeout_prof.lua": {Data: []byte(fmt.Sprintf(`
 local core = require "spacenet.core"
 local delay = core.command("GETENV", "delay")
 local prof = core.command("GETENV", "profile")
@@ -486,7 +413,7 @@ core.callback(function(ty, _, _, id)
 		else
 			assert(statTime == "0", "expected profiling disabled (STAT time=0), got " .. tostring(statTime))
 		end
-		core.error("CMD9_OK")
+		core.error("TIMEOUT_PROFILE_OK")
 		core.command("ABORT")
 	elseif id == tonumber(sess) then
 		gotCmd = true
@@ -495,28 +422,11 @@ core.callback(function(ty, _, _, id)
 	end
 end)
 `, tc.wantEnvProfile, tc.wantEnvDelay, tc.wantIntOK, tc.wantIntOK, tc.wantProfileOn))},
-		}
-		opts = append(opts, spacenet.WithDisableOSFS(), spacenet.WithOutput(logs), spacenet.WithLogOutput(logs), spacenet.WithFS(fs))
-		node, err := spacenet.New(opts...)
-		if err != nil {
-			t.Fatalf("%s New: %v", tc.name, err)
-		}
-		if err := node.Start(); err != nil {
-			node.Close()
-			t.Fatalf("%s Start: %v", tc.name, err)
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		if err := node.Wait(ctx); err != nil {
-			cancel()
-			node.Close()
-			t.Fatalf("%s Wait: %v\n%s", tc.name, err, logs.String())
-		}
-		cancel()
-		if err := node.Close(); err != nil {
-			t.Fatalf("%s Close: %v", tc.name, err)
-		}
-		if !strings.Contains(logs.String(), "CMD9_OK") {
-			t.Fatalf("%s missing CMD9_OK:\n%s", tc.name, logs.String())
-		}
+			}
+			out := runLoadedConfigNode(t, "timeout_prof_"+tc.name, cfgText, fsys, nil)
+			if !strings.Contains(out, "TIMEOUT_PROFILE_OK") {
+				t.Fatalf("missing TIMEOUT_PROFILE_OK:\n%s", out)
+			}
+		})
 	}
 }
