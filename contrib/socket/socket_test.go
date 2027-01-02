@@ -127,29 +127,20 @@ func startSocketNode(t *testing.T, startSvc string, fsys fs.FS, extra ...spacene
 
 func startUpstreamSocketNode(t *testing.T, startSvc string, threads int, jit bool) (*spacenet.Node, *syncBuf, *syncBuf) {
 	t.Helper()
-	logs := &syncBuf{}
 	stdout := &syncBuf{}
-	opts := []spacenet.Option{
+	extra := []spacenet.Option{
 		spacenet.WithThreads(threads),
-		spacenet.WithLogOutput(logs),
 		spacenet.WithOutput(stdout),
-		spacenet.WithContrib(socket.New()),
-		spacenet.WithFS(fstest.MapFS{"skynet_alias.lua": &fstest.MapFile{Data: []byte(skynetAliasPreload)}}),
 		spacenet.WithFS(onlyDirsFS{base: os.DirFS("../../third_party/skynet"), dirs: []string{"test"}}),
 		spacenet.WithEnv("preload", "./skynet_alias.lua"),
-		spacenet.WithStart(startSvc),
 	}
 	if jit {
-		opts = append(opts, spacenet.WithJIT())
+		extra = append(extra, spacenet.WithJIT())
 	}
-	node, err := spacenet.New(opts...)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = node.Close() })
-	if err := node.Start(); err != nil {
-		t.Fatal(err)
-	}
+	node, logs := startSocketNode(t, startSvc,
+		fstest.MapFS{"skynet_alias.lua": &fstest.MapFile{Data: []byte(skynetAliasPreload)}},
+		extra...,
+	)
 	return node, logs, stdout
 }
 
@@ -1005,8 +996,8 @@ func TestUpstreamTestUDP(t *testing.T) {
 			_, logs, stdout := startUpstreamSocketNode(t, "testudp", 4, mode.jit)
 
 			udpComplete := func(out string) bool {
-				v4OK := strings.Contains(out, "server v4 recv\thello 1") && strings.Contains(out, "client v4 recv\tOK hello 20")
-				v6OK := !hasIPv6 || (strings.Contains(out, "server_v6 recv str:hello 1") && strings.Contains(out, "client recv v6 response str:OK hello 20"))
+				v4OK := strings.Contains(out, "server v4 recv\thello 1\t") && strings.Contains(out, "client v4 recv\tOK hello 20\t")
+				v6OK := !hasIPv6 || (strings.Contains(out, "server_v6 recv str:hello 1 from:") && strings.Contains(out, "client recv v6 response str:OK hello 20 from:"))
 				return v4OK && v6OK
 			}
 			deadline := time.Now().Add(8 * time.Second)
@@ -1148,6 +1139,7 @@ spacenet.start(function()
 
 	local recvPort = tonumber(spacenet.getenv("recv_port"))
 	local liveFd = assert(socket.open("127.0.0.1", recvPort))
+	assert(sd.send(liveFd, zeroPtr, 0) == true, "live null zero-size send failed")
 	local liveTbl, liveSeen = makeSendTable(false)
 	assert(sd.send(liveFd, liveTbl) == true, "live two-pass send failed")
 	assert(table.concat(liveSeen, ",") == "1,2,1,2", "live two-pass order mismatch: " .. table.concat(liveSeen, ","))

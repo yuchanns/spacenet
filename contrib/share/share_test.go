@@ -1171,7 +1171,9 @@ end)
 `)},
 	}
 
-	parseMulticast2 := func(out string) (remoteStart, remoteChannel, localFirst bool, remoteFirst, remoteSecond int) {
+	multicast2Status := func(out string) (bool, string) {
+		var remoteStart, remoteChannel, localFirst bool
+		var remoteFirst, remoteSecond int
 		for _, line := range strings.Split(out, "\n") {
 			line = strings.TrimSuffix(line, "\r")
 			if line == "remote start" {
@@ -1193,13 +1195,17 @@ end)
 				}
 			}
 		}
-		return
+		ok := remoteStart && remoteChannel && localFirst && remoteFirst >= 10 && remoteSecond >= 10
+		summary := fmt.Sprintf("remoteStart=%v remoteChannel=%v localFirst=%v remoteFirst=%d remoteSecond=%d",
+			remoteStart, remoteChannel, localFirst, remoteFirst, remoteSecond)
+		return ok, summary
 	}
 
 	cases := []struct {
 		name     string
 		start    string
 		driverFS fs.FS
+		threads  int
 		timeout  time.Duration
 		done     func(out string) bool
 		verify   func(t *testing.T, out, logs string)
@@ -1208,6 +1214,7 @@ end)
 			name:     "testdatasheet",
 			start:    "testdatasheet",
 			driverFS: preloadFS,
+			threads:  4,
 			timeout:  10 * time.Second,
 			done: func(out string) bool {
 				return strings.Contains(out, "[3]\ta\t6") &&
@@ -1235,6 +1242,7 @@ end)
 			name:     "testsharetable",
 			start:    "testsharetable",
 			driverFS: preloadFS,
+			threads:  4,
 			timeout:  8 * time.Second,
 			done: func(out string) bool {
 				return strings.Contains(out, "test queryall default") &&
@@ -1262,6 +1270,7 @@ end)
 			name:     "testmulticast",
 			start:    "testmulticast",
 			driverFS: preloadFS,
+			threads:  4,
 			timeout:  8 * time.Second,
 			done: func(out string) bool {
 				return strings.Count(out, "Hello World") >= 10
@@ -1276,16 +1285,15 @@ end)
 			name:     "testmulticast2",
 			start:    "mc2_driver",
 			driverFS: mc2DriverFS,
+			threads:  1, // serialize multi-argument print() writes across 21 subscribers for exact line parsing
 			timeout:  8 * time.Second,
 			done: func(out string) bool {
-				remoteStart, remoteChannel, localFirst, remoteFirst, remoteSecond := parseMulticast2(out)
-				return remoteStart && remoteChannel && localFirst && remoteFirst >= 10 && remoteSecond >= 10
+				ok, _ := multicast2Status(out)
+				return ok
 			},
 			verify: func(t *testing.T, out, logs string) {
-				remoteStart, remoteChannel, localFirst, remoteFirst, remoteSecond := parseMulticast2(out)
-				if !(remoteStart && remoteChannel && localFirst && remoteFirst >= 10 && remoteSecond >= 10) {
-					t.Fatalf("incomplete testmulticast2 output (remoteStart=%v remoteChannel=%v localFirst=%v remoteFirst=%d remoteSecond=%d):\n%s\nlogs:\n%s",
-						remoteStart, remoteChannel, localFirst, remoteFirst, remoteSecond, out, logs)
+				if ok, summary := multicast2Status(out); !ok {
+					t.Fatalf("incomplete testmulticast2 output (%s):\n%s\nlogs:\n%s", summary, out, logs)
 				}
 			},
 		},
@@ -1307,7 +1315,7 @@ end)
 					logs := &syncBuf{}
 					stdout := &syncBuf{}
 					opts := []spacenet.Option{
-						spacenet.WithThreads(4),
+						spacenet.WithThreads(tc.threads),
 						spacenet.WithLogOutput(logs),
 						spacenet.WithOutput(stdout),
 						spacenet.WithContrib(share.New()),

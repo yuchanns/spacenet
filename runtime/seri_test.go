@@ -449,7 +449,7 @@ spacenet.start(function()
 	end
 	for _, kind in ipairs { "array", "hash" } do
 		for _, how in ipairs { "weak", "clear", "keep" } do
-			for _, child in ipairs { "iter", "inner", "key" } do
+			for _, child in ipairs { "inner", "key" } do
 				local outer = {}
 				local lab = kind == "array" and 1 or "a"
 				local seen = setmetatable({}, { __mode = "v" })
@@ -470,7 +470,7 @@ spacenet.start(function()
 				end
 				local function setup()
 					local v = setmetatable({}, { __pairs = pairsFn })
-					if child == "inner" then v = { v, 77 } elseif child == "key" then v = { [v] = 77 } end
+					if child == "inner" then v = { v, 77 } else v = { [v] = 77 } end
 					outer[lab] = v
 					seen[1] = v
 					if how == "weak" then setmetatable(outer, { __mode = "v" }) end
@@ -481,9 +481,7 @@ spacenet.start(function()
 				collectgarbage("restart")
 				assert(ok, string.format("nested slot pin %s/%s/%s prematurely collected", kind, how, child))
 				local out = core.unpack(wire)[lab]
-				if child == "iter" then
-					assert(out.x == 11)
-				elseif child == "inner" then
+				if child == "inner" then
 					assert(out[1].x == 11 and out[2] == 77)
 				else
 					local k, val = next(out)

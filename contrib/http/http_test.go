@@ -118,6 +118,68 @@ func startHTTPNode(t *testing.T, threads int, startSvc string, fsys fs.FS, extra
 	return startHTTPNodeWithContrib(t, threads, startSvc, fsys, spacenet.WithContrib(sphttp.New()), extra...)
 }
 
+var http1AndH2C = []struct {
+	name string
+	h2c  bool
+}{
+	{name: "http1", h2c: false},
+	{name: "h2c", h2c: true},
+}
+
+func newServiceCaller(t *testing.T, ctx context.Context, node *spacenet.Node, target string) func(string) []any {
+	t.Helper()
+	return func(cmd string) []any {
+		v, err := node.Call(ctx, target, cmd)
+		if err != nil {
+			t.Fatalf("call %s %s: %v", target, cmd, err)
+		}
+		return v
+	}
+}
+
+func pingStopAndStats(t *testing.T, client *stdhttp.Client, addr string, call func(string) []any) []any {
+	t.Helper()
+	ping, err := client.Get(addr + "/ping")
+	if err != nil {
+		t.Fatalf("GET /ping: %v", err)
+	}
+	_, _ = io.ReadAll(ping.Body)
+	_ = ping.Body.Close()
+
+	if stop := call("stop"); stop[0] != true {
+		t.Fatalf("stop = %+v", stop)
+	}
+	return call("stats")
+}
+
+func postPipeHeaders(t *testing.T, url, timeoutMsg string) (*stdhttp.Response, *io.PipeWriter) {
+	t.Helper()
+	pr, pw := io.Pipe()
+	req, _ := stdhttp.NewRequest(stdhttp.MethodPost, url, pr)
+	respCh := make(chan *stdhttp.Response, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		r, e := stdhttp.DefaultClient.Do(req)
+		if e != nil {
+			errCh <- e
+			return
+		}
+		respCh <- r
+	}()
+	select {
+	case resp := <-respCh:
+		return resp, pw
+	case e := <-errCh:
+		_ = pw.Close()
+		t.Fatalf("POST %s failed: %v", url, e)
+		return nil, nil
+	case <-time.After(3 * time.Second):
+		_ = pw.Close()
+		t.Fatal(timeoutMsg)
+		return nil, nil
+	}
+}
+
 func newProtoClient(t *testing.T, h2c bool, timeout time.Duration, maxRecvPerStream int) *stdhttp.Client {
 	t.Helper()
 	var protos stdhttp.Protocols
@@ -852,14 +914,14 @@ spacenet.start(function()
 	assert(uresp.status == 401, "expected 401, got " .. tostring(uresp.status))
 	assert(uresp.headers["www-authenticate"] == 'Bearer realm="bcs"', "missing www-authenticate")
 
-	-- 3. Authenticated WSS on SAME port: subprotocol, binary NUL, 512 KiB, ping, timeout, concurrent sends.
+	-- 3. Authenticated WSS on SAME port inheriting contrib WithBaseTLSConfig RootCAs:
+	--    subprotocol, binary NUL, 512 KiB, ping, timeout, concurrent sends.
 	local ws = assert(http.ws.connect("wss://" .. addr .. "/ws", {
 		headers = { Authorization = "Bearer token123" },
 		subprotocols = { "starlink.v2" },
 		max_message_bytes = 2 * 1024 * 1024,
 		heartbeat_ms = 100,
 		pong_timeout_ms = 2000,
-		tls = tls_opt,
 	}))
 	assert(ws:subprotocol() == "starlink.v2")
 	assert(ws:ping(2000))
@@ -924,7 +986,9 @@ end)
 `)},
 	}
 
-	_, logs := startHTTPNode(t, 4, "main", customFS)
+	_, logs := startHTTPNodeWithContrib(t, 4, "main", customFS,
+		spacenet.WithContrib(sphttp.New(sphttp.WithBaseTLSConfig(&tls.Config{RootCAs: pki.caPool}))),
+	)
 	waitLog(t, logs, "WS_WSS_ALL_OK", 20*time.Second)
 }
 
@@ -1215,26 +1279,7 @@ end)
 	_ = conn.Close(websocket.StatusNormalClosure, "")
 
 	// 2. Verify HTTP/1.1 full-duplex: server flushes headers + first chunk before client closes request pipe.
-	pr, pw := io.Pipe()
-	req, _ := stdhttp.NewRequest(stdhttp.MethodPost, "http://"+addr+"/duplex", pr)
-	respCh := make(chan *stdhttp.Response, 1)
-	errCh := make(chan error, 1)
-	go func() {
-		r, e := stdhttp.DefaultClient.Do(req)
-		if e != nil {
-			errCh <- e
-			return
-		}
-		respCh <- r
-	}()
-	var duplexResp *stdhttp.Response
-	select {
-	case duplexResp = <-respCh:
-	case e := <-errCh:
-		t.Fatalf("duplex request failed: %v", e)
-	case <-time.After(3 * time.Second):
-		t.Fatal("duplex response headers blocked waiting for request body")
-	}
+	duplexResp, pw := postPipeHeaders(t, "http://"+addr+"/duplex", "duplex response headers blocked waiting for request body")
 	if duplexResp.Header.Get("X-Duplex") != "1" {
 		t.Fatalf("missing X-Duplex header")
 	}
@@ -1317,26 +1362,7 @@ end)
 	addr := extractLogField(t, logs, "CONC_ADDR")
 
 	// 1. Concurrent req:read() blocked on paused upload MUST NOT block res:write().
-	pr, pw := io.Pipe()
-	req, _ := stdhttp.NewRequest(stdhttp.MethodPost, "http://"+addr+"/concurrent", pr)
-	respCh := make(chan *stdhttp.Response, 1)
-	errCh := make(chan error, 1)
-	go func() {
-		r, e := stdhttp.DefaultClient.Do(req)
-		if e != nil {
-			errCh <- e
-			return
-		}
-		respCh <- r
-	}()
-	var resp *stdhttp.Response
-	select {
-	case resp = <-respCh:
-	case e := <-errCh:
-		t.Fatalf("concurrent duplex failed: %v", e)
-	case <-time.After(3 * time.Second):
-		t.Fatal("concurrent duplex headers blocked by req:read()")
-	}
+	resp, pw := postPipeHeaders(t, "http://"+addr+"/concurrent", "concurrent duplex headers blocked by req:read()")
 	earlyBuf := make([]byte, len("early-push:"))
 	readCh := make(chan error, 1)
 	go func() {
@@ -1362,30 +1388,12 @@ end)
 	}
 
 	// 2. Early res:send() while req:read() is blocked must unblock cleanly without hanging.
-	pr2, pw2 := io.Pipe()
+	r2, pw2 := postPipeHeaders(t, "http://"+addr+"/early-finish", "early-finish hung waiting on blocked req:read()")
 	defer pw2.Close()
-	req2, _ := stdhttp.NewRequest(stdhttp.MethodPost, "http://"+addr+"/early-finish", pr2)
-	resp2Ch := make(chan *stdhttp.Response, 1)
-	err2Ch := make(chan error, 1)
-	go func() {
-		r, e := stdhttp.DefaultClient.Do(req2)
-		if e != nil {
-			err2Ch <- e
-			return
-		}
-		resp2Ch <- r
-	}()
-	select {
-	case r2 := <-resp2Ch:
-		b2, _ := io.ReadAll(r2.Body)
-		_ = r2.Body.Close()
-		if r2.StatusCode != 200 || string(b2) != "early-done" {
-			t.Fatalf("early-finish = %d %q", r2.StatusCode, string(b2))
-		}
-	case e := <-err2Ch:
-		t.Fatalf("early-finish failed: %v", e)
-	case <-time.After(3 * time.Second):
-		t.Fatal("early-finish hung waiting on blocked req:read()")
+	b2, _ := io.ReadAll(r2.Body)
+	_ = r2.Body.Close()
+	if r2.StatusCode != 200 || string(b2) != "early-done" {
+		t.Fatalf("early-finish = %d %q", r2.StatusCode, string(b2))
 	}
 
 	// 3. Server shutdown cleanly closes active upgraded WebSockets without hanging.
@@ -1689,13 +1697,7 @@ end)
 
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			call := func(cmd string) []any {
-				v, e := node.Call(ctx, ".closer", cmd)
-				if e != nil {
-					t.Fatalf("%s: %v", cmd, e)
-				}
-				return v
-			}
+			call := newServiceCaller(t, ctx, node, ".closer")
 
 			addr := call("addr")[0].(string)
 			ws, _, err := websocket.Dial(ctx, "ws://"+addr, nil)
@@ -2005,13 +2007,7 @@ end)
 
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			call := func(key string) []any {
-				v, err := node.Call(ctx, ".bp", key)
-				if err != nil {
-					t.Fatalf("call %s: %v", key, err)
-				}
-				return v
-			}
+			call := newServiceCaller(t, ctx, node, ".bp")
 
 			addr := "http://" + call("addr")[0].(string)
 			client := newProtoClient(t, tc.h2c, 8*time.Second, 65536)
@@ -2112,13 +2108,7 @@ end)
 	}
 	baseURL := "http://" + addrRes[0].(string)
 
-	for _, proto := range []struct {
-		name string
-		h2c  bool
-	}{
-		{name: "http1", h2c: false},
-		{name: "h2c", h2c: true},
-	} {
+	for _, proto := range http1AndH2C {
 		t.Run(proto.name, func(t *testing.T) {
 			client := newProtoClient(t, proto.h2c, 5*time.Second, 0)
 			for _, p := range []string{"/normal", "/after-headers", "/send", "/start", "/sse"} {
@@ -2177,13 +2167,7 @@ end)
 
 func TestSendClientDisconnectFiresOnClose(t *testing.T) {
 	const bodySize = 131072
-	for _, proto := range []struct {
-		name string
-		h2c  bool
-	}{
-		{name: "h2c", h2c: true},
-		{name: "http1", h2c: false},
-	} {
+	for _, proto := range http1AndH2C {
 		for _, path := range []string{"ok", "send", "auto"} {
 			t.Run(proto.name+"/"+path, func(t *testing.T) {
 				streamReq := !proto.h2c && path != "ok"
@@ -2235,13 +2219,7 @@ end)
 
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
-				call := func(key string) []any {
-					v, err := node.Call(ctx, ".disc", key)
-					if err != nil {
-						t.Fatalf("call %s: %v", key, err)
-					}
-					return v
-				}
+				call := newServiceCaller(t, ctx, node, ".disc")
 
 				rawAddr := call("addr")[0].(string)
 				addr := "http://" + rawAddr
@@ -2296,17 +2274,7 @@ end)
 					}
 				}
 
-				ping, err := client.Get(addr + "/ping")
-				if err != nil {
-					t.Fatalf("GET /ping: %v", err)
-				}
-				_, _ = io.ReadAll(ping.Body)
-				_ = ping.Body.Close()
-
-				if stop := call("stop"); stop[0] != true {
-					t.Fatalf("stop = %+v", stop)
-				}
-				stats := call("stats")
+				stats := pingStopAndStats(t, client, addr, call)
 				if path == "ok" {
 					if stats[0] != int64(0) || stats[1] != true || stats[2] != true || stats[3] != true {
 						t.Fatalf("ok stats = %+v", stats)
@@ -2325,13 +2293,7 @@ end)
 }
 
 func TestSyncPreWriteClientDisconnectFiresOnClose(t *testing.T) {
-	for _, proto := range []struct {
-		name string
-		h2c  bool
-	}{
-		{name: "h2c", h2c: true},
-		{name: "http1", h2c: false},
-	} {
+	for _, proto := range http1AndH2C {
 		paths := []string{"ok", "retry", "send", "auto", "stream", "chunk", "finish", "req_read"}
 		if !proto.h2c {
 			paths = append(paths, "upgrade")
@@ -2398,13 +2360,7 @@ end)
 
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
-				call := func(key string) []any {
-					v, err := node.Call(ctx, ".prewrite", key)
-					if err != nil {
-						t.Fatalf("call %s: %v", key, err)
-					}
-					return v
-				}
+				call := newServiceCaller(t, ctx, node, ".prewrite")
 
 				addr := "http://" + call("addr")[0].(string)
 				client := newProtoClient(t, proto.h2c, 5*time.Second, 65536)
@@ -2451,17 +2407,7 @@ end)
 					}
 				}
 
-				ping, err := client.Get(addr + "/ping")
-				if err != nil {
-					t.Fatalf("GET /ping: %v", err)
-				}
-				_, _ = io.ReadAll(ping.Body)
-				_ = ping.Body.Close()
-
-				if stop := call("stop"); stop[0] != true {
-					t.Fatalf("stop = %+v", stop)
-				}
-				stats := call("stats")
+				stats := pingStopAndStats(t, client, addr, call)
 				if path == "ok" || path == "retry" {
 					if stats[0] != int64(0) || stats[1] != true || stats[2] != true || stats[4] != true {
 						t.Fatalf("%s/%s stats = %+v", proto.name, path, stats)
@@ -2532,22 +2478,10 @@ end)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	call := func(key string) []any {
-		v, err := node.Call(ctx, ".abort", key)
-		if err != nil {
-			t.Fatalf("call %s: %v", key, err)
-		}
-		return v
-	}
+	call := newServiceCaller(t, ctx, node, ".abort")
 	addr := "http://" + call("addr")[0].(string)
 
-	for _, proto := range []struct {
-		name string
-		h2c  bool
-	}{
-		{name: "http1", h2c: false},
-		{name: "h2c", h2c: true},
-	} {
+	for _, proto := range http1AndH2C {
 		t.Run(proto.name, func(t *testing.T) {
 			client := newProtoClient(t, proto.h2c, 5*time.Second, 0)
 

@@ -393,7 +393,7 @@ func UnpackLuaValues(s *moelua.State, data []byte) ([]moelua.Value, error) {
 	if len(data) == 0 {
 		return nil, nil
 	}
-	_, vals, err := UnpackLuaValuesN(s, data, 0, -1)
+	_, vals, err := unpackLuaValues(s, data, 0, -1, 4)
 	return vals, err
 }
 
@@ -404,14 +404,18 @@ func UnpackLuaValuesN(s *moelua.State, data []byte, offset int, limit int) (int,
 	if offset < 0 || offset > len(data) {
 		return 0, nil, fmt.Errorf("invalid offset %d (length %d)", offset, len(data))
 	}
-	mark := s.PinTempMark()
-	defer s.UnpinTemp(mark)
-
-	r := seriReader{buf: data, pos: offset}
 	initCap := 8
 	if limit >= 0 && limit < initCap {
 		initCap = limit
 	}
+	return unpackLuaValues(s, data, offset, limit, initCap)
+}
+
+func unpackLuaValues(s *moelua.State, data []byte, offset, limit, initCap int) (int, []moelua.Value, error) {
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
+
+	r := seriReader{buf: data, pos: offset}
 	out := make([]moelua.Value, 0, initCap)
 	for i := 0; (limit < 0 || i < limit) && r.pos < len(r.buf); i++ {
 		if i%8 == 7 {

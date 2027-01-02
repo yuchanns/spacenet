@@ -125,10 +125,10 @@ spacenet.start(function()
 	local okNilEnv = pcall(fnNilEnv)
 	assert(not okNilEnv, "explicit nil env must fail global lookup")
 
+	cc.mode("ON")
 	local bfn = assert(loadfile("lualib/shebang_bin.lua", "b"))
 	assert(bfn() == 777, "shebang + binary chunk loadfile failed")
 
-	cc.mode("ON")
 	local fnCached1 = assert(loadfile("lualib/env_probe.lua", "t", { marker = "CACHE_1" }))
 	assert(fnCached1() == "CACHE_1")
 	local fnCached2 = assert(loadfile("lualib/env_probe.lua", "b", { marker = "CACHE_2" }))
