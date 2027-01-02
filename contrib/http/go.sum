@@ -2,7 +2,7 @@ github.com/coder/websocket v1.8.15 h1:6B2JPeOGlpff2Uz6vOEH1Vzpi0iUz20A+lPVhPHtNU
 github.com/coder/websocket v1.8.15/go.mod h1:NX3SzP+inril6yawo5CQXx8+fk145lPDC6pumgx0mVg=
 github.com/yuchanns/moelua v0.2.0-alpha.5 h1:e5LPMMAN3lL7gZlfDjJgVoUdhO9OeA9L5+rw6sLAKME=
 github.com/yuchanns/moelua v0.2.0-alpha.5/go.mod h1:ezhZR6E+sTXsytPbRMafK4S26Hj3vEYmrehPIf8eFmU=
-github.com/yuchanns/spacenet v0.1.0-alpha.3.0.20270102073247-975f5efaf01e h1:VnzoG2LOh3GQJ18Ih+sq7/9Gvm2x2SVCgYBpX8DYQhI=
-github.com/yuchanns/spacenet v0.1.0-alpha.3.0.20270102073247-975f5efaf01e/go.mod h1:X6OXlRuFqZqMf8JVvoIQ07Asxg3CMwUyxYnusyG5gXQ=
+github.com/yuchanns/spacenet v0.1.0-alpha.3.0.20270102080044-241810ec2e2b h1:Yj3LSQ/LEcEqPMwtYsAd/T3vIIJzbhYcv6OEWennj9w=
+github.com/yuchanns/spacenet v0.1.0-alpha.3.0.20270102080044-241810ec2e2b/go.mod h1:X6OXlRuFqZqMf8JVvoIQ07Asxg3CMwUyxYnusyG5gXQ=
 golang.org/x/sys v0.50.0 h1:dkKZEFTEKaLr1sjhs0WiKqoi8Jj5nHbS3Njmx1UoMJs=
 golang.org/x/sys v0.50.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=
