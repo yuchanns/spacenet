@@ -113,18 +113,6 @@ func New(opts ...Option) *contrib.Contrib {
 	)
 }
 
-func managerFromState(s *moelua.State) (*manager, *runtime.Actor, error) {
-	actor, err := runtime.ActorFromState(s)
-	if err != nil {
-		return nil, nil, err
-	}
-	mgr, ok := actor.Node().Ext[*manager](extKey)
-	if !ok || mgr == nil {
-		return nil, nil, errors.New("socket contrib not initialized on node")
-	}
-	return mgr, actor, nil
-}
-
 type sockKind int
 
 const (
@@ -188,9 +176,7 @@ type sockEntry struct {
 	pktConn      net.PacketConn
 	bindFile     *os.File
 	bindPollable bool
-	bindDone     chan struct{}
 	udpPeer      *net.UDPAddr
-	localAddr    string
 	listenSock   string
 	peerAddr     string
 
@@ -1138,9 +1124,13 @@ func extractSendPayload(node *runtime.Node, actor *runtime.Actor, s *moelua.Stat
 }
 
 func preloadSocketDriver(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
-	mgr, _, err := managerFromState(s)
+	actor, err := runtime.ActorFromState(s)
 	if err != nil {
 		return nil, err
+	}
+	mgr, ok := actor.Node().Ext[*manager](extKey)
+	if !ok || mgr == nil {
+		return nil, errors.New("socket contrib not initialized on node")
 	}
 
 	mark := s.PinTempMark()
@@ -1249,7 +1239,7 @@ func (m *manager) lUnpack(s *moelua.State, args []moelua.Value) ([]moelua.Value,
 }
 
 func (m *manager) lListen(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
-	_, actor, err := managerFromState(s)
+	actor, err := runtime.ActorFromState(s)
 	if err != nil {
 		return nil, err
 	}
@@ -1276,7 +1266,6 @@ func (m *manager) lListen(s *moelua.State, args []moelua.Value) ([]moelua.Value,
 
 	e := m.allocEntry(kindListen, actor.Handle(), func(entry *sockEntry) {
 		entry.listener = ln
-		entry.localAddr = actualIP
 		entry.listenSock = ln.Addr().String()
 	})
 
@@ -1291,7 +1280,7 @@ func (m *manager) lListen(s *moelua.State, args []moelua.Value) ([]moelua.Value,
 }
 
 func (m *manager) lConnect(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
-	_, actor, err := managerFromState(s)
+	actor, err := runtime.ActorFromState(s)
 	if err != nil {
 		return nil, err
 	}
@@ -1355,7 +1344,7 @@ func (m *manager) lConnect(s *moelua.State, args []moelua.Value) ([]moelua.Value
 }
 
 func (m *manager) lStart(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
-	_, actor, err := managerFromState(s)
+	actor, err := runtime.ActorFromState(s)
 	if err != nil {
 		return nil, err
 	}
@@ -1509,7 +1498,7 @@ func (m *manager) lSendLow(s *moelua.State, args []moelua.Value) ([]moelua.Value
 }
 
 func (m *manager) sendImpl(s *moelua.State, args []moelua.Value, low bool) ([]moelua.Value, error) {
-	_, actor, err := managerFromState(s)
+	actor, err := runtime.ActorFromState(s)
 	if err != nil {
 		return nil, err
 	}
@@ -1531,7 +1520,7 @@ func (m *manager) sendImpl(s *moelua.State, args []moelua.Value, low bool) ([]mo
 }
 
 func (m *manager) lBind(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
-	_, actor, err := managerFromState(s)
+	actor, err := runtime.ActorFromState(s)
 	if err != nil {
 		return nil, err
 	}
@@ -1589,19 +1578,23 @@ func (m *manager) lBind(s *moelua.State, args []moelua.Value) ([]moelua.Value, e
 	}
 
 	switch {
-	case pollable:
-		done := make(chan struct{})
-		e.bindDone = done
+	case pollable || fi.Mode().IsRegular():
+		var done chan struct{}
 		m.stdinMu.Lock()
 		m.stdinEntry = e
-		m.stdinDone = done
+		if pollable {
+			done = make(chan struct{})
+			m.stdinDone = done
+		}
 		m.stdinMu.Unlock()
 
 		go func() {
-			defer func() {
-				_ = stdin.SetReadDeadline(time.Time{})
-				close(done)
-			}()
+			if pollable {
+				defer func() {
+					_ = stdin.SetReadDeadline(time.Time{})
+					close(done)
+				}()
+			}
 			buf := make([]byte, 4096)
 			for {
 				e.mu.Lock()
@@ -1635,64 +1628,9 @@ func (m *manager) lBind(s *moelua.State, args []moelua.Value) ([]moelua.Value, e
 					}
 				}
 				if rerr != nil {
-					if errors.Is(rerr, os.ErrDeadlineExceeded) {
-						e.mu.Lock()
-						closed = e.closed || e.errored
-						e.mu.Unlock()
-						if closed {
-							return
-						}
+					if pollable && errors.Is(rerr, os.ErrDeadlineExceeded) {
 						continue
 					}
-					if errors.Is(rerr, io.EOF) {
-						e.forceClose(m, true)
-					} else {
-						e.failTransport(m, rerr)
-					}
-					return
-				}
-			}
-		}()
-
-	case fi.Mode().IsRegular():
-		m.stdinMu.Lock()
-		m.stdinEntry = e
-		m.stdinMu.Unlock()
-
-		go func() {
-			buf := make([]byte, 4096)
-			for {
-				e.mu.Lock()
-				for e.paused && !e.closed && !e.errored {
-					e.pauseCond.Wait()
-				}
-				closed := e.closed || e.errored
-				e.mu.Unlock()
-				if closed {
-					return
-				}
-				n, rerr := stdin.Read(buf)
-				e.mu.Lock()
-				closed = e.closed || e.errored
-				curOwner := e.owner
-				e.mu.Unlock()
-				if closed {
-					return
-				}
-				if n > 0 {
-					cp := make([]byte, n)
-					copy(cp, buf[:n])
-					if !m.emit(curOwner, &SocketEvent{
-						Type: SocketTypeData,
-						ID:   e.id,
-						UD:   n,
-						Data: cp,
-					}) {
-						e.forceClose(m, false)
-						return
-					}
-				}
-				if rerr != nil {
 					if errors.Is(rerr, io.EOF) {
 						e.forceClose(m, true)
 					} else {
@@ -1774,7 +1712,7 @@ func (m *manager) lBind(s *moelua.State, args []moelua.Value) ([]moelua.Value, e
 }
 
 func (m *manager) lUDP(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
-	_, actor, err := managerFromState(s)
+	actor, err := runtime.ActorFromState(s)
 	if err != nil {
 		return nil, err
 	}
@@ -1796,14 +1734,13 @@ func (m *manager) lUDP(s *moelua.State, args []moelua.Value) ([]moelua.Value, er
 	}
 	e := m.allocEntry(kindUDP, actor.Handle(), func(entry *sockEntry) {
 		entry.pktConn = pc
-		entry.localAddr = pc.LocalAddr().String()
 	})
 	e.startUDPReader(m)
 	return []moelua.Value{moelua.Int(int64(e.id))}, nil
 }
 
 func (m *manager) lUDPConnect(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
-	_, actor, err := managerFromState(s)
+	actor, err := runtime.ActorFromState(s)
 	if err != nil {
 		return nil, err
 	}
@@ -1834,7 +1771,7 @@ func (m *manager) lUDPConnect(s *moelua.State, args []moelua.Value) ([]moelua.Va
 }
 
 func (m *manager) lUDPDial(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
-	_, actor, err := managerFromState(s)
+	actor, err := runtime.ActorFromState(s)
 	if err != nil {
 		return nil, err
 	}
@@ -1857,7 +1794,6 @@ func (m *manager) lUDPDial(s *moelua.State, args []moelua.Value) ([]moelua.Value
 	e := m.allocEntry(kindUDP, actor.Handle(), func(entry *sockEntry) {
 		entry.pktConn = pc
 		entry.udpPeer = raddr
-		entry.localAddr = pc.LocalAddr().String()
 		entry.peerAddr = raddr.String()
 	})
 	e.startUDPReader(m)
@@ -1865,7 +1801,7 @@ func (m *manager) lUDPDial(s *moelua.State, args []moelua.Value) ([]moelua.Value
 }
 
 func (m *manager) lUDPListen(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
-	_, actor, err := managerFromState(s)
+	actor, err := runtime.ActorFromState(s)
 	if err != nil {
 		return nil, err
 	}
@@ -1882,14 +1818,13 @@ func (m *manager) lUDPListen(s *moelua.State, args []moelua.Value) ([]moelua.Val
 	}
 	e := m.allocEntry(kindUDP, actor.Handle(), func(entry *sockEntry) {
 		entry.pktConn = pc
-		entry.localAddr = pc.LocalAddr().String()
 	})
 	e.startUDPReader(m)
 	return []moelua.Value{moelua.Int(int64(e.id))}, nil
 }
 
 func (m *manager) lUDPSend(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
-	_, actor, err := managerFromState(s)
+	actor, err := runtime.ActorFromState(s)
 	if err != nil {
 		return nil, err
 	}
@@ -1973,7 +1908,6 @@ type sockInfoSnap struct {
 	kind       sockKind
 	closing    bool
 	listenSock string
-	localAddr  string
 	peerAddr   string
 	statRead   uint64
 	statWrite  uint64
@@ -2001,7 +1935,6 @@ func (m *manager) lInfo(s *moelua.State, _ []moelua.Value) ([]moelua.Value, erro
 			kind:       e.kind,
 			closing:    e.closing,
 			listenSock: e.listenSock,
-			localAddr:  e.localAddr,
 			peerAddr:   e.peerAddr,
 			statRead:   e.statRead.Load(),
 			statWrite:  e.statWrite.Load(),
@@ -2065,10 +1998,6 @@ func (m *manager) lInfo(s *moelua.State, _ []moelua.Value) ([]moelua.Value, erro
 			}
 			if sn.listenSock != "" {
 				if err := setStr(row, "sock", sn.listenSock); err != nil {
-					return nil, err
-				}
-			} else if sn.localAddr != "" {
-				if err := setStr(row, "sock", sn.localAddr); err != nil {
 					return nil, err
 				}
 			}

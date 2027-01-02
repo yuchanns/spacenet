@@ -17,7 +17,6 @@ type mcPackage struct {
 	data    []byte
 	readTok uint64
 	size    uint32
-	pkgTok  uint64
 }
 
 func (p *mcPackage) ReadOnlyBytes() []byte {
@@ -33,17 +32,14 @@ func releaseMulticastPkg(node *runtime.Node, pkgTok uint64, strict bool) error {
 		return nil
 	}
 	rem := pkg.ref.Add(-1)
-	if rem == 0 {
+	if rem <= 0 {
 		node.Objs().Delete(runtime.KindMulticastPkg, pkgTok)
 		if pkg.readTok != 0 {
 			node.Objs().Delete(runtime.KindMulticastBuf, pkg.readTok)
 		}
-	} else if rem < 0 {
-		node.Objs().Delete(runtime.KindMulticastPkg, pkgTok)
-		if pkg.readTok != 0 {
-			node.Objs().Delete(runtime.KindMulticastBuf, pkg.readTok)
+		if rem < 0 {
+			return fmt.Errorf("Invalid multicast package reference %d", rem)
 		}
-		return fmt.Errorf("Invalid multicast package reference %d", rem)
 	}
 	return nil
 }
@@ -82,7 +78,6 @@ func preloadMulticastCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, er
 			pkg.readTok = node.Objs().Put(runtime.KindMulticastBuf, pkg)
 		}
 		pkgTok := node.Objs().Put(runtime.KindMulticastPkg, pkg)
-		pkg.pkgTok = pkgTok
 
 		// 8-byte box storing LittleEndian(pkgTok) so multicastd.lua can call
 		// skynet.tostring(pack, 8) and redirect the 8-byte string verbatim.

@@ -8,7 +8,6 @@ import (
 	"crypto/md5"
 	"crypto/rand"
 	"crypto/sha1"
-	"crypto/subtle"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -52,7 +51,7 @@ func preloadCrypt(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 	}
 	funcs := []struct {
 		name string
-		fn   moelua.GoFunc
+		fn   moelua.GoFunc1
 	}{
 		{"hashkey", lHashKey},
 		{"randomkey", lRandomKey},
@@ -72,7 +71,7 @@ func preloadCrypt(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 		{"xor_str", lXorStr},
 	}
 	for _, entry := range funcs {
-		fv, ferr := s.NewFunc("crypt."+entry.name, entry.fn)
+		fv, ferr := s.NewFunc1("crypt."+entry.name, entry.fn)
 		if ferr != nil {
 			return nil, ferr
 		}
@@ -99,14 +98,6 @@ func preloadCrypt(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 	return []moelua.Value{tbl.Value()}, nil
 }
 
-func returnString(s *moelua.State, str string) ([]moelua.Value, error) {
-	v, err := s.NewString(str)
-	if err != nil {
-		return nil, err
-	}
-	return []moelua.Value{v}, nil
-}
-
 func skynetHash(str string) [8]byte {
 	var djb uint32 = 5381
 	var js uint32 = 1315423911
@@ -121,16 +112,16 @@ func skynetHash(str string) [8]byte {
 	return out
 }
 
-func lHashKey(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+func lHashKey(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	str, err := s.CheckString(args, 1)
 	if err != nil {
-		return nil, err
+		return moelua.Nil(), err
 	}
 	h := skynetHash(str)
-	return returnString(s, string(h[:]))
+	return s.NewString(string(h[:]))
 }
 
-func lRandomKey(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
+func lRandomKey(s *moelua.State, _ []moelua.Value) (moelua.Value, error) {
 	var tmp [8]byte
 	_, _ = rand.Read(tmp[:])
 	var x byte
@@ -140,32 +131,32 @@ func lRandomKey(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 	if x == 0 {
 		tmp[0] |= 1
 	}
-	return returnString(s, string(tmp[:]))
+	return s.NewString(string(tmp[:]))
 }
 
-func lDESEncode(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+func lDESEncode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	key, err := s.CheckString(args, 1)
 	if err != nil {
-		return nil, err
+		return moelua.Nil(), err
 	}
 	if len(key) != 8 {
-		return nil, fmt.Errorf("Invalid key size %d, need 8 bytes", len(key))
+		return moelua.Nil(), fmt.Errorf("Invalid key size %d, need 8 bytes", len(key))
 	}
 	text, err := s.CheckString(args, 2)
 	if err != nil {
-		return nil, err
+		return moelua.Nil(), err
 	}
 	mode, err := s.OptInteger(args, 3, paddingISO7816_4)
 	if err != nil {
-		return nil, err
+		return moelua.Nil(), err
 	}
 	if mode < 0 || mode >= paddingCount {
-		return nil, fmt.Errorf("Invalid padding mode %d", mode)
+		return moelua.Nil(), fmt.Errorf("Invalid padding mode %d", mode)
 	}
 
 	block, err := des.NewCipher([]byte(key))
 	if err != nil {
-		return nil, err
+		return moelua.Nil(), err
 	}
 
 	textBytes := []byte(text)
@@ -188,35 +179,35 @@ func lDESEncode(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 		}
 	}
 	block.Encrypt(out[i:i+8], tail[:])
-	return returnString(s, string(out))
+	return s.NewString(string(out))
 }
 
-func lDESDecode(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+func lDESDecode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	key, err := s.CheckString(args, 1)
 	if err != nil {
-		return nil, err
+		return moelua.Nil(), err
 	}
 	if len(key) != 8 {
-		return nil, fmt.Errorf("Invalid key size %d, need 8 bytes", len(key))
+		return moelua.Nil(), fmt.Errorf("Invalid key size %d, need 8 bytes", len(key))
 	}
 	text, err := s.CheckString(args, 2)
 	if err != nil {
-		return nil, err
+		return moelua.Nil(), err
 	}
 	if (len(text)&7) != 0 || len(text) == 0 {
-		return nil, fmt.Errorf("Invalid des crypt text length %d", len(text))
+		return moelua.Nil(), fmt.Errorf("Invalid des crypt text length %d", len(text))
 	}
 	mode, err := s.OptInteger(args, 3, paddingISO7816_4)
 	if err != nil {
-		return nil, err
+		return moelua.Nil(), err
 	}
 	if mode < 0 || mode >= paddingCount {
-		return nil, fmt.Errorf("Invalid padding mode %d", mode)
+		return moelua.Nil(), fmt.Errorf("Invalid padding mode %d", mode)
 	}
 
 	block, err := des.NewCipher([]byte(key))
 	if err != nil {
-		return nil, err
+		return moelua.Nil(), err
 	}
 
 	in := []byte(text)
@@ -255,32 +246,32 @@ func lDESDecode(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 		}
 	}
 	if padding <= 0 || padding > 8 {
-		return nil, errors.New("Invalid des crypt text")
+		return moelua.Nil(), errors.New("Invalid des crypt text")
 	}
-	return returnString(s, string(out[:len(out)-padding]))
+	return s.NewString(string(out[:len(out)-padding]))
 }
 
-func lHexEncode(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+func lHexEncode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	text, err := s.CheckString(args, 1)
 	if err != nil {
-		return nil, err
+		return moelua.Nil(), err
 	}
-	return returnString(s, hex.EncodeToString([]byte(text)))
+	return s.NewString(hex.EncodeToString([]byte(text)))
 }
 
-func lHexDecode(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+func lHexDecode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	text, err := s.CheckString(args, 1)
 	if err != nil {
-		return nil, err
+		return moelua.Nil(), err
 	}
 	if len(text)&1 != 0 {
-		return nil, fmt.Errorf("Invalid hex text size %d", len(text))
+		return moelua.Nil(), fmt.Errorf("Invalid hex text size %d", len(text))
 	}
 	out, err := hex.DecodeString(text)
 	if err != nil {
-		return nil, errors.New("Invalid hex text")
+		return moelua.Nil(), errors.New("Invalid hex text")
 	}
-	return returnString(s, string(out))
+	return s.NewString(string(out))
 }
 
 // Skynet's raw MD5 compression round (without final addition) for hmac64 & hmac64_md5.
@@ -398,38 +389,38 @@ func encodeQword(r [2]uint32) string {
 	return string(out[:])
 }
 
-func lHMAC64(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+func lHMAC64(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	x, y, err := readPair64(s, args)
 	if err != nil {
-		return nil, err
+		return moelua.Nil(), err
 	}
-	return returnString(s, encodeQword(skynetHMAC64(x, y)))
+	return s.NewString(encodeQword(skynetHMAC64(x, y)))
 }
 
-func lHMAC64MD5(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+func lHMAC64MD5(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	x, y, err := readPair64(s, args)
 	if err != nil {
-		return nil, err
+		return moelua.Nil(), err
 	}
-	return returnString(s, encodeQword(skynetHMAC64MD5(x, y)))
+	return s.NewString(encodeQword(skynetHMAC64MD5(x, y)))
 }
 
-func lHMACHash(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+func lHMACHash(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	ks, err := s.CheckString(args, 1)
 	if err != nil {
-		return nil, err
+		return moelua.Nil(), err
 	}
 	if len(ks) != 8 {
-		return nil, errors.New("Invalid uint64 key")
+		return moelua.Nil(), errors.New("Invalid uint64 key")
 	}
 	text, err := s.CheckString(args, 2)
 	if err != nil {
-		return nil, err
+		return moelua.Nil(), err
 	}
 	key := [2]uint32{binary.LittleEndian.Uint32([]byte(ks[0:4])), binary.LittleEndian.Uint32([]byte(ks[4:8]))}
 	h := skynetHash(text)
 	htext := [2]uint32{binary.LittleEndian.Uint32(h[0:4]), binary.LittleEndian.Uint32(h[4:8])}
-	return returnString(s, encodeQword(skynetHMAC64(htext, key)))
+	return s.NewString(encodeQword(skynetHMAC64(htext, key)))
 }
 
 func mulModP(a, b uint64) uint64 {
@@ -463,50 +454,50 @@ func encodeUint64(v uint64) string {
 	return string(out[:])
 }
 
-func lDHExchange(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+func lDHExchange(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	xs, err := s.CheckString(args, 1)
 	if err != nil {
-		return nil, err
+		return moelua.Nil(), err
 	}
 	if len(xs) != 8 {
-		return nil, errors.New("Invalid dh uint64 key")
+		return moelua.Nil(), errors.New("Invalid dh uint64 key")
 	}
 	x := binary.LittleEndian.Uint64([]byte(xs))
 	if x == 0 {
-		return nil, errors.New("Can't be 0")
+		return moelua.Nil(), errors.New("Can't be 0")
 	}
-	return returnString(s, encodeUint64(powModP(dhGen, x)))
+	return s.NewString(encodeUint64(powModP(dhGen, x)))
 }
 
-func lDHSecret(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+func lDHSecret(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	xs, err := s.CheckString(args, 1)
 	if err != nil {
-		return nil, err
+		return moelua.Nil(), err
 	}
 	if len(xs) != 8 {
-		return nil, errors.New("Invalid uint64 x")
+		return moelua.Nil(), errors.New("Invalid uint64 x")
 	}
 	ys, err := s.CheckString(args, 2)
 	if err != nil {
-		return nil, err
+		return moelua.Nil(), err
 	}
 	if len(ys) != 8 {
-		return nil, errors.New("Invalid uint64 y")
+		return moelua.Nil(), errors.New("Invalid uint64 y")
 	}
 	x := binary.LittleEndian.Uint64([]byte(xs))
 	y := binary.LittleEndian.Uint64([]byte(ys))
 	if x == 0 || y == 0 {
-		return nil, errors.New("Can't be 0")
+		return moelua.Nil(), errors.New("Can't be 0")
 	}
-	return returnString(s, encodeUint64(powModP(x, y)))
+	return s.NewString(encodeUint64(powModP(x, y)))
 }
 
-func lBase64Encode(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+func lBase64Encode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	text, err := s.CheckString(args, 1)
 	if err != nil {
-		return nil, err
+		return moelua.Nil(), err
 	}
-	return returnString(s, base64.StdEncoding.EncodeToString([]byte(text)))
+	return s.NewString(base64.StdEncoding.EncodeToString([]byte(text)))
 }
 
 func isB64Char(c byte) bool {
@@ -521,10 +512,10 @@ var strictStdB64 = base64.StdEncoding.Strict()
 // lBase64Decode delegates bit decoding and unused-bit validation to stdlib
 // base64.StdEncoding.Strict while preserving Skynet lua-crypt.c's exact
 // 4-character grouping, non-alphabet skipping, and missing-padding tolerance.
-func lBase64Decode(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+func lBase64Decode(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	text, err := s.CheckString(args, 1)
 	if err != nil {
-		return nil, err
+		return moelua.Nil(), err
 	}
 	sz := len(text)
 	out := make([]byte, 0, (sz+3)/4*3)
@@ -548,53 +539,53 @@ func lBase64Decode(s *moelua.State, args []moelua.Value) ([]moelua.Value, error)
 		}
 		n, err := strictStdB64.Decode(dst[:], grp[:])
 		if err != nil {
-			return nil, errors.New("Invalid base64 text")
+			return moelua.Nil(), errors.New("Invalid base64 text")
 		}
 		out = append(out, dst[:n]...)
 	}
-	return returnString(s, string(out))
+	return s.NewString(string(out))
 }
 
-func lSHA1(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+func lSHA1(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	text, err := s.CheckString(args, 1)
 	if err != nil {
-		return nil, err
+		return moelua.Nil(), err
 	}
 	sum := sha1.Sum([]byte(text))
-	return returnString(s, string(sum[:]))
+	return s.NewString(string(sum[:]))
 }
 
-func lHMACSHA1(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+func lHMACSHA1(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	key, err := s.CheckString(args, 1)
 	if err != nil {
-		return nil, err
+		return moelua.Nil(), err
 	}
 	text, err := s.CheckString(args, 2)
 	if err != nil {
-		return nil, err
+		return moelua.Nil(), err
 	}
 	mac := hmac.New(sha1.New, []byte(key))
 	_, _ = mac.Write([]byte(text))
-	return returnString(s, string(mac.Sum(nil)))
+	return s.NewString(string(mac.Sum(nil)))
 }
 
-func lXorStr(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+func lXorStr(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	s1, err := s.CheckString(args, 1)
 	if err != nil {
-		return nil, err
+		return moelua.Nil(), err
 	}
 	s2, err := s.CheckString(args, 2)
 	if err != nil {
-		return nil, err
+		return moelua.Nil(), err
 	}
 	if len(s2) == 0 {
-		return nil, errors.New("Can't xor empty string")
+		return moelua.Nil(), errors.New("Can't xor empty string")
 	}
 	out := make([]byte, len(s1))
 	for i := 0; i < len(s1); i++ {
 		out[i] = s1[i] ^ s2[i%len(s2)]
 	}
-	return returnString(s, string(out))
+	return s.NewString(string(out))
 }
 
 // ---------- md5.core ----------
@@ -610,38 +601,40 @@ func preloadMD5Core(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 	if err := s.PinTemp(tbl.Value()); err != nil {
 		return nil, err
 	}
-	setFn := func(name string, fn moelua.GoFunc) error {
-		fv, ferr := s.NewFunc("md5."+name, fn)
+	setFn := func(name string, fn moelua.GoFunc1) error {
+		fv, ferr := s.NewFunc1("md5."+name, fn)
 		if ferr != nil {
 			return ferr
 		}
 		return tbl.SetString(name, fv)
 	}
-	if err := setFn("sum", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+	if err := setFn("sum", func(st *moelua.State, args []moelua.Value) (moelua.Value, error) {
 		msg, err := st.CheckString(args, 1)
 		if err != nil {
-			return nil, err
+			return moelua.Nil(), err
 		}
 		sum := md5.Sum([]byte(msg))
-		return returnString(st, string(sum[:]))
+		return st.NewString(string(sum[:]))
 	}); err != nil {
 		return nil, err
 	}
-	if err := setFn("exor", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+	if err := setFn("exor", func(st *moelua.State, args []moelua.Value) (moelua.Value, error) {
 		s1, err := st.CheckString(args, 1)
 		if err != nil {
-			return nil, err
+			return moelua.Nil(), err
 		}
 		s2, err := st.CheckString(args, 2)
 		if err != nil {
-			return nil, err
+			return moelua.Nil(), err
 		}
 		if len(s1) != len(s2) {
-			return nil, errors.New("bad argument #2 to 'exor' (lengths must be equal)")
+			return moelua.Nil(), errors.New("bad argument #2 to 'exor' (lengths must be equal)")
 		}
 		out := make([]byte, len(s1))
-		subtle.XORBytes(out, []byte(s1), []byte(s2))
-		return returnString(st, string(out))
+		for i := range out {
+			out[i] = s1[i] ^ s2[i]
+		}
+		return st.NewString(string(out))
 	}); err != nil {
 		return nil, err
 	}
@@ -667,23 +660,23 @@ func preloadMD5Core(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 	return []moelua.Value{tbl.Value()}, nil
 }
 
-func lMD5Crypt(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+func lMD5Crypt(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	msg, err := s.CheckString(args, 1)
 	if err != nil {
-		return nil, err
+		return moelua.Nil(), err
 	}
 	key, err := s.CheckString(args, 2)
 	if err != nil {
-		return nil, err
+		return moelua.Nil(), err
 	}
 	if len(key) > 256 {
-		return nil, errors.New("key too long (> 256)")
+		return moelua.Nil(), errors.New("key too long (> 256)")
 	}
 	var seed []byte
 	if len(args) >= 3 && !args[2].IsNil() {
 		ss, err := s.CheckString(args, 3)
 		if err != nil {
-			return nil, err
+			return moelua.Nil(), err
 		}
 		seed = []byte(ss)
 	} else {
@@ -692,7 +685,7 @@ func lMD5Crypt(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 		seed = tmp[:]
 	}
 	if len(seed) > 16 {
-		return nil, errors.New("seed too long (> 16)")
+		return moelua.Nil(), errors.New("seed too long (> 16)")
 	}
 	block := make([]byte, 16+len(key))
 	copy(block[:len(seed)], seed)
@@ -711,27 +704,27 @@ func lMD5Crypt(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 		copy(block[:n], code[:n])
 		pos += n
 	}
-	return returnString(s, string(out))
+	return s.NewString(string(out))
 }
 
-func lMD5Decrypt(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+func lMD5Decrypt(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 	ct, err := s.CheckString(args, 1)
 	if err != nil {
-		return nil, err
+		return moelua.Nil(), err
 	}
 	key, err := s.CheckString(args, 2)
 	if err != nil {
-		return nil, err
+		return moelua.Nil(), err
 	}
 	if len(key) > 256 {
-		return nil, errors.New("key too long (> 256)")
+		return moelua.Nil(), errors.New("key too long (> 256)")
 	}
 	if len(ct) < 1 {
-		return nil, errors.New("invalid cyphered string")
+		return moelua.Nil(), errors.New("invalid cyphered string")
 	}
 	lseed := int(ct[0])
 	if lseed > 16 || len(ct) < lseed+1 {
-		return nil, errors.New("invalid cyphered string")
+		return moelua.Nil(), errors.New("invalid cyphered string")
 	}
 	seed := ct[1 : 1+lseed]
 	body := ct[1+lseed:]
@@ -751,5 +744,5 @@ func lMD5Decrypt(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 		copy(block[:n], body[pos:pos+n])
 		pos += n
 	}
-	return returnString(s, string(out))
+	return s.NewString(string(out))
 }

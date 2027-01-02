@@ -9,8 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	stdhttp "net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -43,7 +45,6 @@ type contribConfig struct {
 	baseTLS      *tls.Config
 	httpClient   *stdhttp.Client
 	maxBodyBytes int64
-	maxBodySet   bool
 }
 
 // WithBaseTLSConfig sets a base *tls.Config cloned for outbound HTTP/WebSocket
@@ -65,7 +66,6 @@ func WithHTTPClient(client *stdhttp.Client) Option {
 func WithDefaultMaxBodyBytes(n int64) Option {
 	return func(c *contribConfig) {
 		c.maxBodyBytes = n
-		c.maxBodySet = true
 	}
 }
 
@@ -82,7 +82,7 @@ func New(opts ...Option) *contrib.Contrib {
 		baseTLS = cfg.baseTLS.Clone()
 	}
 	maxBody := int64(defaultMaxBodyBytes)
-	if cfg.maxBodySet && cfg.maxBodyBytes != 0 {
+	if cfg.maxBodyBytes != 0 {
 		maxBody = cfg.maxBodyBytes
 	}
 	customClient := cfg.httpClient
@@ -213,28 +213,16 @@ func (m *httpManager) Close() error {
 		m.closed = true
 		m.closeCancel()
 
-		servers := make([]*httpServer, 0, len(m.servers))
-		for _, srv := range m.servers {
-			servers = append(servers, srv)
-		}
+		servers := slices.Collect(maps.Values(m.servers))
 		clear(m.servers)
 
-		exchanges := make([]*httpExchange, 0, len(m.exchanges))
-		for _, ex := range m.exchanges {
-			exchanges = append(exchanges, ex)
-		}
+		exchanges := slices.Collect(maps.Values(m.exchanges))
 		clear(m.exchanges)
 
-		streams := make([]*httpRespStream, 0, len(m.respStreams))
-		for _, st := range m.respStreams {
-			streams = append(streams, st)
-		}
+		streams := slices.Collect(maps.Values(m.respStreams))
 		clear(m.respStreams)
 
-		conns := make([]*wsConn, 0, len(m.wsConns))
-		for _, ws := range m.wsConns {
-			conns = append(conns, ws)
-		}
+		conns := slices.Collect(maps.Values(m.wsConns))
 		clear(m.wsConns)
 		m.mu.Unlock()
 
@@ -318,22 +306,14 @@ func (m *httpManager) cleanupDroppedEvent(ev *httpEvent) {
 	}
 }
 
-func managerFromState(s *moelua.State) (*httpManager, *runtime.Actor, error) {
+func preloadDriver(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 	actor, err := runtime.ActorFromState(s)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	mgr, ok := actor.Node().Ext[*httpManager](extKey)
 	if !ok || mgr == nil {
-		return nil, nil, errors.New("http contrib not initialized on node")
-	}
-	return mgr, actor, nil
-}
-
-func preloadDriver(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
-	mgr, _, err := managerFromState(s)
-	if err != nil {
-		return nil, err
+		return nil, errors.New("http contrib not initialized on node")
 	}
 	mark := s.PinTempMark()
 	defer s.UnpinTemp(mark)
@@ -669,12 +649,6 @@ func NewHandler(node *spacenet.Node, target string, opts ...HandlerOption) stdht
 					switch val := v.(type) {
 					case string:
 						w.Header().Set(ks, val)
-					case []any:
-						for _, elem := range val {
-							if s, ok := elem.(string); ok {
-								w.Header().Add(ks, s)
-							}
-						}
 					case map[any]any:
 						// Lua array tables decode to map[any]any with 1-based int64 keys.
 						for i := int64(1); ; i++ {

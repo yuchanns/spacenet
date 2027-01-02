@@ -5,7 +5,6 @@ mapping module paths and require targets from skynet / skynet.* to spacenet / sp
 Run with --check in CI to guarantee zero drift from transformed third_party/skynet sources.
 """
 import argparse
-import hashlib
 import re
 import sys
 from pathlib import Path
@@ -296,10 +295,6 @@ def transform_lua(rel: str, data: bytes) -> bytes:
     return transformed.encode("utf-8")
 
 
-def sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
 def prune_empty_dirs(root: Path) -> None:
     for d in sorted(root.rglob("*"), key=lambda p: len(p.parts), reverse=True):
         if d.is_dir():
@@ -347,7 +342,7 @@ def main() -> int:
                 if not dst.exists():
                     print(f"MISSING EMBED: {dst}", file=sys.stderr)
                     mismatches += 1
-                elif sha256_bytes(dst.read_bytes()) != sha256_bytes(want_bytes):
+                elif dst.read_bytes() != want_bytes:
                     print(f"DRIFT: {dst} != transformed {src}", file=sys.stderr)
                     mismatches += 1
             else:

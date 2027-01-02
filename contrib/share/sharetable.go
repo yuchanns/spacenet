@@ -50,6 +50,37 @@ func (c *stStateCache) release() {
 	}
 }
 
+func newWeakTable(s *moelua.State, hashHint int, mode string) (*moelua.Table, error) {
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
+
+	t, err := s.NewTable(0, hashHint)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.PinTemp(t.Value()); err != nil {
+		return nil, err
+	}
+	mt, err := s.NewTable(0, 1)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.PinTemp(mt.Value()); err != nil {
+		return nil, err
+	}
+	modeVal, err := s.NewString(mode)
+	if err != nil {
+		return nil, err
+	}
+	if err := mt.SetString("__mode", modeVal); err != nil {
+		return nil, err
+	}
+	if err := t.SetMetatable(mt); err != nil {
+		return nil, err
+	}
+	return t, nil
+}
+
 func getStateCache(s *moelua.State) (*stStateCache, error) {
 	reg := s.Registry()
 	if reg == nil {
@@ -64,51 +95,28 @@ func getStateCache(s *moelua.State) (*stStateCache, error) {
 			return c, nil
 		}
 	}
-	newWeak := func(mode string) (*moelua.Handle, error) {
-		mark := s.PinTempMark()
-		defer s.UnpinTemp(mark)
-
-		t, err := s.NewTable(0, 16)
+	newWeakPin := func(mode string) (*moelua.Handle, error) {
+		t, err := newWeakTable(s, 16, mode)
 		if err != nil {
-			return nil, err
-		}
-		if err := s.PinTemp(t.Value()); err != nil {
-			return nil, err
-		}
-		mt, err := s.NewTable(0, 1)
-		if err != nil {
-			return nil, err
-		}
-		if err := s.PinTemp(mt.Value()); err != nil {
-			return nil, err
-		}
-		modeVal, err := s.NewString(mode)
-		if err != nil {
-			return nil, err
-		}
-		if err := mt.SetString("__mode", modeVal); err != nil {
-			return nil, err
-		}
-		if err := t.SetMetatable(mt); err != nil {
 			return nil, err
 		}
 		return s.Pin(t.Value())
 	}
 	c := &stStateCache{}
 	var err error
-	if c.sharedReg, err = newWeak("k"); err != nil {
+	if c.sharedReg, err = newWeakPin("k"); err != nil {
 		c.release()
 		return nil, err
 	}
-	if c.proxies, err = newWeak("v"); err != nil {
+	if c.proxies, err = newWeakPin("v"); err != nil {
 		c.release()
 		return nil, err
 	}
-	if c.fnCache, err = newWeak("v"); err != nil {
+	if c.fnCache, err = newWeakPin("v"); err != nil {
 		c.release()
 		return nil, err
 	}
-	if c.fnRev, err = newWeak("k"); err != nil {
+	if c.fnRev, err = newWeakPin("k"); err != nil {
 		c.release()
 		return nil, err
 	}
@@ -174,7 +182,6 @@ const (
 type stFuncData struct {
 	id    int64
 	chunk *moelua.Chunk
-	size  int64
 }
 
 type stValue struct {
@@ -210,7 +217,6 @@ type stTableData struct {
 	udMap      map[uint64]int
 	tblMap     map[int64]int
 	funcMap    map[int64]int
-	selfBytes  int64
 	totalBytes int64
 }
 
@@ -277,19 +283,17 @@ func (td *stTableData) lookupIndex(st *moelua.State, k moelua.Value) (int, bool,
 		if math.IsNaN(f) {
 			return -1, false, nil
 		}
-		// Lua integer/float key equivalence: 1.0 == 1.
-		if f == math.Trunc(f) && f >= -9223372036854775808.0 && f < 9223372036854775808.0 {
+		// Lua integer/float key equivalence: 1.0 == 1, -0.0 == 0.
+		if iv, ok := k.ToInt(); ok {
 			if td.intMap != nil {
-				if idx, ok := td.intMap[int64(f)]; ok {
+				if idx, found := td.intMap[iv]; found {
 					return idx, true, nil
 				}
 			}
+			return -1, false, nil
 		}
 		if td.floatMap == nil {
 			return -1, false, nil
-		}
-		if f == 0 {
-			f = 0 // normalize -0.0 to +0.0
 		}
 		idx, ok := td.floatMap[math.Float64bits(f)]
 		return idx, ok, nil
@@ -385,9 +389,8 @@ func captureTable(s *moelua.State, tbl *moelua.Table, cs *captureState) (*stTabl
 		return existing, nil
 	}
 	out := &stTableData{
-		id:        nextSTTableID.Add(1),
-		seqLen:    tbl.Len(),
-		selfBytes: 64,
+		id:     nextSTTableID.Add(1),
+		seqLen: tbl.Len(),
 	}
 	cs.tables[id] = out
 	cs.totalBytes += 64
@@ -404,9 +407,7 @@ func captureTable(s *moelua.State, tbl *moelua.Table, cs *captureState) (*stTabl
 		idx := len(out.entries)
 		out.entries = append(out.entries, stKV{k: sk, v: sv})
 		out.addKeyIndex(sk, idx)
-		entryBytes := int64(32 + len(sk.s) + len(sv.s))
-		out.selfBytes += entryBytes
-		cs.totalBytes += entryBytes
+		cs.totalBytes += int64(32 + len(sk.s) + len(sv.s))
 		return nil
 	})
 	if err != nil {
@@ -420,14 +421,10 @@ func captureTable(s *moelua.State, tbl *moelua.Table, cs *captureState) (*stTabl
 // preserves float values verbatim without altering their numeric subtype.
 func captureKey(s *moelua.State, k moelua.Value, cs *captureState) (stValue, error) {
 	if k.IsFloat() {
-		f := k.Float()
-		if !math.IsNaN(f) && f == math.Trunc(f) && f >= -9223372036854775808.0 && f < 9223372036854775808.0 {
-			return stValue{kind: stInt, i: int64(f)}, nil
+		if iv, ok := k.ToInt(); ok {
+			return stValue{kind: stInt, i: iv}, nil
 		}
-		if f == 0 {
-			f = 0
-		}
-		return stValue{kind: stFloat, f: f}, nil
+		return stValue{kind: stFloat, f: k.Float()}, nil
 	}
 	return captureVal(s, k, cs)
 }
@@ -482,10 +479,9 @@ func captureVal(s *moelua.State, v moelua.Value, cs *captureState) (stValue, err
 		fd := &stFuncData{
 			id:    nextSTFuncID.Add(1),
 			chunk: ch,
-			size:  int64(len(bin)) + 64,
 		}
 		cs.funcs[id] = fd
-		cs.totalBytes += fd.size
+		cs.totalBytes += int64(len(bin)) + 64
 		return stValue{kind: stFunc, fn: fd}, nil
 	default:
 		return stValue{}, fmt.Errorf("Invalid type [%s]", v.TypeName())

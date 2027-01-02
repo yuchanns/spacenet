@@ -9,7 +9,6 @@ import (
 	"io/fs"
 	"maps"
 	"slices"
-	"sort"
 
 	"github.com/yuchanns/moelua"
 	"github.com/yuchanns/spacenet/runtime"
@@ -209,16 +208,11 @@ func Resolve(contribs []*Contrib) ([]*Contrib, error) {
 		}
 	}
 
-	order := make([]string, 0, len(byName))
-	for name := range byName {
-		order = append(order, name)
-	}
-	sort.Strings(order)
+	order := slices.Sorted(maps.Keys(byName))
 
 	const (
-		unvisited = 0
-		visiting  = 1
-		visited   = 2
+		visiting = 1
+		visited  = 2
 	)
 	state := make(map[string]int, len(byName))
 	var sorted []*Contrib
@@ -230,12 +224,9 @@ func Resolve(contribs []*Contrib) ([]*Contrib, error) {
 		case visiting:
 			return fmt.Errorf("spacenet: cyclic contrib dependency involving %q", name)
 		}
-		c, ok := byName[name]
-		if !ok {
-			return fmt.Errorf("spacenet: missing required contrib dependency %q", name)
-		}
+		c := byName[name]
 		state[name] = visiting
-		for _, dep := range c.Dependencies() {
+		for _, dep := range c.deps {
 			if dep == nil {
 				continue
 			}

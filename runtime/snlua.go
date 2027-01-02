@@ -162,7 +162,9 @@ func (n *Node) buildLuaTemplate(pluginPreloads map[string]moelua.GoFunc) (*moelu
 		moelua.WithPreload("spacenet.core", n.preloadCore),
 	}
 	for name, loader := range pluginPreloads {
-		opts = append(opts, moelua.WithPreload(name, loader))
+		if name != "" && loader != nil {
+			opts = append(opts, moelua.WithPreload(name, loader))
+		}
 	}
 
 	return moelua.NewTemplate(func(s *moelua.State) error {
@@ -495,10 +497,10 @@ func (l *snluaService) Init(actor *Actor, param string) error {
 		moelua.WithNoEnv(),
 		moelua.WithWarnFunc(l.warn.warn),
 	}
-	if n.cfg.Output != nil {
-		opts = append(opts, moelua.WithOutput(n.cfg.Output))
+	if n.output != nil {
+		opts = append(opts, moelua.WithOutput(n.output))
 	}
-	if n.cfg.JIT {
+	if n.jit {
 		opts = append(opts, moelua.WithJIT())
 	}
 	s, err := n.tmpl.NewState(opts...)
@@ -1863,41 +1865,28 @@ func (n *Node) resolveMsgSlice(s *moelua.State, actor *Actor, v moelua.Value, sz
 			return nil, nil
 		}
 		kind, _, _ := SplitToken(tok)
+		var data []byte
+		var found bool
 		switch kind {
 		case KindDispatchSlot:
 			if actor != nil {
-				if data, _, ok := actor.borrow.Read(tok); ok {
-					if sz > len(data) {
-						return nil, fmt.Errorf("message size %d exceeds buffer length %d", sz, len(data))
-					}
-					if sz >= 0 {
-						return data[:sz], nil
-					}
-					return data, nil
-				}
+				data, _, found = actor.borrow.Read(tok)
 			}
 		case KindMsgBuf:
-			if data, ok := n.msgs.Borrow(tok); ok {
-				if sz > len(data) {
-					return nil, fmt.Errorf("message size %d exceeds buffer length %d", sz, len(data))
-				}
-				if sz >= 0 {
-					return data[:sz], nil
-				}
-				return data, nil
-			}
+			data, found = n.msgs.Borrow(tok)
 		case KindMulticastBuf:
-			if data, ok := n.objs.BorrowReadOnly(tok); ok {
-				if sz > len(data) {
-					return nil, fmt.Errorf("message size %d exceeds buffer length %d", sz, len(data))
-				}
-				if sz >= 0 {
-					return data[:sz], nil
-				}
-				return data, nil
-			}
+			data, found = n.objs.BorrowReadOnly(tok)
 		}
-		return nil, fmt.Errorf("invalid or freed message buffer token 0x%x", tok)
+		if !found {
+			return nil, fmt.Errorf("invalid or freed message buffer token 0x%x", tok)
+		}
+		if sz > len(data) {
+			return nil, fmt.Errorf("message size %d exceeds buffer length %d", sz, len(data))
+		}
+		if sz >= 0 {
+			return data[:sz], nil
+		}
+		return data, nil
 	}
 	return nil, fmt.Errorf("expected string or lightuserdata, got %s", v.TypeName())
 }
@@ -1991,9 +1980,6 @@ func (n *Node) coreUnpackN(s *moelua.State, actor *Actor, args []moelua.Value) (
 		}
 		if sz < 0 {
 			return nil, s.ArgError(2, "non-negative integer expected")
-		}
-		if len(args) == 0 {
-			return nil, s.Errorf("deserialize null pointer")
 		}
 		tok, ok := ExtractToken(args[0])
 		if !ok || tok == 0 {

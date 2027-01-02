@@ -97,11 +97,6 @@ func preloadClusterCore(s *moelua.State, _ []moelua.Value) ([]moelua.Value, erro
 	return []moelua.Value{tbl.Value()}, nil
 }
 
-func putHeader(buf []byte, sz int) {
-	buf[0] = byte(sz >> 8)
-	buf[1] = byte(sz)
-}
-
 // packRequest validates argument types and buffer bounds BEFORE taking ownership
 // of msg, then transfers/frees msg matching lualib-src/lua-cluster.c:172-204.
 func packRequest(node *runtime.Node, s *moelua.State, args []moelua.Value, isPush bool) ([]moelua.Value, error) {
@@ -152,7 +147,7 @@ func packRequest(node *runtime.Node, s *moelua.State, args []moelua.Value, isPus
 		addr := uint32(rawAddr)
 		if sz < multiPart {
 			firstPkt = make([]byte, int(sz)+11)
-			putHeader(firstPkt, int(sz)+9)
+			binary.BigEndian.PutUint16(firstPkt[:2], uint16(int(sz)+9))
 			firstPkt[2] = 0
 			binary.LittleEndian.PutUint32(firstPkt[3:7], addr)
 			sessVal := session
@@ -164,7 +159,7 @@ func packRequest(node *runtime.Node, s *moelua.State, args []moelua.Value, isPus
 		} else {
 			multiParts = int((sz-1)/multiPart + 1)
 			firstPkt = make([]byte, 15)
-			putHeader(firstPkt, 13)
+			binary.BigEndian.PutUint16(firstPkt[:2], 13)
 			if isPush {
 				firstPkt[2] = 0x41
 			} else {
@@ -178,14 +173,14 @@ func packRequest(node *runtime.Node, s *moelua.State, args []moelua.Value, isPus
 		if !args[0].IsString() {
 			return nil, fmt.Errorf("name is not a string, it's a %s", args[0].TypeName())
 		}
-		name, _ := s.ToString(args[0])
+		name, _ := s.StringView(args[0])
 		if len(name) < 1 || len(name) > 255 {
 			return nil, fmt.Errorf("name length is invalid, must be between 1 and 255 characters: %s", name)
 		}
 		nlen := len(name)
 		if sz < multiPart {
 			firstPkt = make([]byte, int(sz)+8+nlen)
-			putHeader(firstPkt, int(sz)+6+nlen)
+			binary.BigEndian.PutUint16(firstPkt[:2], uint16(int(sz)+6+nlen))
 			firstPkt[2] = 0x80
 			firstPkt[3] = byte(nlen)
 			copy(firstPkt[4:4+nlen], name)
@@ -198,7 +193,7 @@ func packRequest(node *runtime.Node, s *moelua.State, args []moelua.Value, isPus
 		} else {
 			multiParts = int((sz-1)/multiPart + 1)
 			firstPkt = make([]byte, 12+nlen)
-			putHeader(firstPkt, 10+nlen)
+			binary.BigEndian.PutUint16(firstPkt[:2], uint16(10+nlen))
 			if isPush {
 				firstPkt[2] = 0xc1
 			} else {
@@ -249,7 +244,7 @@ func packRequest(node *runtime.Node, s *moelua.State, args []moelua.Value, isPus
 				tag = 3
 			}
 			pkt := make([]byte, len(chunk)+7)
-			putHeader(pkt, len(chunk)+5)
+			binary.BigEndian.PutUint16(pkt[:2], uint16(len(chunk)+5))
 			pkt[2] = tag
 			binary.LittleEndian.PutUint32(pkt[3:7], session)
 			copy(pkt[7:], chunk)
@@ -279,7 +274,7 @@ func lPackTrace(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 		return nil, fmt.Errorf("trace tag is too long : %d", len(tag))
 	}
 	buf := make([]byte, len(tag)+3)
-	putHeader(buf, len(tag)+1)
+	binary.BigEndian.PutUint16(buf[:2], uint16(len(tag)+1))
 	buf[2] = 4
 	copy(buf[3:], tag)
 	sv, err := s.NewString(string(buf))
@@ -312,36 +307,29 @@ func readInputBytes(node *runtime.Node, s *moelua.State, args []moelua.Value, id
 			}
 			return nil, nil
 		}
+		var b []byte
+		var found bool
 		kind, _, _ := runtime.SplitToken(tok)
 		switch kind {
 		case runtime.KindMsgBuf:
-			if b, ok := node.Msgs().Borrow(tok); ok {
-				if rawSz > int64(len(b)) {
-					return nil, errors.New("lightuserdata size exceeds buffer length")
-				}
-				return b[:rawSz], nil
-			}
+			b, found = node.Msgs().Borrow(tok)
 		case runtime.KindDispatchSlot:
 			if a, err := runtime.ActorFromState(s); err == nil {
-				if b, _, ok := a.Borrow().Read(tok); ok {
-					if rawSz > int64(len(b)) {
-						return nil, errors.New("lightuserdata size exceeds buffer length")
-					}
-					return b[:rawSz], nil
-				}
+				b, _, found = a.Borrow().Read(tok)
 			}
 		case runtime.KindMulticastBuf:
-			if b, ok := node.Objs().BorrowReadOnly(tok); ok {
-				if rawSz > int64(len(b)) {
-					return nil, errors.New("lightuserdata size exceeds buffer length")
-				}
-				return b[:rawSz], nil
-			}
+			b, found = node.Objs().BorrowReadOnly(tok)
 		}
-		return nil, errors.New("invalid lightuserdata buffer")
+		if !found {
+			return nil, errors.New("invalid lightuserdata buffer")
+		}
+		if rawSz > int64(len(b)) {
+			return nil, errors.New("lightuserdata size exceeds buffer length")
+		}
+		return b[:rawSz], nil
 	}
 	if v.IsString() {
-		str, _ := s.ToString(v)
+		str, _ := s.StringView(v)
 		return []byte(str), nil
 	}
 	if allowNumberAsString {
@@ -525,7 +513,7 @@ func packResponse(node *runtime.Node, s *moelua.State, args []moelua.Value) ([]m
 		}
 
 		begin := make([]byte, 11)
-		putHeader(begin, 9)
+		binary.BigEndian.PutUint16(begin[:2], 9)
 		binary.LittleEndian.PutUint32(begin[2:6], session)
 		begin[6] = 2
 		binary.LittleEndian.PutUint32(begin[7:11], uint32(len(msg)))
@@ -551,7 +539,7 @@ func packResponse(node *runtime.Node, s *moelua.State, args []moelua.Value) ([]m
 				tag = 4
 			}
 			pkt := make([]byte, len(chunk)+7)
-			putHeader(pkt, len(chunk)+5)
+			binary.BigEndian.PutUint16(pkt[:2], uint16(len(chunk)+5))
 			binary.LittleEndian.PutUint32(pkt[2:6], session)
 			pkt[6] = tag
 			copy(pkt[7:], chunk)
@@ -567,7 +555,7 @@ func packResponse(node *runtime.Node, s *moelua.State, args []moelua.Value) ([]m
 	}
 
 	pkt := make([]byte, len(msg)+7)
-	putHeader(pkt, len(msg)+5)
+	binary.BigEndian.PutUint16(pkt[:2], uint16(len(msg)+5))
 	binary.LittleEndian.PutUint32(pkt[2:6], session)
 	if okFlag {
 		pkt[6] = 1
@@ -590,29 +578,28 @@ func lUnpackResponse(s *moelua.State, args []moelua.Value) ([]moelua.Value, erro
 	if len(buf) < 5 {
 		return nil, nil
 	}
-	raw := []byte(buf)
-	session := binary.LittleEndian.Uint32(raw[0:4])
-	switch raw[4] {
+	session := uint32(buf[0]) | uint32(buf[1])<<8 | uint32(buf[2])<<16 | uint32(buf[3])<<24
+	switch buf[4] {
 	case 0:
-		sv, err := s.NewString(string(raw[5:]))
+		sv, err := s.NewString(buf[5:])
 		if err != nil {
 			return nil, err
 		}
 		return []moelua.Value{moelua.Int(int64(session)), moelua.Bool(false), sv}, nil
 	case 1, 4:
-		sv, err := s.NewString(string(raw[5:]))
+		sv, err := s.NewString(buf[5:])
 		if err != nil {
 			return nil, err
 		}
 		return []moelua.Value{moelua.Int(int64(session)), moelua.Bool(true), sv}, nil
 	case 2:
-		if len(raw) != 9 {
+		if len(buf) != 9 {
 			return nil, nil
 		}
-		sz := binary.LittleEndian.Uint32(raw[5:9])
+		sz := uint32(buf[5]) | uint32(buf[6])<<8 | uint32(buf[7])<<16 | uint32(buf[8])<<24
 		return []moelua.Value{moelua.Int(int64(session)), moelua.Bool(true), moelua.Int(int64(sz)), moelua.Bool(true)}, nil
 	case 3:
-		sv, err := s.NewString(string(raw[5:]))
+		sv, err := s.NewString(buf[5:])
 		if err != nil {
 			return nil, err
 		}
@@ -720,7 +707,7 @@ func lIsName(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 	if len(args) < 1 || !args[0].IsString() {
 		return nil, nil
 	}
-	if name, ok := s.ToString(args[0]); ok && strings.HasPrefix(name, "@") {
+	if name, ok := s.StringView(args[0]); ok && strings.HasPrefix(name, "@") {
 		return []moelua.Value{moelua.Bool(true)}, nil
 	}
 	return nil, nil

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/yuchanns/moelua"
+	"github.com/yuchanns/spacenet/runtime"
 )
 
 type clientResponse struct {
@@ -161,7 +162,7 @@ func (m *httpManager) lRequest(s *moelua.State, args []moelua.Value) ([]moelua.V
 	if !args[1].IsTable() {
 		return nil, errors.New("request opts must be a table")
 	}
-	_, actor, err := managerFromState(s)
+	actor, err := runtime.ActorFromState(s)
 	if err != nil {
 		return nil, err
 	}
@@ -241,22 +242,15 @@ func (m *httpManager) lRequest(s *moelua.State, args []moelua.Value) ([]moelua.V
 		return []moelua.Value{moelua.Bool(false), mustString(s, err.Error())}, nil
 	}
 
-	var customTLS *tlsConfigWrapper
+	var customTr *stdhttp.Transport
 	if tlsO != nil {
 		tlsCfg, terr := buildClientTLSConfig(m.baseTLS, m.node, tlsO)
 		if terr != nil {
 			return []moelua.Value{moelua.Bool(false), mustString(s, terr.Error())}, nil
 		}
-		tr := stdhttp.DefaultTransport.(*stdhttp.Transport).Clone()
-		tr.TLSClientConfig = tlsCfg
-		tr.ForceAttemptHTTP2 = true
-		customTLS = &tlsConfigWrapper{
-			client: &stdhttp.Client{
-				Transport:     tr,
-				CheckRedirect: checkRedirectFunc,
-			},
-			tr: tr,
-		}
+		customTr = stdhttp.DefaultTransport.(*stdhttp.Transport).Clone()
+		customTr.TLSClientConfig = tlsCfg
+		customTr.ForceAttemptHTTP2 = true
 	}
 
 	owner := actor.Handle()
@@ -282,8 +276,8 @@ func (m *httpManager) lRequest(s *moelua.State, args []moelua.Value) ([]moelua.V
 		cleanup := func() {
 			stopClose()
 			cancel()
-			if customTLS != nil {
-				customTLS.tr.CloseIdleConnections()
+			if customTr != nil {
+				customTr.CloseIdleConnections()
 			}
 		}
 
@@ -310,8 +304,11 @@ func (m *httpManager) lRequest(s *moelua.State, args []moelua.Value) ([]moelua.V
 		}
 
 		client := m.defaultClient
-		if customTLS != nil {
-			client = customTLS.client
+		if customTr != nil {
+			client = &stdhttp.Client{
+				Transport:     customTr,
+				CheckRedirect: checkRedirectFunc,
+			}
 		}
 		resp, derr := client.Do(req)
 		if derr != nil {
@@ -330,8 +327,8 @@ func (m *httpManager) lRequest(s *moelua.State, args []moelua.Value) ([]moelua.V
 				maxBytes: maxBody,
 				onClose: func() {
 					stopClose()
-					if customTLS != nil {
-						customTLS.tr.CloseIdleConnections()
+					if customTr != nil {
+						customTr.CloseIdleConnections()
 					}
 				},
 			}
@@ -381,11 +378,6 @@ func (m *httpManager) lRequest(s *moelua.State, args []moelua.Value) ([]moelua.V
 	return []moelua.Value{moelua.Bool(true)}, nil
 }
 
-type tlsConfigWrapper struct {
-	client *stdhttp.Client
-	tr     *stdhttp.Transport
-}
-
 // lRespRead(stream_id, op_id, max_bytes) reads one chunk from a streaming HTTP response body.
 func (m *httpManager) lRespRead(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 	if len(args) < 2 {
@@ -410,7 +402,7 @@ func (m *httpManager) lRespRead(s *moelua.State, args []moelua.Value) ([]moelua.
 		}
 		chunkSize = int(n)
 	}
-	_, actor, err := managerFromState(s)
+	actor, err := runtime.ActorFromState(s)
 	if err != nil {
 		return nil, err
 	}
@@ -470,12 +462,15 @@ func (m *httpManager) lRespRead(s *moelua.State, args []moelua.Value) ([]moelua.
 		}
 		st.mu.Unlock()
 
-		if overLimit {
+		closeStream := func() {
 			if taken := m.takeRespStream(st.id); taken != nil {
 				taken.close()
 			} else {
 				st.close()
 			}
+		}
+		if overLimit {
+			closeStream()
 			m.pushOpResult(owner, reqOpID, false, nil, fmt.Sprintf("response body exceeds max_body_bytes (%d)", st.maxBytes), nil)
 			return
 		}
@@ -486,19 +481,10 @@ func (m *httpManager) lRespRead(s *moelua.State, args []moelua.Value) ([]moelua.
 			m.pushOpResult(owner, reqOpID, true, buf[:n], "", nil)
 			return
 		}
+		closeStream()
 		if errors.Is(rerr, io.EOF) {
-			if taken := m.takeRespStream(st.id); taken != nil {
-				taken.close()
-			} else {
-				st.close()
-			}
 			m.pushOpResult(owner, reqOpID, true, nil, "", nil)
 			return
-		}
-		if taken := m.takeRespStream(st.id); taken != nil {
-			taken.close()
-		} else {
-			st.close()
 		}
 		m.pushOpResult(owner, reqOpID, false, nil, rerr.Error(), nil)
 	}()
@@ -515,7 +501,7 @@ func (m *httpManager) lRespClose(s *moelua.State, args []moelua.Value) ([]moelua
 	if err != nil {
 		return nil, err
 	}
-	_, actor, err := managerFromState(s)
+	actor, err := runtime.ActorFromState(s)
 	if err != nil {
 		return nil, err
 	}
@@ -690,18 +676,9 @@ func lURLEncodeQuery(s *moelua.State, args []moelua.Value) ([]moelua.Value, erro
 	}
 	tbl := s.TableOf(args[0])
 	vals := make(url.Values)
-	key := moelua.Nil()
-	for {
-		nk, nv, ok, err := tbl.Next(key)
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			break
-		}
-		key = nk
+	if err := tbl.ForEach(func(nk, nv moelua.Value) error {
 		if !nk.IsString() {
-			return nil, errors.New("query key must be a string")
+			return errors.New("query key must be a string")
 		}
 		k, _ := s.ToString(nk)
 		switch {
@@ -715,8 +692,11 @@ func lURLEncodeQuery(s *moelua.State, args []moelua.Value) ([]moelua.Value, erro
 				vals.Add(k, s.FormatValue(elem))
 			}
 		default:
-			return nil, fmt.Errorf("unsupported query value type for key %q", k)
+			return fmt.Errorf("unsupported query value type for key %q", k)
 		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 	out, err := s.NewString(vals.Encode())
 	if err != nil {

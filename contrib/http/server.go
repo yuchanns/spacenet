@@ -15,6 +15,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/yuchanns/moelua"
+	"github.com/yuchanns/spacenet/runtime"
 )
 
 type onceListener struct {
@@ -36,14 +37,14 @@ type httpServer struct {
 	owner             uint32
 	actorCtx          context.Context
 	ln                net.Listener
-	addr              string
 	httpSrv           *stdhttp.Server
 	tlsCfg            *tls.Config
 	maxBodyBytes      int64
 	streamRequestBody bool
 
 	closeOnce sync.Once
-	closed    bool // guarded by mgr.mu
+	closed    bool        // guarded by mgr.mu
+	stopActor func() bool // guarded by mgr.mu
 	closedCh  chan struct{}
 }
 
@@ -59,6 +60,8 @@ func (srv *httpServer) detachAndCloseWebSocketsAsync() <-chan struct{} {
 	srv.mgr.mu.Lock()
 	srv.closed = true
 	delete(srv.mgr.servers, srv.id)
+	stopActor := srv.stopActor
+	srv.stopActor = nil
 	var conns []*wsConn
 	for id, ws := range srv.mgr.wsConns {
 		if ws.serverID == srv.id {
@@ -67,6 +70,9 @@ func (srv *httpServer) detachAndCloseWebSocketsAsync() <-chan struct{} {
 		}
 	}
 	srv.mgr.mu.Unlock()
+	if stopActor != nil {
+		stopActor()
+	}
 
 	done := make(chan struct{})
 	if len(conns) == 0 {
@@ -262,7 +268,6 @@ type httpExchange struct {
 	mgr      *httpManager
 	serverID uint64
 	owner    uint32
-	actorCtx context.Context
 
 	mu          sync.Mutex
 	closed      bool
@@ -287,7 +292,6 @@ func newHTTPExchange(mgr *httpManager, srv *httpServer, reqBody io.Reader, write
 		mgr:      mgr,
 		serverID: srv.id,
 		owner:    srv.owner,
-		actorCtx: srv.actorCtx,
 		writer:   writer,
 		notifyCh: make(chan struct{}, 1),
 		reqBody:  reqBody,
@@ -765,6 +769,7 @@ func (m *httpManager) addServer(srv *httpServer) bool {
 		return false
 	}
 	m.servers[srv.id] = srv
+	srv.stopActor = context.AfterFunc(srv.actorCtx, srv.closeImmediate)
 	return true
 }
 
@@ -803,7 +808,7 @@ func (m *httpManager) lListen(s *moelua.State, args []moelua.Value) ([]moelua.Va
 	if err != nil {
 		return nil, err
 	}
-	_, actor, err := managerFromState(s)
+	actor, err := runtime.ActorFromState(s)
 	if err != nil {
 		return nil, err
 	}
@@ -881,7 +886,6 @@ func (m *httpManager) lListen(s *moelua.State, args []moelua.Value) ([]moelua.Va
 		owner:             actor.Handle(),
 		actorCtx:          actor.Context(),
 		ln:                ln,
-		addr:              ln.Addr().String(),
 		tlsCfg:            tlsCfg,
 		maxBodyBytes:      maxBody,
 		streamRequestBody: streamReqBody,
@@ -906,18 +910,9 @@ func (m *httpManager) lListen(s *moelua.State, args []moelua.Value) ([]moelua.Va
 		return []moelua.Value{moelua.Nil(), mustString(s, "http manager closed")}, nil
 	}
 
-	go func() {
-		select {
-		case <-srv.actorCtx.Done():
-			srv.closeImmediate()
-		case <-m.closeCtx.Done():
-			srv.closeImmediate()
-		case <-srv.closedCh:
-		}
-	}()
 	go srv.serve()
 
-	addrVal, serr := s.NewString(srv.addr)
+	addrVal, serr := s.NewString(ln.Addr().String())
 	if serr != nil {
 		srv.closeImmediate()
 		return nil, serr
@@ -946,7 +941,7 @@ func (m *httpManager) lServerClose(s *moelua.State, args []moelua.Value) ([]moel
 		}
 		timeoutMs = t
 	}
-	_, actor, err := managerFromState(s)
+	actor, err := runtime.ActorFromState(s)
 	if err != nil {
 		return nil, err
 	}
@@ -979,7 +974,7 @@ func (m *httpManager) lServerCloseNow(s *moelua.State, args []moelua.Value) ([]m
 	if err != nil {
 		return nil, err
 	}
-	_, actor, err := managerFromState(s)
+	actor, err := runtime.ActorFromState(s)
 	if err != nil {
 		return nil, err
 	}
@@ -990,7 +985,7 @@ func (m *httpManager) lServerCloseNow(s *moelua.State, args []moelua.Value) ([]m
 }
 
 func (m *httpManager) checkExchangeOwner(s *moelua.State, exID int64) (*httpExchange, error) {
-	_, actor, err := managerFromState(s)
+	actor, err := runtime.ActorFromState(s)
 	if err != nil {
 		return nil, err
 	}
@@ -1251,7 +1246,7 @@ func (m *httpManager) lResAbort(s *moelua.State, args []moelua.Value) ([]moelua.
 	if err != nil {
 		return nil, err
 	}
-	_, actor, err := managerFromState(s)
+	actor, err := runtime.ActorFromState(s)
 	if err != nil {
 		return nil, err
 	}

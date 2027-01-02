@@ -282,14 +282,8 @@ func optInt64Field(tbl *moelua.Table, key string, def int64) (int64, bool, error
 	if v.IsNil() {
 		return def, false, nil
 	}
-	if v.IsInt() {
-		return v.Int(), true, nil
-	}
-	if v.IsFloat() {
-		f := v.Float()
-		if f == float64(int64(f)) {
-			return int64(f), true, nil
-		}
+	if iv, ok := v.ToInt(); ok {
+		return iv, true, nil
 	}
 	return 0, false, fmt.Errorf("field %q must be an integer", key)
 }
@@ -324,22 +318,13 @@ func parseHeadersTable(s *moelua.State, val moelua.Value) (stdhttp.Header, error
 	}
 	tbl := s.TableOf(val)
 	hdrs := make(stdhttp.Header)
-	key := moelua.Nil()
-	for {
-		nk, nv, ok, err := tbl.Next(key)
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			break
-		}
-		key = nk
+	err := tbl.ForEach(func(nk, nv moelua.Value) error {
 		if !nk.IsString() {
-			return nil, errors.New("header name must be a string")
+			return errors.New("header name must be a string")
 		}
 		name, _ := s.ToString(nk)
 		if name == "" {
-			continue
+			return nil
 		}
 		switch {
 		case nv.IsString() || nv.IsNumber():
@@ -352,12 +337,16 @@ func parseHeadersTable(s *moelua.State, val moelua.Value) (stdhttp.Header, error
 				if elem.IsString() || elem.IsNumber() {
 					hdrs.Add(name, s.FormatValue(elem))
 				} else {
-					return nil, fmt.Errorf("header %q[%d] must be a string", name, i)
+					return fmt.Errorf("header %q[%d] must be a string", name, i)
 				}
 			}
 		default:
-			return nil, fmt.Errorf("header %q value must be a string or array of strings", name)
+			return fmt.Errorf("header %q value must be a string or array of strings", name)
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return hdrs, nil
 }

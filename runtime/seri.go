@@ -44,6 +44,13 @@ func combineType(t, v byte) byte {
 	return t | (v << 3)
 }
 
+func putSeriBuf(bp *[]byte, buf []byte) {
+	if cap(buf) <= 64*1024 {
+		*bp = buf[:0]
+		seriBufPool.Put(bp)
+	}
+}
+
 // PackLuaValues serializes Lua values into Skynet's exact binary wire format.
 func PackLuaValues(s *moelua.State, vals []moelua.Value) ([]byte, error) {
 	if len(vals) == 0 {
@@ -55,10 +62,7 @@ func PackLuaValues(s *moelua.State, vals []moelua.Value) ([]byte, error) {
 	for _, v := range vals {
 		buf, err = packOneLua(s, buf, v, 0)
 		if err != nil {
-			if cap(buf) <= 64*1024 {
-				*bp = buf[:0]
-				seriBufPool.Put(bp)
-			}
+			putSeriBuf(bp, buf)
 			return nil, err
 		}
 	}
@@ -67,10 +71,7 @@ func PackLuaValues(s *moelua.State, vals []moelua.Value) ([]byte, error) {
 		out = make([]byte, len(buf))
 		copy(out, buf)
 	}
-	if cap(buf) <= 64*1024 {
-		*bp = buf[:0]
-		seriBufPool.Put(bp)
-	}
+	putSeriBuf(bp, buf)
 	return out, nil
 }
 
@@ -142,20 +143,20 @@ func appendSeriReal(buf []byte, f float64) []byte {
 	return binary.LittleEndian.AppendUint64(buf, math.Float64bits(f))
 }
 
-func appendSeriString(buf []byte, str string) []byte {
-	n := len(str)
+func appendSeriStringHeader(buf []byte, n int) []byte {
 	if n < seriMaxCookie {
-		buf = append(buf, combineType(seriTypeShortString, byte(n)))
-		return append(buf, str...)
+		return append(buf, combineType(seriTypeShortString, byte(n)))
 	}
 	if n < 0x10000 {
 		buf = append(buf, combineType(seriTypeLongString, 2))
-		buf = binary.LittleEndian.AppendUint16(buf, uint16(n))
-	} else {
-		buf = append(buf, combineType(seriTypeLongString, 4))
-		buf = binary.LittleEndian.AppendUint32(buf, uint32(n))
+		return binary.LittleEndian.AppendUint16(buf, uint16(n))
 	}
-	return append(buf, str...)
+	buf = append(buf, combineType(seriTypeLongString, 4))
+	return binary.LittleEndian.AppendUint32(buf, uint32(n))
+}
+
+func appendSeriString(buf []byte, str string) []byte {
+	return append(appendSeriStringHeader(buf, len(str)), str...)
 }
 
 func packTableLua(s *moelua.State, buf []byte, tblVal moelua.Value, tbl *moelua.Table, depth int) ([]byte, error) {
@@ -340,6 +341,50 @@ func (r *seriReader) readInt(cookie byte) (int64, error) {
 	}
 }
 
+func (r *seriReader) readLongString(cookie byte) ([]byte, error) {
+	var n int
+	switch cookie {
+	case 2:
+		sl, err := r.readSlice(2)
+		if err != nil {
+			return nil, err
+		}
+		n = int(binary.LittleEndian.Uint16(sl))
+	case 4:
+		sl, err := r.readSlice(4)
+		if err != nil {
+			return nil, err
+		}
+		n = int(binary.LittleEndian.Uint32(sl))
+	default:
+		return nil, fmt.Errorf("Invalid serialize stream long string cookie %d", cookie)
+	}
+	return r.readSlice(n)
+}
+
+func (r *seriReader) readTableArraySize(cookie byte) (int64, error) {
+	arrSize := int64(cookie)
+	if cookie == seriMaxCookie-1 {
+		tb, err := r.readByte()
+		if err != nil {
+			return 0, err
+		}
+		if (tb&7) != seriTypeNumber || (tb>>3) == seriNumberReal {
+			return 0, errors.New("Invalid serialize stream table array size")
+		}
+		arrSize, err = r.readInt(tb >> 3)
+		if err != nil {
+			return 0, err
+		}
+	}
+	// Every serialized element requires at least 1 byte on the wire, so
+	// arrSize > remaining bytes cannot be valid and must not allocate.
+	if arrSize < 0 || arrSize > int64(len(r.buf)-r.pos) {
+		return 0, fmt.Errorf("Invalid serialize stream array size %d", arrSize)
+	}
+	return arrSize, nil
+}
+
 // UnpackLuaValues decodes all values from a Skynet lua-seri byte stream.
 // All decoded GC-managed Lua values remain rooted on s's tempRoots stack for
 // the entire unpack batch so emergency GC triggered by later elements cannot
@@ -348,29 +393,8 @@ func UnpackLuaValues(s *moelua.State, data []byte) ([]moelua.Value, error) {
 	if len(data) == 0 {
 		return nil, nil
 	}
-	mark := s.PinTempMark()
-	defer s.UnpinTemp(mark)
-
-	r := seriReader{buf: data}
-	out := make([]moelua.Value, 0, 4)
-	for i := 0; r.pos < len(r.buf); i++ {
-		if i%8 == 7 {
-			if err := s.CheckStack(seriMinStack, ""); err != nil {
-				return nil, err
-			}
-		}
-		v, err := unpackOneLua(s, &r)
-		if err != nil {
-			return nil, err
-		}
-		if v.IsGCObject() {
-			if err := s.PinTemp(v); err != nil {
-				return nil, err
-			}
-		}
-		out = append(out, v)
-	}
-	return out, nil
+	_, vals, err := UnpackLuaValuesN(s, data, 0, -1)
+	return vals, err
 }
 
 // UnpackLuaValuesN decodes up to limit values starting at byte offset,
@@ -474,23 +498,7 @@ func unpackOneLua(s *moelua.State, r *seriReader) (moelua.Value, error) {
 				return moelua.Nil(), err
 			}
 		case seriTypeLongString:
-			var n int
-			if cookie == 2 {
-				sl, err := r.readSlice(2)
-				if err != nil {
-					return moelua.Nil(), err
-				}
-				n = int(binary.LittleEndian.Uint16(sl))
-			} else if cookie == 4 {
-				sl, err := r.readSlice(4)
-				if err != nil {
-					return moelua.Nil(), err
-				}
-				n = int(binary.LittleEndian.Uint32(sl))
-			} else {
-				return moelua.Nil(), fmt.Errorf("Invalid serialize stream long string cookie %d", cookie)
-			}
-			sl, err := r.readSlice(n)
+			sl, err := r.readLongString(cookie)
 			if err != nil {
 				return moelua.Nil(), err
 			}
@@ -499,24 +507,9 @@ func unpackOneLua(s *moelua.State, r *seriReader) (moelua.Value, error) {
 				return moelua.Nil(), err
 			}
 		case seriTypeTable:
-			arrSize := int64(cookie)
-			if cookie == seriMaxCookie-1 {
-				tb, err := r.readByte()
-				if err != nil {
-					return moelua.Nil(), err
-				}
-				if (tb&7) != seriTypeNumber || (tb>>3) == seriNumberReal {
-					return moelua.Nil(), errors.New("Invalid serialize stream table array size")
-				}
-				arrSize, err = r.readInt(tb >> 3)
-				if err != nil {
-					return moelua.Nil(), err
-				}
-			}
-			// Every serialized element requires at least 1 byte on the wire, so
-			// arrSize > remaining bytes cannot be valid and must not allocate.
-			if arrSize < 0 || arrSize > int64(len(r.buf)-r.pos) {
-				return moelua.Nil(), fmt.Errorf("Invalid serialize stream array size %d", arrSize)
+			arrSize, err := r.readTableArraySize(cookie)
+			if err != nil {
+				return moelua.Nil(), err
 			}
 			if err := s.CheckStack(seriMinStack+len(frames)*2, ""); err != nil {
 				return moelua.Nil(), err
@@ -610,10 +603,7 @@ func PackGoValues(vals ...any) ([]byte, error) {
 	for _, v := range vals {
 		buf, err = packOneGo(buf, v, 0)
 		if err != nil {
-			if cap(buf) <= 64*1024 {
-				*bp = buf[:0]
-				seriBufPool.Put(bp)
-			}
+			putSeriBuf(bp, buf)
 			return nil, err
 		}
 	}
@@ -622,10 +612,7 @@ func PackGoValues(vals ...any) ([]byte, error) {
 		out = make([]byte, len(buf))
 		copy(out, buf)
 	}
-	if cap(buf) <= 64*1024 {
-		*bp = buf[:0]
-		seriBufPool.Put(bp)
-	}
+	putSeriBuf(bp, buf)
 	return out, nil
 }
 
@@ -668,7 +655,7 @@ func packOneGo(buf []byte, v any, depth int) ([]byte, error) {
 	case string:
 		return appendSeriString(buf, x), nil
 	case []byte:
-		return appendSeriString(buf, string(x)), nil
+		return append(appendSeriStringHeader(buf, len(x)), x...), nil
 	case []any:
 		n := len(x)
 		if n >= seriMaxCookie-1 {
@@ -785,45 +772,15 @@ func unpackOneGo(r *seriReader) (any, error) {
 			}
 			val = string(sl)
 		case seriTypeLongString:
-			var n int
-			if cookie == 2 {
-				sl, err := r.readSlice(2)
-				if err != nil {
-					return nil, err
-				}
-				n = int(binary.LittleEndian.Uint16(sl))
-			} else if cookie == 4 {
-				sl, err := r.readSlice(4)
-				if err != nil {
-					return nil, err
-				}
-				n = int(binary.LittleEndian.Uint32(sl))
-			} else {
-				return nil, fmt.Errorf("Invalid serialize stream long string cookie %d", cookie)
-			}
-			sl, err := r.readSlice(n)
+			sl, err := r.readLongString(cookie)
 			if err != nil {
 				return nil, err
 			}
 			val = string(sl)
 		case seriTypeTable:
-			arrSize := int64(cookie)
-			if cookie == seriMaxCookie-1 {
-				tb, err := r.readByte()
-				if err != nil {
-					return nil, err
-				}
-				if (tb&7) != seriTypeNumber || (tb>>3) == seriNumberReal {
-					return nil, errors.New("Invalid serialize stream table array size")
-				}
-				arrSize, err = r.readInt(tb >> 3)
-				if err != nil {
-					return nil, err
-				}
-			}
-			rem := int64(len(r.buf) - r.pos)
-			if arrSize < 0 || arrSize > rem {
-				return nil, fmt.Errorf("Invalid serialize stream array size %d", arrSize)
+			arrSize, err := r.readTableArraySize(cookie)
+			if err != nil {
+				return nil, err
 			}
 			frames = append(frames, goUnpackFrame{
 				m:       make(map[any]any, int(arrSize)),

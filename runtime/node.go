@@ -74,7 +74,6 @@ type Actor struct {
 
 	ref          atomic.Int32
 	reserved     bool
-	initDone     atomic.Bool
 	retired      atomic.Bool
 	endless      atomic.Bool
 	profile      atomic.Bool
@@ -216,7 +215,9 @@ func (m *workerMonitor) trigger(source, dest uint32) {
 // Node is an isolated, self-contained spacenet runtime instance. Multiple Nodes
 // may run concurrently inside the same Go process with zero shared global state.
 type Node struct {
-	cfg Config
+	output          io.Writer
+	jit             bool
+	monitorInterval time.Duration
 
 	handles *HandleRegistry
 	globalQ *GlobalQueue
@@ -376,8 +377,10 @@ func NewNode(cfg Config) (*Node, error) {
 	}
 
 	n := &Node{
-		cfg:          cfg,
-		handles:      NewHandleRegistry(cfg.Harbor),
+		output:          cfg.Output,
+		jit:             cfg.JIT,
+		monitorInterval: cfg.MonitorInterval,
+		handles:         NewHandleRegistry(cfg.Harbor),
 		globalQ:      NewGlobalQueue(),
 		msgs:         NewMsgRegistry(),
 		objs:         NewObjRegistry(),
@@ -406,15 +409,8 @@ func NewNode(cfg Config) (*Node, error) {
 			n.services[name] = factory
 		}
 	}
-	preloads := make(map[string]moelua.GoFunc, len(cfg.Preloads))
-	for name, loader := range cfg.Preloads {
-		if name != "" && loader != nil {
-			preloads[name] = loader
-		}
-	}
-
 	// Build shared compacted MoeLua Template ONCE for fast actor cloning.
-	tmpl, err := n.buildLuaTemplate(preloads)
+	tmpl, err := n.buildLuaTemplate(cfg.Preloads)
 	if err != nil {
 		return nil, fmt.Errorf("spacenet: build lua template: %w", err)
 	}
@@ -479,8 +475,8 @@ func (n *Node) VFS() *LayeredFS          { return n.vfs }
 func (n *Node) CodeCache() *CodeCache    { return n.cache }
 func (n *Node) LogOutput() io.Writer     { return n.logOutput }
 func (n *Node) Output() io.Writer {
-	if n.cfg.Output != nil {
-		return n.cfg.Output
+	if n.output != nil {
+		return n.output
 	}
 	return os.Stdout
 }
@@ -589,9 +585,6 @@ func (n *Node) Start() error {
 		boot = "snlua bootstrap"
 	}
 	fields := strings.Fields(boot)
-	if len(fields) == 0 {
-		return errors.New("spacenet: empty bootstrap command")
-	}
 	svc := fields[0]
 	param := strings.TrimSpace(strings.TrimPrefix(boot, svc))
 	h, err := n.Launch(svc, param)
@@ -787,7 +780,6 @@ func (n *Node) launchInternal(serviceName, param string, reserved bool) (uint32,
 		return 0, errors.New("spacenet: node is closed")
 	}
 
-	actor.initDone.Store(true)
 	n.globalQ.Push(actor.queue)
 	if !reserved {
 		n.Error(handle, "LAUNCH %s %s", serviceName, param)
@@ -874,36 +866,14 @@ func (n *Node) Send(ctx *Actor, source, dest uint32, msgType int, session int32,
 // matching Skynet's skynet_malloc(0) semantics across forwarded sends.
 var emptyMsgData = []byte{}
 
-// SendWithPayload delivers a message with an optional typed Go payload (e.g. forwarded
-// socket event) to destination handle.
-func (n *Node) SendWithPayload(ctx *Actor, source, dest uint32, msgType int, session int32, data []byte, typedPayload any) int32 {
-	ptype := uint8(msgType & PTypeMask)
-	if len(data) > MaxMessageSize {
-		src := source
-		if src == 0 && ctx != nil {
-			src = ctx.handle
-		}
-		n.Error(src, "error: The message to %x is too large", dest)
-		n.invokeDropHandler(&Message{Source: src, Session: session, Type: ptype, Data: data, Payload: typedPayload})
-		return -2
-	}
-	allocSession := (msgType & PTypeTagAllocSession) != 0
-	needCopy := (msgType & PTypeTagDontCopy) == 0
-
-	if allocSession && ctx != nil {
-		session = ctx.NewSession()
-	}
+func resolveSource(ctx *Actor, source uint32) uint32 {
 	if source == 0 && ctx != nil {
-		source = ctx.handle
+		return ctx.handle
 	}
-	if dest == 0 {
-		if data != nil || typedPayload != nil {
-			n.Error(source, "error: Destination address can't be 0")
-			n.invokeDropHandler(&Message{Source: source, Session: session, Type: ptype, Data: data, Payload: typedPayload})
-			return -1
-		}
-		return session
-	}
+	return source
+}
+
+func prepareMessage(source uint32, ptype uint8, session int32, needCopy bool, data []byte, typedPayload any) Message {
 	var payload []byte
 	if data != nil {
 		if len(data) == 0 {
@@ -915,13 +885,37 @@ func (n *Node) SendWithPayload(ctx *Actor, source, dest uint32, msgType int, ses
 			payload = data
 		}
 	}
-	msg := Message{
+	return Message{
 		Source:  source,
 		Session: session,
 		Type:    ptype,
 		Data:    payload,
 		Payload: typedPayload,
 	}
+}
+
+// SendWithPayload delivers a message with an optional typed Go payload (e.g. forwarded
+// socket event) to destination handle.
+func (n *Node) SendWithPayload(ctx *Actor, source, dest uint32, msgType int, session int32, data []byte, typedPayload any) int32 {
+	ptype := uint8(msgType & PTypeMask)
+	src := resolveSource(ctx, source)
+	if len(data) > MaxMessageSize {
+		n.Error(src, "error: The message to %x is too large", dest)
+		n.invokeDropHandler(&Message{Source: src, Session: session, Type: ptype, Data: data, Payload: typedPayload})
+		return -2
+	}
+	if (msgType&PTypeTagAllocSession) != 0 && ctx != nil {
+		session = ctx.NewSession()
+	}
+	if dest == 0 {
+		if data != nil || typedPayload != nil {
+			n.Error(src, "error: Destination address can't be 0")
+			n.invokeDropHandler(&Message{Source: src, Session: session, Type: ptype, Data: data, Payload: typedPayload})
+			return -1
+		}
+		return session
+	}
+	msg := prepareMessage(src, ptype, session, (msgType&PTypeTagDontCopy) == 0, data, typedPayload)
 	if !n.pushMessage(dest, msg) {
 		n.invokeDropHandler(&msg)
 		return -1
@@ -951,21 +945,14 @@ func (n *Node) SendName(ctx *Actor, source uint32, addr string, msgType int, ses
 // SendNameWithPayload resolves addr and delivers a message with an optional typed Go payload.
 func (n *Node) SendNameWithPayload(ctx *Actor, source uint32, addr string, msgType int, session int32, data []byte, typedPayload any) int32 {
 	ptype := uint8(msgType & PTypeMask)
+	src := resolveSource(ctx, source)
 	if len(addr) == 0 {
-		src := source
-		if src == 0 && ctx != nil {
-			src = ctx.handle
-		}
 		n.invokeDropHandler(&Message{Source: src, Session: session, Type: ptype, Data: data, Payload: typedPayload})
 		return -1
 	}
 	if addr[0] == ':' || addr[0] == '.' {
 		dest := n.handles.ParseHandle(addr)
 		if dest == 0 {
-			src := source
-			if src == 0 && ctx != nil {
-				src = ctx.handle
-			}
 			n.invokeDropHandler(&Message{Source: src, Session: session, Type: ptype, Data: data, Payload: typedPayload})
 			return -1
 		}
@@ -974,48 +961,18 @@ func (n *Node) SendNameWithPayload(ctx *Actor, source uint32, addr string, msgTy
 
 	// Global name (standalone local harbor routing).
 	if len(data) > MaxMessageSize {
-		src := source
-		if src == 0 && ctx != nil {
-			src = ctx.handle
-		}
 		n.Error(src, "error: The message to %s is too large", addr)
 		n.invokeDropHandler(&Message{Source: src, Session: session, Type: ptype, Data: data, Payload: typedPayload})
 		return -2
 	}
-	allocSession := (msgType & PTypeTagAllocSession) != 0
-	needCopy := (msgType & PTypeTagDontCopy) == 0
-	if allocSession && ctx != nil {
+	if (msgType&PTypeTagAllocSession) != 0 && ctx != nil {
 		session = ctx.NewSession()
 	}
-	if source == 0 && ctx != nil {
-		source = ctx.handle
-	}
-	var payload []byte
-	if data != nil {
-		if len(data) == 0 {
-			payload = emptyMsgData
-		} else if needCopy {
-			payload = make([]byte, len(data))
-			copy(payload, data)
-		} else {
-			payload = data
-		}
-	}
-	msg := Message{
-		Source:  source,
-		Session: session,
-		Type:    ptype,
-		Data:    payload,
-		Payload: typedPayload,
-	}
+	msg := prepareMessage(src, ptype, session, (msgType&PTypeTagDontCopy) == 0, data, typedPayload)
 	n.harborMu.RLock()
 	h := n.localHarbor
 	n.harborMu.RUnlock()
-	if h == nil {
-		n.invokeDropHandler(&msg)
-		return -1
-	}
-	if !h.routeGlobal(n, addr, msg) {
+	if h == nil || !h.routeGlobal(n, addr, msg) {
 		n.invokeDropHandler(&msg)
 		return -1
 	}
@@ -1335,7 +1292,7 @@ func (n *Node) dispatchQueue(mon *workerMonitor, q *Mailbox, weight int) *Mailbo
 
 func (n *Node) monitorLoop() {
 	defer close(n.monDoneCh)
-	ticker := time.NewTicker(n.cfg.MonitorInterval)
+	ticker := time.NewTicker(n.monitorInterval)
 	defer ticker.Stop()
 	for {
 		select {
@@ -1448,7 +1405,6 @@ func (n *Node) getBridgeActor() (*Actor, *goBridgeService, error) {
 	actor.cpuStartNS.Store(-1)
 	handle := n.handles.Register(actor)
 	actor.queue = NewMailbox(handle)
-	actor.initDone.Store(true)
 	n.globalQ.Push(actor.queue)
 	n.bridgeActor = actor
 	n.bridgeSvc = svc
