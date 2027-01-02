@@ -1785,3 +1785,72 @@ end)
 	}
 	waitLog(t, logs, "WAKE_AND_EXC_REGRESSION_OK", 15*time.Second)
 }
+
+type dataAndErrReader struct {
+	sent bool
+}
+
+func (r *dataAndErrReader) Read(p []byte) (int, error) {
+	if !r.sent {
+		r.sent = true
+		n := copy(p, "partial-chunk")
+		return n, errors.New("stream transport reset")
+	}
+	return 0, io.EOF
+}
+
+func (r *dataAndErrReader) Close() error { return nil }
+
+type roundTripFunc func(*stdhttp.Request) (*stdhttp.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *stdhttp.Request) (*stdhttp.Response, error) { return f(r) }
+
+func TestRespStreamPreservesReadErrorAlongsideData(t *testing.T) {
+	customClient := &stdhttp.Client{
+		Transport: roundTripFunc(func(req *stdhttp.Request) (*stdhttp.Response, error) {
+			return &stdhttp.Response{
+				StatusCode: stdhttp.StatusOK,
+				Status:     "200 OK",
+				Proto:      "HTTP/1.1",
+				Header:     stdhttp.Header{"Content-Type": {"text/plain"}},
+				Body:       &dataAndErrReader{},
+				Request:    req,
+			}, nil
+		}),
+	}
+	customFS := fstest.MapFS{
+		"service/main.lua": &fstest.MapFile{Data: []byte(`
+local sn = require "spacenet.manager"
+local http = require "spacenet.http"
+
+sn.start(function()
+	local st = assert(http.get("http://example.invalid/stream", { stream = true }))
+	local chunk, err1 = st:read(64)
+	assert(chunk == "partial-chunk" and err1 == nil, "unexpected first read: " .. tostring(chunk) .. " / " .. tostring(err1))
+	local chunk2, err2 = st:read(64)
+	assert(chunk2 == nil and type(err2) == "string" and err2:find("stream transport reset", 1, true),
+		"expected preserved read error on second read, got: " .. tostring(chunk2) .. " / " .. tostring(err2))
+	st:close()
+	sn.error("DATA_AND_ERR_STREAM_OK")
+	sn.exit()
+end)
+`)},
+	}
+
+	logs := &syncBuf{}
+	node, err := spacenet.New(
+		spacenet.WithThreads(2),
+		spacenet.WithLogOutput(logs),
+		spacenet.WithContrib(sphttp.New(sphttp.WithHTTPClient(customClient))),
+		spacenet.WithFS(customFS),
+		spacenet.WithStart("main"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.Close()
+	if err := node.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitLog(t, logs, "DATA_AND_ERR_STREAM_OK", 10*time.Second)
+}

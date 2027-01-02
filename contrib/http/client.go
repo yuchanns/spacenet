@@ -35,6 +35,7 @@ type httpRespStream struct {
 	mu        sync.Mutex
 	closed    bool
 	eof       bool
+	readErr   error
 	reading   bool
 	bytesRead int64
 }
@@ -426,6 +427,16 @@ func (m *httpManager) lRespRead(s *moelua.State, args []moelua.Value) ([]moelua.
 		return []moelua.Value{moelua.Bool(false), mustString(s, "response stream belongs to another actor")}, nil
 	}
 	st.mu.Lock()
+	if st.readErr != nil {
+		pendingErr := st.readErr
+		st.readErr = nil
+		st.closed = true
+		st.mu.Unlock()
+		m.takeRespStream(st.id)
+		st.releaseIO()
+		m.pushOpResult(actor.Handle(), uint64(opID), false, nil, pendingErr.Error(), nil)
+		return []moelua.Value{moelua.Bool(true)}, nil
+	}
 	if st.eof {
 		st.closed = true
 		st.mu.Unlock()
@@ -455,8 +466,12 @@ func (m *httpManager) lRespRead(s *moelua.State, args []moelua.Value) ([]moelua.
 		st.reading = false
 		st.bytesRead += int64(n)
 		overLimit := st.maxBytes > 0 && st.bytesRead > st.maxBytes
-		if n > 0 && errors.Is(rerr, io.EOF) && !overLimit {
-			st.eof = true
+		if n > 0 && rerr != nil && !overLimit {
+			if errors.Is(rerr, io.EOF) {
+				st.eof = true
+			} else {
+				st.readErr = rerr
+			}
 		}
 		st.mu.Unlock()
 
@@ -470,7 +485,7 @@ func (m *httpManager) lRespRead(s *moelua.State, args []moelua.Value) ([]moelua.
 			return
 		}
 		if n > 0 {
-			if errors.Is(rerr, io.EOF) {
+			if rerr != nil {
 				st.releaseIO()
 			}
 			m.pushOpResult(owner, reqOpID, true, buf[:n], "", nil)

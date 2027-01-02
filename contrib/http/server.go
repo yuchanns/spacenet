@@ -17,6 +17,19 @@ import (
 	"github.com/yuchanns/moelua"
 )
 
+type onceListener struct {
+	net.Listener
+	once sync.Once
+	err  error
+}
+
+func (l *onceListener) Close() error {
+	l.once.Do(func() {
+		l.err = l.Listener.Close()
+	})
+	return l.err
+}
+
 type httpServer struct {
 	id                uint64
 	mgr               *httpManager
@@ -768,10 +781,11 @@ func (m *httpManager) lListen(s *moelua.State, args []moelua.Value) ([]moelua.Va
 		}
 	}
 
-	ln, lerr := net.Listen("tcp", addr)
+	rawLn, lerr := net.Listen("tcp", addr)
 	if lerr != nil {
 		return []moelua.Value{moelua.Nil(), mustString(s, lerr.Error())}, nil
 	}
+	ln := &onceListener{Listener: rawLn}
 
 	srv := &httpServer{
 		id:                m.allocID(),
